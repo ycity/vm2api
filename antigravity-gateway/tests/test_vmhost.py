@@ -743,6 +743,10 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
 
     facts = expand(vmcheck.EXPECTED)
     check('contract: facts as expected give nothing to report', not list(vmcheck.differences(vmcheck.EXPECTED, facts)))
+    sparse = expand(vmcheck.EXPECTED)
+    for wire in ('gemini', 'raw'):
+        del sparse['wires'][wire]['bodyStream']        # as a measurement leaves it out: there is no such field
+    check('contract: a fact nothing is expected of may be absent', not list(vmcheck.differences(vmcheck.EXPECTED, sparse)))
     changed = json.loads(json.dumps(facts))
     changed['target']['ttl'] = 30000
     changed['wires']['anthropic']['model'] = 'something-else'
