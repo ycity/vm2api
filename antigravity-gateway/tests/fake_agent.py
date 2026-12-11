@@ -51,6 +51,8 @@ def stream(session_id, rid, stop):
 
 
 pending = {}
+open_sessions = {}
+next_session = 0
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get('method')
@@ -64,8 +66,12 @@ for line in sys.stdin:
     elif method == 'authenticate':
         send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required. No browser is available here. secret=' + 'A' * 80}})
     elif method == 'session/new':
-        if params.get('_meta') and os.environ.get('FAKE_REJECT_META'):
+        meta = params.get('_meta')
+        if meta and os.environ.get('FAKE_REJECT_META'):
             send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unknown _meta key'}})
+            continue
+        if isinstance(meta, dict) and meta.get('disable_built_in_tools') and os.environ.get('FAKE_REJECT_DISABLE_TOOLS'):
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unsupported disable_built_in_tools'}})
             continue
         silent = os.environ.get('FAKE_SILENT_ALWAYS') or os.environ.get('FAKE_SILENT_ONCE')
         if silent and os.path.exists(silent):
@@ -73,14 +79,21 @@ for line in sys.stdin:
                 os.unlink(silent)
             sys.stderr.write('fake agent: staying silent\n')
             continue
+        next_session += 1
+        sid = 's%d' % next_session
+        open_sessions[sid] = {'meta': meta, 'turns': 0}
         sys.stderr.write('fake agent: session opened\n')
         send({'jsonrpc': '2.0', 'id': rid, 'result': {
-            'sessionId': 's1', 'configOptions': [
+            'sessionId': sid, 'configOptions': [
                 {'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'm1', 'options': [{'value': 'm1', 'name': 'M1'}]},
                 {'id': 'thought_level', 'category': 'thought_level', 'type': 'select', 'currentValue': 'medium', 'options': [{'value': 'low', 'name': 'low'}, {'value': 'high', 'name': 'high'}]}],
             'models': [{'modelId': 'm1', 'name': 'M1'}]}})
     elif method == 'session/prompt':
         session_id = params['sessionId']
+        if session_id not in open_sessions:
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unknown session %s' % session_id}})
+            continue
+        open_sessions[session_id]['turns'] += 1
         text = ''.join(block.get('text', '') for block in params['prompt'])
         sys.stdout.write('this line is not json\n')
         sys.stdout.flush()
@@ -148,6 +161,7 @@ for line in sys.stdin:
         if stop is not None:
             stop[0].set()
     elif method == 'session/close':
+        open_sessions.pop(params.get('sessionId'), None)
         sys.stderr.write('fake agent: session closed\n')
         send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
     elif method in ('session/set_config_option', 'session/set_model'):

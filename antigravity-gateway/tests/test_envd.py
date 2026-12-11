@@ -295,10 +295,79 @@ async def test_usage_not_beside_a_turn():
         check('usage: and nothing was started', state.usage_running is False, state.usage_running)
 
 
+async def test_stateful_sessions():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root, workers=2)
+        # 1) Cold start with keep_session keeps session & workspace on worker 1.
+        r1 = await state.op_run({'blocks': [{'type': 'text', 'text': 'turn 1'}], 'run_id': 's1_t1',
+                                 'model': 'm1', 'thought': 'low', 'keep_session': True,
+                                 'system_append': 'RULES', 'disable_built_in_tools': True, 'timeout': 30}, nothing)
+        sid = r1.get('session_id')
+        check('session: cold keep returns session_id and retains session on worker',
+              sid == 's1' and r1.get('reused') is False and r1.get('built_in_tools_disabled') is True
+              and len(state.workers) == 1 and sid in state.workers[0].sessions, (r1, len(state.workers)))
+        ws_path = state.workers[0].sessions[sid].workspace
+        check('session: workspace kept alive while session is open', ws_path.is_dir())
+
+        # 2) Warm reuse on same session, including mid-session thought_level update.
+        r2 = await state.op_run({'blocks': [{'type': 'text', 'text': 'turn 2'}], 'run_id': 's1_t2',
+                                 'model': 'm1', 'thought': 'high', 'reuse_session_id': sid,
+                                 'keep_session': True, 'timeout': 30}, nothing)
+        check('session: warm reuse stays on same worker and updates thought level',
+              r2.get('session_id') == sid and r2.get('reused') is True and state.stats['spawned'] == 1
+              and state.workers[0].sessions[sid].thought == 'high', r2)
+
+        # 3) Unknown session raises session-miss immediately without spawning a worker.
+        try:
+            await state.op_run({'blocks': [{'type': 'text', 'text': 'miss'}], 'run_id': 's_miss',
+                                'reuse_session_id': 's999', 'timeout': 30}, nothing)
+            check('session: unknown session raises session-miss', False)
+        except envd.rpc.RpcError as problem:
+            check('session: unknown session raises session-miss', problem.code == 'session-miss' and state.stats['spawned'] == 1, problem.code)
+
+        # 4) Explicit close_session_id closes old session and removes its workspace.
+        r3 = await state.op_run({'blocks': [{'type': 'text', 'text': 'fresh'}], 'run_id': 's2_t1',
+                                 'model': 'm1', 'close_session_id': sid, 'keep_session': True, 'timeout': 30}, nothing)
+        sid2 = r3.get('session_id')
+        check('session: close_session_id closes old session and removes workspace',
+              sid2 != sid and sid not in state.workers[0].sessions and not ws_path.exists()
+              and sid2 in state.workers[0].sessions, (sid, sid2, ws_path.exists()))
+
+        # 5) LRU eviction caps cached sessions per worker and cleans evicted workspace.
+        old_max = envd.MAX_CACHED_SESSIONS
+        envd.MAX_CACHED_SESSIONS = 2
+        try:
+            ws2 = state.workers[0].sessions[sid2].workspace
+            r4 = await state.op_run({'blocks': [{'type': 'text', 'text': 'third'}], 'run_id': 's3_t1',
+                                     'keep_session': True, 'timeout': 30}, nothing)
+            r5 = await state.op_run({'blocks': [{'type': 'text', 'text': 'fourth'}], 'run_id': 's4_t1',
+                                     'keep_session': True, 'timeout': 30}, nothing)
+            check('session: LRU eviction caps worker sessions and deletes oldest workspace',
+                  len(state.workers[0].sessions) == 2 and sid2 not in state.workers[0].sessions
+                  and not ws2.exists() and r4['session_id'] in state.workers[0].sessions
+                  and r5['session_id'] in state.workers[0].sessions, list(state.workers[0].sessions))
+        finally:
+            envd.MAX_CACHED_SESSIONS = old_max
+
+        # 6) Timeout on reused session discards it and replaces the worker.
+        keep_id = next(iter(state.workers[0].sessions))
+        keep_ws = state.workers[0].sessions[keep_id].workspace
+        try:
+            await state.op_run({'blocks': [{'type': 'text', 'text': 'HANG'}], 'run_id': 's_hang',
+                                'reuse_session_id': keep_id, 'keep_session': True, 'timeout': 0.5}, nothing)
+            check('session: timeout on reused session raises timeout', False)
+        except envd.rpc.RpcError as problem:
+            check('session: timeout on reused session raises timeout and discards worker/workspace',
+                  problem.code == 'timeout' and await until(lambda: not state.workers) and not keep_ws.exists(),
+                  (problem.code, len(state.workers), keep_ws.exists()))
+        await close(state)
+
+
 async def main():
     test_usage_answer()
     test_profile_link()
     await test_usage_not_beside_a_turn()
+    await test_stateful_sessions()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()
     await test_silent_worker_is_replaced()

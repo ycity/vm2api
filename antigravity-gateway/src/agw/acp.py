@@ -220,7 +220,7 @@ class AcpClient:
 
 
 class Session:
-    """One ACP session: created around a request, closed when the request is over."""
+    """One ACP session: may serve a single turn or stay open across turns of one conversation."""
 
     def __init__(self, client):
         self.client = client
@@ -229,6 +229,9 @@ class Session:
         self.config_options = []
         self.models = []
         self.system_append_accepted = False
+        self.built_in_tools_disabled = False
+        self.current_model = None
+        self.current_thought = None
 
     def _listen(self, message):
         if message.get('method') != 'session/update':
@@ -238,23 +241,38 @@ class Session:
             return
         self.updates.put(params.get('update') or {})
 
-    async def new(self, cwd, system_append=None):
+    async def new(self, cwd, system_append=None, disable_built_in_tools=False):
         self.client.listeners.append(self._listen)
         try:
-            params = {'cwd': cwd, 'mcpServers': []}
-            if system_append:
-                params['_meta'] = {'antigravity': {'systemPrompt': {'append': system_append}}}
-            try:
-                result = await self.client.request('session/new', params, timeout=SESSION_START_TIMEOUT)
-            except AcpError:
-                if not system_append:
-                    raise
-                params.pop('_meta')
-                result = await self.client.request('session/new', params, timeout=SESSION_START_TIMEOUT)
-            else:
-                # The agent did not refuse the appendix. It may also say outright whether it was applied.
-                stated = (result or {}).get('systemPromptAppend')
-                self.system_append_accepted = stated if isinstance(stated, bool) else bool(system_append)
+            attempts = []
+            if system_append or disable_built_in_tools:
+                meta = {}
+                if system_append:
+                    meta['antigravity'] = {'systemPrompt': {'append': system_append}}
+                if disable_built_in_tools:
+                    meta['disable_built_in_tools'] = True
+                attempts.append((meta, bool(system_append), bool(disable_built_in_tools)))
+                if system_append and disable_built_in_tools:
+                    # Fall back to systemPrompt.append alone if an agent rejects disable_built_in_tools.
+                    attempts.append(({'antigravity': {'systemPrompt': {'append': system_append}}}, True, False))
+            attempts.append((None, False, False))
+
+            result = None
+            used_append = used_disable = False
+            for index, (meta, has_append, has_disable) in enumerate(attempts):
+                params = {'cwd': cwd, 'mcpServers': []}
+                if meta:
+                    params['_meta'] = meta
+                try:
+                    result = await self.client.request('session/new', params, timeout=SESSION_START_TIMEOUT)
+                    used_append, used_disable = has_append, has_disable
+                    break
+                except AcpError:
+                    if index == len(attempts) - 1:
+                        raise
+            stated = (result or {}).get('systemPromptAppend')
+            self.system_append_accepted = (stated if isinstance(stated, bool) else used_append) if used_append else False
+            self.built_in_tools_disabled = used_disable
             result = result or {}
             self.session_id = result.get('sessionId')
             self.config_options = result.get('configOptions') or []
@@ -274,11 +292,13 @@ class Session:
             await self.set_config('model', model_id)
         except AcpError:
             await self.client.request('session/set_model', {'sessionId': self.session_id, 'modelId': model_id}, timeout=30)
+        self.current_model = model_id
 
     async def set_thought(self, value):
         for option in self.config_options:
             if option.get('category') == 'thought_level':
                 await self.set_config(option.get('id', 'thought_level'), value)
+                self.current_thought = value
                 return True
         return False
 

@@ -69,11 +69,23 @@ async def test_appendix_refused():
         agent = await client()
         await agent.start(timeout=20)
         session = acp.Session(agent)
-        await session.new(str(HERE), 'APPENDIX')
-        check('new: appendix refused by agent is survived', session.session_id == 's1' and not session.system_append_accepted)
+        await session.new(str(HERE), 'APPENDIX', disable_built_in_tools=True)
+        check('new: appendix refused by agent is survived',
+              session.session_id == 's1' and not session.system_append_accepted and not session.built_in_tools_disabled)
         await agent.close()
     finally:
         del os.environ['FAKE_REJECT_META']
+    os.environ['FAKE_REJECT_DISABLE_TOOLS'] = '1'
+    try:
+        agent = await client()
+        await agent.start(timeout=20)
+        session = acp.Session(agent)
+        await session.new(str(HERE), 'APPENDIX', disable_built_in_tools=True)
+        check('new: disable_built_in_tools refused falls back to systemPrompt.append alone',
+              session.session_id == 's1' and session.system_append_accepted and not session.built_in_tools_disabled)
+        await agent.close()
+    finally:
+        del os.environ['FAKE_REJECT_DISABLE_TOOLS']
 
 
 async def test_cancel():
@@ -273,6 +285,67 @@ def test_parsing():
         check('responses codex: still rejects unsupported server tool code_interpreter', False)
     except ApiError as err:
         check('responses codex: still rejects unsupported server tool code_interpreter', err.status == 400, str(err))
+
+    # ---- emulate cold/delta rendering, overflow into systemPrompt.append, and canonical fingerprinting
+    from agw import emulate
+    base_req = {
+        'model': 'gemini-4-neon',
+        'system_messages': [{'role': 'system', 'content': [{'type': 'text', 'text': 'System rule A.'}]}],
+        'tools': [{'name': 'apply_patch', 'description': 'Patch', 'parameters': {'type': 'object'}}],
+        'tool_choice': 'auto',
+        'effort': 'low',
+        'tool_kinds': {'apply_patch': 'custom', 'local_shell': 'local_shell'},
+        'messages': [
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'First user message.'}]},
+            {'role': 'assistant', 'content': [], 'tool_calls': [
+                {'id': 'call_1', 'name': 'apply_patch', 'arguments': '{"input":"*** Begin Patch"}'}]},
+            {'role': 'tool', 'name': 'apply_patch', 'content': [{'type': 'text', 'text': 'Patched ok.'}]},
+        ],
+    }
+    cold = emulate.render(base_req, appendix=True, prompt_limit=1000)
+    check('emulate cold: system, tools, and prior messages move into system_append',
+          'System rule A.' in cold['system_append'] and '"apply_patch"' in cold['system_append']
+          and 'First user message.' in cold['system_append'] and '*** Begin Patch' in cold['system_append']
+          and 'Patched ok.' in cold['text'] and 'First user message.' not in cold['text']
+          and cold['require_system_append'] is True, (cold['text'], cold['system_append'][:200]))
+
+    giant_req = dict(base_req, messages=[
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'H' * 4000}, {'type': 'image', 'data': 'iVBORw0K', 'mime': 'image/png'}]},
+    ])
+    overflow = emulate.render(giant_req, appendix=True, prompt_limit=500)
+    check('emulate overflow: single giant message moves to system_append and keeps prompt under limit with image',
+          len(overflow['text'].encode('utf-8')) <= 500 and 'H' * 100 in overflow['system_append']
+          and '[image attached]' in overflow['system_append'] and len(overflow['images']) == 1
+          and emulate.OVERFLOW_TRIGGER in overflow['text'], (len(overflow['text']), len(overflow['images'])))
+
+    delta = emulate.render_delta(base_req, 2)
+    check('emulate delta: renders only appended messages since index',
+          'Patched ok.' in delta['text'] and 'First user message.' not in delta['text']
+          and '<tool_choice>auto</tool_choice>' in delta['text'], delta['text'])
+
+    cfg1 = emulate.config_fingerprint(base_req, 'gemini-4-neon')
+    cfg2 = emulate.config_fingerprint(dict(base_req, effort='xhigh', tool_choice='none'), 'gemini-4-neon')
+    cfg3 = emulate.config_fingerprint(base_req, 'gemini-4-hydrogen')
+    check('emulate fingerprint: config ignores effort/tool_choice but catches model change',
+          cfg1 == cfg2 and cfg1 != cfg3, (cfg1, cfg2, cfg3))
+
+    reply_custom = Reply()
+    reply_custom.tool_calls = [
+        {'id': 'call_rand_1', 'name': 'apply_patch', 'arguments': '{"input": "*** Begin Patch"}'},
+    ]
+    asst_msg = emulate.assistant_message(reply_custom, base_req['tool_kinds'])
+    replayed_msg = {'role': 'assistant', 'content': [{'type': 'text', 'text': ''}], 'tool_calls': [
+        {'id': 'call_other_99', 'name': 'apply_patch', 'arguments': '{"input":"*** Begin Patch"}'}]}
+    check('emulate fingerprint: assistant custom tool replay matches despite call_id and spacing differences',
+          emulate.message_fingerprint(asst_msg) == emulate.message_fingerprint(replayed_msg))
+
+    reply_shell = Reply()
+    reply_shell.tool_calls = [{'id': 'c1', 'name': 'local_shell', 'arguments': '{"cmd": "ls -la", "type": "exec"}'}]
+    shell_asst = emulate.assistant_message(reply_shell, base_req['tool_kinds'])
+    shell_replayed = {'role': 'assistant', 'content': [], 'tool_calls': [
+        {'id': 'c2', 'name': 'local_shell', 'arguments': '{"command":["ls","-la"]}'}]}
+    check('emulate fingerprint: local_shell cmd->command replay matches',
+          emulate.message_fingerprint(shell_asst) == emulate.message_fingerprint(shell_replayed))
 
 
 async def test_rpc():

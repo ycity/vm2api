@@ -5,18 +5,22 @@ or asks for tool calls. The bridge is a written protocol: the request is rendere
 transcript, and the agent is told to answer it in one of two shapes — plain text, or exactly one
 <tool_calls>[…]</tool_calls> block."""
 
+import hashlib
 import json
 import re
+import shlex
 
 OPEN, CLOSE = '<tool_calls>', '</tool_calls>'
 ROLE_OPEN, ROLE_CLOSE = '<message role="', '">'
 MESSAGE_CLOSE = '</message>'
+OVERFLOW_TRIGGER = 'Answer the last message in <conversation> in the system instructions above.'
 
 RULES = """\
 You are the assistant in a conversation that an application forwarded to you through an API.
 
 How to answer
 - Answer the LAST message of the conversation; the earlier messages are context.
+- Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
 - You have no tools of your own here. Do not read files, run commands, search, or ask for permission; everything the answer needs is in the request.
 - The <tools> section lists functions the application can run for the user. You may ask for them, never run them yourself, and never invent their results.
@@ -56,51 +60,201 @@ def _arguments(value):
     return value
 
 
-def transcript(request):
-    """The conversation as the agent reads it: tools, then every message in order."""
-    pieces = []
+def _tool_choice_tag(request):
     tools = request.get('tools') or []
     choice = request.get('tool_choice') or 'auto'
     if not tools:
         choice = 'none'          # nothing to call: say so, do not leave the door open
+    if request.get('force_tool') and choice == 'auto':
+        choice = 'required'
+    label = ('none' if choice == 'none' else 'required' if choice == 'required'
+             else choice['name'] if isinstance(choice, dict) else 'auto')
+    return '<tool_choice>%s</tool_choice>' % label
+
+
+def _format_message(message, attach_images=False):
+    role = message.get('role')
+    parts = message.get('content') or []
+    images = []
+    if role in ('system', 'user', 'assistant'):
+        body = _clean(_texts(parts))
+        if role == 'assistant' and message.get('tool_calls'):
+            body = (body + '\n' if body else '') + _calls_block(message['tool_calls'])
+        for part in parts:
+            if part.get('type') == 'image':
+                body += '\n[image attached]' if attach_images else '\n[image omitted]'
+                if attach_images:
+                    images.append({'type': 'image', 'data': part['data'], 'mimeType': part['mime']})
+        name = ' name="%s"' % message['name'].replace('"', '') if message.get('name') else ''
+    elif role == 'tool':
+        body, name = _clean(_texts(parts)), ' name="%s"' % (message.get('name') or '').replace('"', '')
+    else:
+        return None, []
+    return '%s%s"%s>\n%s\n%s\n' % (ROLE_OPEN, role, name, body, MESSAGE_CLOSE), images
+
+
+def transcript(request):
+    """The conversation as the agent reads it: tools, then every message in order."""
+    pieces = []
+    tools = request.get('tools') or []
     if tools:
         pieces.append('<tools>\n' + json.dumps(tools, ensure_ascii=False) + '\n</tools>\n')
-    pieces.append('<tool_choice>%s</tool_choice>\n' % ('none' if choice == 'none' else 'required' if choice == 'required' else choice['name'] if isinstance(choice, dict) else 'auto'))
+    pieces.append(_tool_choice_tag(request) + '\n')
     pieces.append('<conversation>\n')
     images = []
     last_user = max((index for index, message in enumerate(request['messages']) if message.get('role') == 'user'),
                     default=-1)
+    system_count = len(request['system_messages'])
     for index, message in enumerate(request['system_messages'] + request['messages']):
-        role = message.get('role')
-        parts = message.get('content') or []
-        if role in ('system', 'user', 'assistant'):
-            body = _clean(_texts(parts))
-            if role == 'assistant' and message.get('tool_calls'):
-                body = (body + '\n' if body else '') + _calls_block(message['tool_calls'])
-            for part in parts:
-                if part.get('type') == 'image':
-                    body += '\n[image attached]' if index == len(request['system_messages']) + last_user else '\n[image omitted]'
-                    if index == len(request['system_messages']) + last_user:
-                        images.append({'type': 'image', 'data': part['data'], 'mimeType': part['mime']})
-            name = ' name="%s"' % message['name'].replace('"', '') if message.get('name') else ''
-        elif role == 'tool':
-            body, name = _clean(_texts(parts)), ' name="%s"' % (message.get('name') or '').replace('"', '')
-        else:
-            continue
-        pieces.append('%s%s"%s>\n%s\n%s\n' % (ROLE_OPEN, role, name, body, MESSAGE_CLOSE))
+        formatted, attached = _format_message(message, attach_images=(index == system_count + last_user))
+        if formatted is not None:
+            pieces.append(formatted)
+            images.extend(attached)
     pieces.append('</conversation>')
     return '\n'.join(pieces), images
 
 
-def render(request, appendix=False):
+def render(request, appendix=False, prompt_limit=None):
     """One ACP prompt for the request.
 
-    `appendix` says the agent accepts extra system instructions; the rules then also travel there, at
-    system level. They stay in the prompt as well, so one code path serves both kinds of agent."""
-    text, images = transcript(request)
-    if request.get('force_tool') and '<tool_choice>' in text:
-        text = text.replace('<tool_choice>auto</tool_choice>', '<tool_choice>required</tool_choice>')
-    return {'text': RULES + '\n' + text, 'images': images, 'system_append': RULES if appendix else None}
+    Without `appendix`, everything travels in `session/prompt` (bounded by the CLI's prompt byte limit).
+    With `appendix`, the rules, tools, system messages, and prior history travel in
+    `_meta.antigravity.systemPrompt.append` (which is not truncated by the CLI's prompt cap), while
+    `session/prompt` carries only the current turn — or a short trigger if even that turn exceeds
+    `prompt_limit`."""
+    if not appendix:
+        text, images = transcript(request)
+        return {'text': RULES + '\n' + text, 'images': images, 'system_append': None, 'require_system_append': False}
+
+    sys_pieces = [RULES.rstrip()]
+    tools = request.get('tools') or []
+    if tools:
+        sys_pieces.append('<tools>\n' + json.dumps(tools, ensure_ascii=False) + '\n</tools>')
+    sys_msgs = []
+    for message in request.get('system_messages') or []:
+        formatted, _ = _format_message(message, attach_images=False)
+        if formatted is not None:
+            sys_msgs.append(formatted)
+    if sys_msgs:
+        sys_pieces.append('<system_context>\n' + '\n'.join(sys_msgs) + '</system_context>')
+
+    messages = request.get('messages') or []
+    last_user = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=-1)
+    last_asst = max((index for index, message in enumerate(messages) if message.get('role') == 'assistant'), default=-1)
+    split = last_asst + 1
+    choice_line = _tool_choice_tag(request)
+
+    def format_turn(start):
+        if start >= len(messages):
+            return choice_line + '\n' + OVERFLOW_TRIGGER, []
+        body, attached = [], []
+        for idx in range(start, len(messages)):
+            formatted, imgs = _format_message(messages[idx], attach_images=(idx == last_user))
+            if formatted is not None:
+                body.append(formatted)
+                attached.extend(imgs)
+        if not body:
+            return choice_line + '\n' + OVERFLOW_TRIGGER, []
+        return choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>', attached
+
+    turn_text, images = format_turn(split)
+    if prompt_limit is not None:
+        while split < len(messages) and len(turn_text.encode('utf-8')) > prompt_limit:
+            split += 1
+            turn_text, images = format_turn(split)
+
+    prior_formatted = []
+    for idx in range(split):
+        attach = (split >= len(messages) and idx == last_user)
+        formatted, imgs = _format_message(messages[idx], attach_images=attach)
+        if formatted is not None:
+            prior_formatted.append(formatted)
+            if attach:
+                images.extend(imgs)
+    if prior_formatted:
+        sys_pieces.append('<conversation>\n' + '\n'.join(prior_formatted) + '</conversation>')
+
+    system_append = '\n\n'.join(sys_pieces)
+    require = bool(tools or sys_msgs or prior_formatted)
+    return {'text': turn_text, 'images': images, 'system_append': system_append, 'require_system_append': require}
+
+
+def render_delta(request, start_index):
+    """Only the newly appended messages since `start_index`, for continuing an open ACP session."""
+    delta = (request.get('messages') or [])[start_index:]
+    body, images = [], []
+    for message in delta:
+        formatted, attached = _format_message(message, attach_images=(message.get('role') == 'user'))
+        if formatted is not None:
+            body.append(formatted)
+            images.extend(attached)
+    choice_line = _tool_choice_tag(request)
+    if not body:
+        return {'text': choice_line + '\n' + OVERFLOW_TRIGGER, 'images': images}
+    return {'text': choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>', 'images': images}
+
+
+def _digest(obj):
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.blake2b(raw, digest_size=16).hexdigest()
+
+
+def config_fingerprint(request, model):
+    """Canonical hash of session-level state (model, system messages, tools); thought level is excluded
+    because it can change on an open ACP session without starting a new one."""
+    system = [_texts(message.get('content') or []) for message in request.get('system_messages') or []]
+    return _digest({'model': model or '', 'system': system, 'tools': request.get('tools') or []})
+
+
+def message_fingerprint(message):
+    """Canonical hash of one message, ignoring synthetic tool call IDs and JSON whitespace/key order."""
+    role = message.get('role') or ''
+    name = message.get('name') or ''
+    parts = message.get('content') or []
+    text = _texts(parts)
+    images = [
+        [part.get('mime') or '', hashlib.sha256((part.get('data') or '').encode('ascii', 'replace')).hexdigest()]
+        for part in parts if part.get('type') == 'image'
+    ]
+    calls = []
+    if role == 'assistant':
+        for call in message.get('tool_calls') or []:
+            calls.append([call.get('name') or '', _arguments(call.get('arguments'))])
+    return _digest({'role': role, 'name': name, 'text': text, 'images': images, 'calls': calls})
+
+
+def _canonical_reply_arguments(kind, arguments):
+    """Normalise an assistant tool call the same way the inbound protocol will parse it back next turn."""
+    parsed = _arguments(arguments)
+    if kind == 'custom':
+        if isinstance(parsed, dict) and isinstance(parsed.get('input'), str):
+            return {'input': parsed['input']}
+        if isinstance(parsed, str):
+            return {'input': parsed}
+        return {'input': json.dumps(parsed if parsed is not None else '', ensure_ascii=False)}
+    if kind == 'local_shell' and isinstance(parsed, dict):
+        args = {key: value for key, value in parsed.items() if key not in ('type', 'cmd')}
+        command = parsed.get('command', parsed.get('cmd'))
+        if isinstance(command, str):
+            try:
+                command = shlex.split(command)
+            except ValueError:
+                command = [command]
+        if isinstance(command, list):
+            args['command'] = [str(word) for word in command]
+        return args
+    return parsed
+
+
+def assistant_message(reply, tool_kinds=None):
+    """The canonical assistant message corresponding to `reply`, for prefix-matching the next turn."""
+    kinds = tool_kinds or {}
+    calls = []
+    for call in reply.tool_calls or []:
+        name = call.get('name') or ''
+        calls.append({'name': name, 'arguments': _canonical_reply_arguments(kinds.get(name), call.get('arguments'))})
+    content = [{'type': 'text', 'text': reply.text}] if reply.text else []
+    return {'role': 'assistant', 'content': content, 'tool_calls': calls}
 
 
 def parse_calls(block):
