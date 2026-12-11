@@ -190,6 +190,68 @@ def test_parsing():
     except relay.DialError:
         check('relay target: rejects a path', True)
 
+    from agw.api import ApiError, Reply
+    from agw.protocols import openai_responses as oai_resp
+    req, opts = oai_resp.parse({
+        'model': 'gemini-4-neon',
+        'stream': True,
+        'instructions': 'Base instructions.',
+        'reasoning': {'effort': 'xhigh', 'summary': 'detailed'},
+        'prompt_cache_key': 'sess-1',
+        'tools': [
+            {'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}},
+            {'type': 'custom', 'name': 'apply_patch', 'description': 'Patch files', 'format': {'type': 'grammar', 'syntax': 'lark', 'definition': 'start: /.+/'}},
+            {'type': 'namespace', 'name': 'mcp', 'tools': [{'type': 'function', 'name': 'lookup', 'description': 'Lookup', 'parameters': {'type': 'object'}}]},
+            {'type': 'web_search'},
+            {'type': 'local_shell'},
+        ],
+        'tool_choice': {'type': 'allowed_tools', 'mode': 'auto', 'tools': [{'type': 'function', 'name': 'exec_command'}]},
+        'input': [
+            {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Leading dev'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Edit foo.py'}]},
+            {'type': 'custom_tool_call', 'call_id': 'c1', 'name': 'apply_patch', 'input': '*** Begin Patch\n*** End Patch'},
+            {'type': 'custom_tool_call_output', 'call_id': 'c1', 'output': 'ok'},
+            {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': 'Late dev note'}]},
+            {'type': 'agent_message', 'content': [{'type': 'input_text', 'text': 'Subagent done'}]},
+            {'type': 'compaction', 'summary': 'Summary text'},
+            {'type': 'reasoning', 'summary': []},
+            {'type': 'configuration_update', 'reasoning': {'effort': 'high'}},
+        ],
+    }, {}, {})
+    tool_names = [t['name'] for t in req['tools']]
+    check('responses codex: parses function, custom, namespace, local_shell and skips web_search',
+          tool_names == ['exec_command', 'apply_patch', 'mcp.lookup', 'local_shell'] and opts['stream'] is True, tool_names)
+    check('responses codex: effort override, sticky, and tool_choice',
+          req['effort'] == 'high' and req['sticky'] == 'sess-1' and req['tool_choice'] == 'auto', (req['effort'], req['sticky'], req['tool_choice']))
+    check('responses codex: leading vs late developer message placement',
+          len(req['system_messages']) == 2 and '<system-reminder>' in req['messages'][3]['content'][0]['text'], req['messages'])
+    check('responses codex: custom_tool_call + output + agent_message + compaction',
+          req['messages'][1]['tool_calls'][0]['name'] == 'apply_patch' and req['messages'][2]['role'] == 'tool'
+          and req['messages'][2]['name'] == 'apply_patch' and req['messages'][4]['role'] == 'user'
+          and req['messages'][5]['role'] == 'assistant', req['messages'])
+    reply_obj = Reply()
+    reply_obj.tool_calls = [
+        {'id': 'call_1', 'name': 'apply_patch', 'arguments': '{"input": "*** Begin Patch"}'},
+        {'id': 'call_2', 'name': 'mcp.lookup', 'arguments': '{"q": "x"}'},
+    ]
+    out_body = oai_resp.reply(reply_obj, req, 'gemini-4-neon', opts)
+    check('responses codex: non-stream emits custom_tool_call and namespaced function_call',
+          out_body['output'][0]['type'] == 'custom_tool_call' and out_body['output'][0]['input'] == '*** Begin Patch'
+          and out_body['output'][1]['type'] == 'function_call' and out_body['output'][1]['namespace'] == 'mcp'
+          and out_body['output'][1]['name'] == 'lookup', out_body['output'])
+    stream = oai_resp.Stream(req, 'gemini-4-neon', opts)
+    chunks = stream.start() + stream.event('tool_calls', reply_obj.tool_calls) + stream.end(reply_obj)
+    check('responses codex: stream emits custom_tool_call_input delta/done',
+          b'event: response.custom_tool_call_input.delta' in chunks and b'event: response.custom_tool_call_input.done' in chunks, chunks[:300])
+    check('responses codex: Responses-style tool_choice object',
+          oai_resp._tool_choice({'type': 'function', 'name': 'exec_command'}) == {'name': 'exec_command'}
+          and oai_resp._tool_choice({'type': 'custom', 'name': 'apply_patch'}) == {'name': 'apply_patch'})
+    try:
+        oai_resp.parse({'model': 'x', 'input': 'hi', 'tools': [{'type': 'code_interpreter'}]}, {}, {})
+        check('responses codex: still rejects unsupported server tool code_interpreter', False)
+    except ApiError as err:
+        check('responses codex: still rejects unsupported server tool code_interpreter', err.status == 400, str(err))
+
 
 async def test_rpc():
     """Control channel over a Unix socket; only runs where Unix sockets exist (the host)."""
