@@ -5,6 +5,7 @@ CRASH    exit with code 3
 ASK      send a permission request and echo the client's answer back as a text chunk
 SLOW     stream text for several seconds from a thread; stop at once when session/cancel arrives,
          unless the prompt also says STUBBORN, in which case the cancel is ignored
+COUNTED  state the turn's token counts with the result of the turn
 
 With FAKE_REPLY_FILE set, the file's content is the answer. A file starting with HANG, AUTH_FAIL, QUOTA_FAIL,
 PARTIAL_AUTH, PARTIAL_FAIL (text first, then an error) or TOOLUSE stands for an environment that does not
@@ -30,6 +31,13 @@ def send(message):
 
 def update(session_id, payload):
     send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': session_id, 'update': payload}})
+
+
+def stated_usage(text):
+    """With COUNTED in the prompt, the result of the turn states what the turn used, as the real agent's does."""
+    if 'COUNTED' not in text:
+        return {}
+    return {'usage': {'inputTokens': 321, 'outputTokens': 12, 'thoughtTokens': 5, 'cachedReadTokens': 7, 'totalTokens': 333}}
 
 
 def stream(session_id, rid, stop):
@@ -112,7 +120,7 @@ for line in sys.stdin:
             for index in range(0, len(reply), 9):
                 update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply[index:index + 9]}})
             update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 120, 'outputTokens': 34}})
-            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn', **stated_usage(text)}})
             continue
         if 'HANG' in text:
             pending[session_id] = rid
@@ -130,7 +138,7 @@ for line in sys.stdin:
             update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'thinking %d' % index}})
             update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'chunk%d ' % index}})
         update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 10, 'outputTokens': 3}})
-        send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn', **stated_usage(text)}})
     elif method == 'session/cancel':
         session_id = params['sessionId']
         if session_id in pending:

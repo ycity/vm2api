@@ -98,7 +98,8 @@ def main():
     port = free_port()
     config = {'listen': '127.0.0.1:%d' % port, 'api_keys': ['test-key'], 'strategy': 'sticky', 'queue_seconds': 4,
               'request_seconds': 30, 'cooldown_seconds': 2, 'offline_seconds': 2, 'failure_limit': 2, 'sticky_wait': 1,
-              'probe_seconds': 2, 'environments': {name: {'socket': str(root / (name + '.sock')), 'max_workers': 2} for name in names}}
+              'probe_seconds': 2, 'vm2api': False,     # the host adapter has its own tests and the host's socket directory
+              'environments': {name: {'socket': str(root / (name + '.sock')), 'max_workers': 2} for name in names}}
     config_path = root / 'gateway.json'
     registry_path = root / 'envs.json'                 # empty: real environments on the host must not leak into the test
     registry_path.write_text('{"envs": {}}')
@@ -183,6 +184,17 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('prompt: carries system and user text and the no-tools choice',
           'Be terse.' in prompt and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt, prompt[:200])
     check('prompt: rules also sent as system-level appendix', all_hits()[-1]['appendix'] is True)
+    # The count the agent states with the result of the turn is preferred to what its context notices suggest.
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'COUNTED please'}]))
+    counted = json.loads(raw).get('usage') or {}
+    check('chat: the usage stated with the result of the turn', status == 200 and
+          (counted.get('prompt_tokens'), counted.get('completion_tokens'), counted.get('total_tokens')) == (321, 12, 333), counted)
+    check('chat: with its details', (counted.get('prompt_tokens_details') or {}).get('cached_tokens') == 7
+          and (counted.get('completion_tokens_details') or {}).get('reasoning_tokens') == 5, counted)
+    status, raw = call(port, 'POST', '/v1/chat/completions',
+                       chat([{'role': 'user', 'content': 'COUNTED stream'}], stream=True, stream_options={'include_usage': True}))
+    check('chat stream: the usage frame carries it too', status == 200
+          and any((event.get('usage') or {}).get('prompt_tokens') == 321 for event in frames(raw)), raw[-240:])
     status, raw = call(port, 'POST', '/v1/chat/completions',
                        chat([{'role': 'user', 'content': 'streaming please'}], stream=True, stream_options={'include_usage': True}))
     events = frames(raw)

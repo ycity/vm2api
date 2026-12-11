@@ -250,9 +250,10 @@ def normalise_usage(usage):
     if prompt is None and completion is None:
         return None
     return {'prompt': prompt or 0, 'completion': completion or 0,
-            'cached': number(usage.get('cacheRead'), usage.get('cache_read'), usage.get('cachedTokens'), usage.get('cached_tokens'),
-                               usage.get('cachedContentTokenCount')) or 0,
-            'reasoning': number(usage.get('reasoning'), usage.get('reasoningTokens'), usage.get('reasoning_tokens')) or 0}
+            'cached': number(usage.get('cacheRead'), usage.get('cache_read'), usage.get('cachedReadTokens'), usage.get('cachedTokens'),
+                               usage.get('cached_tokens'), usage.get('cachedContentTokenCount')) or 0,
+            'reasoning': number(usage.get('reasoning'), usage.get('reasoningTokens'), usage.get('reasoning_tokens'),
+                                usage.get('thoughtTokens'), usage.get('thought_tokens')) or 0}
 
 
 def sticky_key(request):
@@ -473,7 +474,7 @@ class Gateway:
                     raise rpc.RpcError(event.get('code'), event.get('message'))
 
             try:
-                await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
+                outcome = await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
             except rpc.RpcError as failure:
                 if failure.code == 'timeout':
                     raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
@@ -488,6 +489,12 @@ class Gateway:
                 raise ApiError(503, 'environment %s cannot be reached (%s)' % (env.name, failure), 'environment_unreachable') from None
             except asyncio.TimeoutError:
                 raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
+            # With the result of the turn the agent states what the turn used: counts, where there were
+            # only estimates from how full the context window is. Taken before the reply is completed,
+            # which is when protocols that report usage do so.
+            measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
+            if measured:
+                shape(('usage', measured))
             for item in parser.finish():
                 shape(item)
             reason = stop.get('stopReason') or 'end_turn'
@@ -748,8 +755,9 @@ def main():
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
         log('gateway', 'listening on %s' % gateway.config['listen'])
-        # Present in the configuration, even when empty: this gateway also answers vm2api as its Gemini host.
-        if 'vm2api' in gateway.config:
+        # This gateway also answers vm2api as its Gemini host, unless the configuration turns that off
+        # with "vm2api": false (a configuration written before the option existed has no such key).
+        if gateway.config.get('vm2api') is not False:
             await vmhost.serve(gateway, Handler)
         await gateway.watch()
 

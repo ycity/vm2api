@@ -2,6 +2,7 @@
 stand-in agent: run on Linux with `AGW_SRC=<source> python3 -I -B tests/test_envd.py`. Needs neither
 root nor systemd."""
 import asyncio
+import json
 import os
 import pathlib
 import sys
@@ -222,7 +223,78 @@ async def test_deadline_replaces_the_worker():
         await close(state)
 
 
+def test_usage_answer():
+    """What the official CLI answered to its quota command on a real account, shortened."""
+    document = {'conversation_id': '', 'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'description': '<text>', 'groups': [
+        {'name': 'Gemini Models', 'description': '<text>', 'buckets': [
+            {'id': 'gemini-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly', 'remaining_fraction': 0.94,
+             'reset_time': '2026-12-17T15:18:00Z'},
+            {'id': 'gemini-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h', 'remaining_fraction': 0.99,
+             'reset_time': '2026-12-11T12:49:52Z'}]},
+        {'name': 'Claude and GPT models', 'buckets': [
+            {'id': 'other-5h', 'window': '5h', 'remaining_fraction': 1, 'reset_time': None},
+            {'id': 'other-weekly', 'window': 'weekly', 'remaining_fraction': 1.4, 'reset_time': 'soon'},
+            {'id': 'gemini-5h', 'window': 'weekly', 'remaining_fraction': 0.5},        # an id already taken
+            {'id': 'other-daily', 'window': 'daily', 'remaining_fraction': 0.5},       # not a window vm2api knows
+            {'id': 'other-broken', 'window': '5h', 'remaining_fraction': 'many'}]}]}}}
+    # However the command lays it out, the whole document is taken, not a smaller object inside it.
+    whole = envd._json_object(json.dumps(document)) == document
+    indented = envd._json_object(json.dumps(document, indent=2)) == document
+    after_noise = envd._json_object('Loading something.\n' + json.dumps(document) + '\n') == document
+    check('usage: the answer is read as one document, on one line, indented, or after other text', whole and indented and after_noise)
+    check('usage: what is not JSON gives nothing', envd._json_object('') is None and envd._json_object('nothing here') is None
+          and envd._json_object('[1, 2]') is None)
+    groups = envd.usage_groups(document)
+    check('usage: groups and windows as vm2api keeps them', groups == [
+        {'name': 'Gemini Models', 'windows': [
+            {'id': 'gemini-5h', 'period': '5h', 'remaining_fraction': 0.99, 'reset_at': '2026-12-11T12:49:52Z'},
+            {'id': 'gemini-weekly', 'period': 'weekly', 'remaining_fraction': 0.94, 'reset_at': '2026-12-17T15:18:00Z'}]},
+        {'name': 'Claude and GPT models', 'windows': [
+            {'id': 'other-5h', 'period': '5h', 'remaining_fraction': 1, 'reset_at': None},
+            {'id': 'other-weekly', 'period': 'weekly', 'remaining_fraction': 1.0, 'reset_at': 'soon'}]}], groups)
+    check('usage: an answer about something else gives no group',
+          envd.usage_groups({'status': 'SUCCESS', 'command': {'name': 'models', 'data': {'groups': [{'name': 'x', 'buckets': []}]}}}) == [])
+    check('usage: nothing understandable gives no group', envd.usage_groups({}) == [] and envd.usage_groups([]) == [])
+
+
+def test_profile_link():
+    with tempfile.TemporaryDirectory() as root:
+        base = pathlib.Path(root)
+        state = envd.Daemon.__new__(envd.Daemon)
+        state.name = 'test'
+        original, envd.gemini_dir = envd.gemini_dir, lambda name: base
+        try:
+            (base / 'antigravity-acp').mkdir()
+            (base / 'antigravity-cli').mkdir()
+            (base / 'antigravity-cli' / 'cli.log').write_text('an earlier run\n')
+            state._link_profile()
+            link = base / 'antigravity-cli'
+            kept = [path for path in base.iterdir() if path.name.startswith('antigravity-cli.before-link-')]
+            check("profile: the quota command's directory is a link to the sign-in's",
+                  link.is_symlink() and os.readlink(link) == 'antigravity-acp', sorted(os.listdir(base)))
+            check('profile: the directory that was there is renamed, not deleted',
+                  len(kept) == 1 and (kept[0] / 'cli.log').read_text() == 'an earlier run\n', sorted(os.listdir(base)))
+            state._link_profile()
+            check('profile: repeating it changes nothing', len(os.listdir(base)) == 3, sorted(os.listdir(base)))
+        finally:
+            envd.gemini_dir = original
+
+
+async def test_usage_not_beside_a_turn():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        state.usage_running = False
+        state.runs['r1'] = [None, None]
+        answer = await state.op_usage({}, nothing)
+        check('usage: not asked for beside a turn',
+              answer == {'ok': False, 'code': 'busy', 'message': 'a turn is in progress in this environment'}, answer)
+        check('usage: and nothing was started', state.usage_running is False, state.usage_running)
+
+
 async def main():
+    test_usage_answer()
+    test_profile_link()
+    await test_usage_not_beside_a_turn()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()
     await test_silent_worker_is_replaced()
