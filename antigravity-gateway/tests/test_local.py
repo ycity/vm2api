@@ -246,6 +246,28 @@ def test_parsing():
     check('responses codex: Responses-style tool_choice object',
           oai_resp._tool_choice({'type': 'function', 'name': 'exec_command'}) == {'name': 'exec_command'}
           and oai_resp._tool_choice({'type': 'custom', 'name': 'apply_patch'}) == {'name': 'apply_patch'})
+    # What the Codex client sends for apply_patch is the patch grammar; the models here only write a patch
+    # in that grammar if they have read it.
+    grammar = req['tools'][1]['description']
+    check('responses codex: a custom tool carries the grammar the client stated, and how it is called here',
+          'Patch files' in grammar and 'start: /.+/' in grammar and 'lark grammar' in grammar
+          and 'Call it with its `input` argument' in grammar, grammar)
+    shell = req['tools'][3]
+    parameters = shell['parameters']
+    check('responses codex: the local shell tool comes with the action the client reads back',
+          bool(shell['description']) and parameters['required'] == ['command']
+          and parameters['properties']['command']['type'] == 'array'
+          and parameters['properties']['command']['items'] == {'type': 'string'}, shell)
+    plain = {'tool_kinds': {'local_shell': 'local_shell', 'tool_search': 'tool_search'}}
+    call = oai_resp._call_item(plain, {'id': 'c9', 'name': 'local_shell', 'arguments': '{"cmd": "ls -la \\"a b\\"", "type": "exec"}'})
+    check('responses codex: a local shell call is an exec action whose command is a list',
+          call['type'] == 'local_shell_call' and call['action'] == {'type': 'exec', 'command': ['ls', '-la', 'a b']}, call)
+    call = oai_resp._call_item(plain, {'id': 'c9', 'name': 'local_shell', 'arguments': {'command': ['ls'], 'timeout_ms': 5000}})
+    check('responses codex: a local shell call that is already a list is left as it is',
+          call['action'] == {'type': 'exec', 'command': ['ls'], 'timeout_ms': 5000}, call)
+    call = oai_resp._call_item(plain, {'id': 'c10', 'name': 'tool_search', 'arguments': '{"queries": ["weather"]}'})
+    check('responses codex: a tool search call states its arguments as an object',
+          call['type'] == 'tool_search_call' and call['arguments'] == {'queries': ['weather']}, call)
     try:
         oai_resp.parse({'model': 'x', 'input': 'hi', 'tools': [{'type': 'code_interpreter'}]}, {}, {})
         check('responses codex: still rejects unsupported server tool code_interpreter', False)

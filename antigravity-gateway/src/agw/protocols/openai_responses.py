@@ -1,5 +1,6 @@
 """OpenAI Responses: POST /v1/responses."""
 import json
+import shlex
 
 from ..api import ApiError, estimate_tokens, new_id, now, sse, token_counts
 from .openai_chat import FINISH, _error_body
@@ -10,6 +11,15 @@ BUILTIN_CLIENT_TOOLS = ('local_shell', 'shell', 'apply_patch', 'computer', 'comp
 OUTPUT_KINDS = ('function_call_output', 'custom_tool_call_output', 'local_shell_call_output',
                 'shell_call_output', 'apply_patch_call_output', 'computer_call_output', 'tool_search_output')
 COMPACTION_KINDS = ('compaction', 'compaction_summary')
+# OpenAI's clients send their built-in local shell tool as `{"type": "local_shell"}` with nothing else, and
+# read the call back as an action whose `command` is a list (the Codex client does). The models behind this
+# gateway know nothing of it unless told, so they are told.
+LOCAL_SHELL_DESCRIPTION = 'Runs a command on the computer and returns what it printed.'
+LOCAL_SHELL_PARAMETERS = {'type': 'object', 'required': ['command'], 'properties': {
+    'command': {'type': 'array', 'items': {'type': 'string'}, 'description': 'The command and its arguments, one entry each.'},
+    'timeout_ms': {'type': 'integer', 'description': 'How long the command may run.'},
+    'working_directory': {'type': 'string'}, 'user': {'type': 'string'},
+    'env': {'type': 'object', 'description': 'Environment variables and their values.'}}}
 
 
 def _compaction_text(item):
@@ -91,10 +101,20 @@ def _add_tools(raw_tools, tools, tool_kinds, tool_namespaces, namespace=''):
                 raise ApiError(400, 'custom tool name is required', param='tools')
             name = _full_name(raw_name, namespace)
             fmt = source.get('format') or tool.get('format')
+            description = str(source.get('description') or tool.get('description') or '')
             input_desc = 'Raw text input for this custom tool.'
             if isinstance(fmt, dict) and isinstance(fmt.get('definition'), str) and fmt['definition'].strip():
-                input_desc = 'Raw text input matching %s grammar.' % (fmt.get('syntax') or fmt.get('type') or 'the tool')
-            tools.append({'name': name, 'description': str(source.get('description') or tool.get('description') or ''),
+                syntax = fmt.get('syntax') or fmt.get('type') or 'the tool'
+                input_desc = 'Raw text input matching %s grammar.' % syntax
+                # The client states the grammar the input has to follow (the Codex client does, for its
+                # apply_patch tool). The models behind this gateway are not held to a grammar while they
+                # write, as OpenAI's are, so the grammar goes where they can read it.
+                grammar = 'The input is text in this %s grammar:\n%s' % (syntax, fmt['definition'].strip())
+                description = (description + '\n\n' if description else '') + grammar
+            # Here every tool is called with its arguments as JSON, whatever the client's description says of it.
+            how = 'Call it with its `input` argument holding the whole text: here the call is made with JSON.'
+            description = description + '\n\n' + how if description else how
+            tools.append({'name': name, 'description': description,
                           'parameters': {'type': 'object', 'properties': {'input': {'type': 'string', 'description': input_desc}},
                                          'required': ['input']}})
             tool_kinds[name] = 'custom'
@@ -103,8 +123,10 @@ def _add_tools(raw_tools, tools, tool_kinds, tool_namespaces, namespace=''):
             continue
         if kind in BUILTIN_CLIENT_TOOLS:
             canonical = 'computer' if kind == 'computer_use_preview' else kind
-            tools.append({'name': canonical, 'description': str(tool.get('description') or ''),
-                          'parameters': tool.get('parameters') or {'type': 'object', 'properties': {}}})
+            known = canonical == 'local_shell'
+            tools.append({'name': canonical,
+                          'description': str(tool.get('description') or (LOCAL_SHELL_DESCRIPTION if known else '')),
+                          'parameters': tool.get('parameters') or (LOCAL_SHELL_PARAMETERS if known else {'type': 'object', 'properties': {}})})
             tool_kinds[canonical] = canonical
             continue
         if kind != 'function':
@@ -299,8 +321,19 @@ def _call_item(request, call):
             item['namespace'] = ns
         return item
     if kind == 'local_shell':
-        action = dict({'type': 'exec'}, **_args_dict(call['arguments']))
-        return {'id': new_id('lsh'), 'type': 'local_shell_call', 'status': 'completed', 'call_id': call['id'], 'action': action}
+        given = _args_dict(call['arguments'])
+        args = {key: value for key, value in given.items() if key not in ('type', 'cmd')}
+        command = given.get('command', given.get('cmd'))
+        if isinstance(command, str):
+            # The client reads the command as a list: a line is split the way a shell would.
+            try:
+                command = shlex.split(command)
+            except ValueError:
+                command = [command]
+        if isinstance(command, list):
+            args['command'] = [str(word) for word in command]
+        return {'id': new_id('lsh'), 'type': 'local_shell_call', 'status': 'completed', 'call_id': call['id'],
+                'action': dict({'type': 'exec'}, **args)}
     if kind == 'shell':
         return {'id': new_id('sh'), 'type': 'shell_call', 'status': 'completed', 'call_id': call['id'], 'action': _args_dict(call['arguments'])}
     if kind == 'apply_patch':
@@ -314,7 +347,9 @@ def _call_item(request, call):
             item['action'] = args
         return item
     if kind == 'tool_search':
-        return {'id': new_id('ts'), 'type': 'tool_search_call', 'status': 'completed', 'call_id': call['id'], 'arguments': call['arguments']}
+        # An object, as OpenAI's clients read it; the agent states arguments as a line of JSON.
+        return {'id': new_id('ts'), 'type': 'tool_search_call', 'status': 'completed', 'call_id': call['id'],
+                'arguments': _args_dict(call['arguments'])}
     item = {'id': new_id('fc'), 'type': 'function_call', 'status': 'completed', 'call_id': call['id'],
             'name': raw_name, 'arguments': call['arguments']}
     if ns:
