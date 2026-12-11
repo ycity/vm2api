@@ -109,12 +109,16 @@ def parse(body, params, query):
 
 def _usage(result, request):
     prompt, completion = token_counts(result, request)
-    usage = {'promptTokenCount': prompt, 'candidatesTokenCount': completion, 'totalTokenCount': prompt + completion}
-    if result.usage:
-        if result.usage.get('cached'):
-            usage['cachedContentTokenCount'] = result.usage['cached']
-        if result.usage.get('reasoning'):
-            usage['thoughtsTokenCount'] = result.usage['reasoning']
+    cached = (result.usage or {}).get('cached') or 0
+    reasoning = (result.usage or {}).get('reasoning') or 0
+    # Gemini promptTokenCount includes cachedContentTokenCount; candidatesTokenCount excludes thoughtsTokenCount.
+    total_prompt = prompt + cached
+    candidates = max(0, completion - reasoning) if reasoning and completion >= reasoning else completion
+    usage = {'promptTokenCount': total_prompt, 'candidatesTokenCount': candidates, 'totalTokenCount': total_prompt + completion}
+    if cached:
+        usage['cachedContentTokenCount'] = cached
+    if reasoning:
+        usage['thoughtsTokenCount'] = reasoning
     return usage
 
 

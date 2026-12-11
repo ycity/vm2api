@@ -91,8 +91,11 @@ def _items(result):
 
 def _usage(request, result):
     prompt, completion = token_counts(result, request)
-    return {'input_tokens': prompt, 'output_tokens': completion, 'total_tokens': prompt + completion,
-            'input_tokens_details': {'cached_tokens': (result.usage or {}).get('cached', 0)},
+    cached = (result.usage or {}).get('cached') or 0
+    # OpenAI Responses input_tokens includes input_tokens_details.cached_tokens.
+    total_prompt = prompt + cached
+    return {'input_tokens': total_prompt, 'output_tokens': completion, 'total_tokens': total_prompt + completion,
+            'input_tokens_details': {'cached_tokens': cached},
             'output_tokens_details': {'reasoning_tokens': (result.usage or {}).get('reasoning', 0)}}
 
 
