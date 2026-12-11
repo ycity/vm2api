@@ -74,7 +74,9 @@ vm2api 不直接管 Gemini 环境，而是通过本机套接字向一个“宿�
    VM2API_GEMINI_SOCKET_DIR=/var/lib/antigravity-gateway/vm2api
    ```
 
-   `docker-compose.yml` 把这个目录只读挂载到容器里控制面找套接字的位置。vm2api 的安装器看到 `VM2API_GEMINI_HOST=gateway`，会停用并掩蔽自带的 `vm2api-gemini.service`、`vm2api-gemini-maintenance.service`（它们管理的是另一套需要付费席位的运行时，数据留在 `/var/lib/vm2api-gemini/`）。要切回去：删掉 `.env` 里这两行，重建控制面容器，执行 `install.sh prepare-gemini`。
+   `docker-compose.yml` 把这个目录只读挂载到容器里控制面找套接字的位置。vm2api 的安装器看到 `VM2API_GEMINI_HOST=gateway`，会停用自带的 `vm2api-gemini.service`、`vm2api-gemini-maintenance.service`，并给它们各加一条拒绝启动的 drop-in（单元文件原样保留；它们管理的是另一套需要付费席位的运行时，数据留在 `/var/lib/vm2api-gemini/`）。要切回去：删掉 `.env` 里这两行，重建控制面容器，执行 `install.sh prepare-gemini`，它会移除这两条 drop-in。
+
+**如果用的是上游的安装器或面板里的升级按钮**：`docker-compose.yml` 每次都会被换成上游模板，上面那行挂载设置随之丢失。把挂载直接写进不会被替换的 `docker-compose.override.yml` 就不怕：在 `services.vm2api.volumes` 下加一行 `- /var/lib/antigravity-gateway/vm2api:/run/vm2api-gemini:ro`（容器内路径相同的挂载会覆盖主文件里的那一条）。
 3. 在 vm2api 的代理页登记环境的出口代理，再认领已经建好的环境：`agw vm2api adopt <名字> --proxy-id <vm2api 里的代理编号>`。以后新建的环境直接在面板里建，不需要这一步。
 
 模型名在面板里按 vm2api 的约定显示：Google 的保持原名（`gemini-4-neon`），其余加 `ag-` 前缀（`ag-claude-sonnet-5-5`）。

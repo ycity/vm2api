@@ -1509,24 +1509,57 @@ PY
 # The Antigravity gateway of this repository (antigravity-gateway/) answers as the Gemini host instead
 # of vm2api-gemini.service when .env says so: VM2API_GEMINI_HOST=gateway, with the directory of its
 # socket in VM2API_GEMINI_SOCKET_DIR (docker-compose.yml mounts it where the control plane looks).
+GEMINI_HOST_UNIT_DIR="${GEMINI_HOST_UNIT_DIR:-/etc/systemd/system}"
+# What keeps the host of this install down while the gateway answers. Its unit files are left as they
+# are: they carry the operator's payload arguments, and `systemctl mask` would either fail (the files
+# are in /etc/systemd/system) or, with --force, replace them by links to /dev/null. A drop-in refuses
+# every start instead, and is removed again when the setting is gone.
+GEMINI_HOST_REFUSAL='90-antigravity-gateway-host.conf'
+
 gemini_host_is_gateway() {
   local setting="${VM2API_GEMINI_HOST-$(env_get VM2API_GEMINI_HOST)}"
   [ "$setting" = gateway ]
+}
+
+stock_gemini_host_aside() {
+  local directory="$1" unit
+  for unit in vm2api-gemini.service vm2api-gemini-maintenance.service; do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    mkdir -p "${GEMINI_HOST_UNIT_DIR}/${unit}.d"
+    printf '%s\n' \
+      '# Written by deploy/install.sh while VM2API_GEMINI_HOST=gateway is in the .env of vm2api: the' \
+      '# Antigravity gateway answers as its Gemini host, so this service must not start by any route.' \
+      '[Unit]' \
+      'RefuseManualStart=yes' \
+      "ConditionPathExists=!${directory}" \
+      > "${GEMINI_HOST_UNIT_DIR}/${unit}.d/${GEMINI_HOST_REFUSAL}"
+  done
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+stock_gemini_host_back() {
+  local unit
+  for unit in vm2api-gemini.service vm2api-gemini-maintenance.service; do
+    rm -f "${GEMINI_HOST_UNIT_DIR}/${unit}.d/${GEMINI_HOST_REFUSAL}"
+    rmdir "${GEMINI_HOST_UNIT_DIR}/${unit}.d" 2>/dev/null || true
+  done
+  systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 gateway_gemini_host() (
   local directory="${VM2API_GEMINI_SOCKET_DIR-$(env_get VM2API_GEMINI_SOCKET_DIR)}" unit
   directory="${directory:-/var/lib/antigravity-gateway/vm2api}"
   # The host of this install must not answer next to the gateway: neither now nor after a reboot.
+  stock_gemini_host_aside "$directory"
   for unit in vm2api-gemini.service vm2api-gemini-maintenance.service; do
-    systemctl disable --now "$unit" >/dev/null 2>&1 || true
-    systemctl mask "$unit" >/dev/null 2>&1 || true
+    [ "$(systemctl is-active "$unit" 2>/dev/null)" = inactive ] ||
+      warn "自带的 ${unit} 没有停下（$(systemctl is-active "$unit" 2>/dev/null)）；不应让它在网关之外应答"
   done
   if [ ! -S "${directory}/control.sock" ]; then
     warn "Antigravity 网关未在 ${directory}/control.sock 应答；控制面继续，请修复网关后执行 agw vm2api check"
     return 1
   fi
-  ok "Gemini 宿主为 Antigravity 网关（${directory}/control.sock）；自带的宿主服务已停用并掩蔽"
+  ok "Gemini 宿主为 Antigravity 网关（${directory}/control.sock）；自带的宿主服务已停用并禁止启动"
   if command -v agw >/dev/null 2>&1; then
     agw vm2api check || warn "vm2api 与网关的约定有变化，见上方；详见 antigravity-gateway/README.md"
   else
@@ -1548,8 +1581,8 @@ prepare_gemini_host() (
     gateway_gemini_host
     return $?
   fi
-  # Back from the gateway to this host, whose units were masked while the gateway answered.
-  systemctl unmask vm2api-gemini.service vm2api-gemini-maintenance.service >/dev/null 2>&1 || true
+  # Back from the gateway to the host of this install, kept down by a drop-in while the gateway answered.
+  stock_gemini_host_back
   if [ -z "$source" ] && { [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ]; }; then
     info "Gemini 宿主仅支持 Linux amd64，已跳过"
     return 0
@@ -2664,7 +2697,7 @@ start_stack() {
         return
       fi
     fi
-    err "docker compose 失败。日志: docker logs ${SERVICE_NAME}"
+    err "docker compose 失败。日志: docker logs $(control_container)"
     exit 1
   fi
   info "先构建源码镜像，成功后重建控制面"
@@ -2880,22 +2913,23 @@ cmd_vm_maintain() {
   [ "$MAINTAIN_STRICT" = 1 ] && args+=(--strict)
   [ "$MAINTAIN_OFFLINE" = 1 ] && args+=(--offline)
 
-  local rc=0
-  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/scripts/vm-maintain.mjs，请先升级控制面版本"
+  local rc=0 container
+  container="$(control_container)"
+  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+    if ! docker exec "$container" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      err "控制面容器 ${container} 中未找到 /opt/vm2api/scripts/vm-maintain.mjs，请先升级控制面版本"
       return 1
     fi
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
+    docker exec "$container" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
     return "$rc"
   fi
 
   if [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ] && command -v node >/dev/null 2>&1; then
     if [ "$MAINTAIN_OFFLINE" != 1 ]; then
       if [ "$MAINTAIN_JSON" = 1 ]; then
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
+        warn "控制面容器 ${container} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
       else
-        warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain"
+        warn "控制面容器 ${container} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain"
       fi
       args+=(--offline)
     fi
@@ -2903,7 +2937,7 @@ cmd_vm_maintain() {
     return "$rc"
   fi
 
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/scripts/vm-maintain.mjs），请先启动控制面后重试"
+  err "控制面容器 ${container} 未运行（且本机无 ${INSTALL_DIR}/scripts/vm-maintain.mjs），请先启动控制面后重试"
   return 1
 }
 
@@ -2916,11 +2950,13 @@ run_upgrade_vm_maintain() {
     warn "蓝绿部署（bluegreen/active=$(cat "${INSTALL_DIR}/bluegreen/active")）：尚未切换运行容器，跳过自动 VM 巡检修复；切换后可执行 vm-maintain --apply"
     return 0
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+  if ! docker exec "$container" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
     warn "当前控制面镜像未包含 scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
     return 0
   fi
@@ -2928,7 +2964,7 @@ run_upgrade_vm_maintain() {
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$container" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi

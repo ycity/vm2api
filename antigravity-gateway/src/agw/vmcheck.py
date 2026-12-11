@@ -318,7 +318,7 @@ def check(source=None, dump=False):
         (VM2API_DIR / 'VERSION').read_text().strip() if (VM2API_DIR / 'VERSION').is_file() else 'not installed here',
         VERSION, ', '.join(running) or 'none'))
     if running:
-        print('INFO  while the control plane is pointed at the gateway, the services above are not used; stop and mask them'
-              ' if they are not meant to come back')
+        print('INFO  while the control plane is pointed at the gateway, the services above are not used; with'
+              ' VM2API_GEMINI_HOST=gateway in its .env, the installer\'s prepare-gemini stops them and keeps them down')
     print('%d passed, %d failed' % (good, bad))
     return 1 if bad else 0
