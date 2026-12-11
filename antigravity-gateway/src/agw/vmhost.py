@@ -69,7 +69,6 @@ UNSUPPORTED = {
     'license-machine-code': 'no seat is needed for these environments',
     'license-activate': 'no seat is needed for these environments',
     'license-status': 'no seat is needed for these environments',
-    'license-release-candidate': 'no seat is needed for these environments',
     'license-clear': 'no seat is needed for these environments',
     'terminal-start': 'terminals into an environment are not provided',
     'terminal-io': 'terminals into an environment are not provided',
@@ -566,6 +565,12 @@ class Host:
         self.gateway.refresh()
         log('vmhost', 'environment %s removed at vm2api\'s request' % name)
         return {'ok': True, 'id': body.get('id')}
+
+    async def op_license_release_candidate(self, body):
+        """vm2api asks before deleting or disabling an environment whether a seat permit must be released.
+        This gateway holds no seat permits, so there is never one to release."""
+        self.env(body)
+        return {'ok': True, 'id': body.get('id'), 'permit_sha256': None}
 
     async def op_enable(self, body):
         name = self.env(body)

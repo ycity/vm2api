@@ -253,7 +253,9 @@ class Daemon:
         uses `antigravity-cli` next to it, so a symbolic link from one to the other is what lets the
         official command see the sign-in. A real directory of that name, left by a run before the link
         existed, is renamed rather than deleted."""
-        link = gemini_dir(self.name) / 'antigravity-cli'
+        root = gemini_dir(self.name)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        link = root / 'antigravity-cli'
         if link.is_symlink():
             if os.readlink(link) == 'antigravity-acp':
                 return

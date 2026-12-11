@@ -453,6 +453,13 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, _, raw = ask('GET', '/list', None, control)
     check('operations are posts', status == 405, raw[:200])
 
+    status, body = op('license-release-candidate', {'id': alpha})
+    check('license-release-candidate: reports no seat permit to release',
+          status == 200 and body.get('ok') is True and body.get('permit_sha256') is None, body)
+    status, body = op('license-release-candidate', {'id': 'gemini-' + '0' * 24})
+    check('license-release-candidate: unknown environment is not found',
+          status == 404 and body.get('code') == 'gemini_environment_not_found', body)
+
     status, body = op('clear-eligibility', {'id': alpha, 'verified': True})
     check('clear-eligibility: acknowledged', status == 200 and body['cleared'] is True and body['id'] == alpha, body)
 
