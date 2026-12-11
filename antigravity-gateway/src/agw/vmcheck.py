@@ -239,8 +239,12 @@ def _fits(expected, actual):
 
 def differences(expected, facts, prefix=''):
     """Every fact that is not as expected, as (where, what was measured instead; None when absent).
-    An expected table that is itself a table is gone into, so that each fact is named on its own."""
+    An expected table that is itself a table is gone into, so that each fact is named on its own.
+    A fact of which nothing particular is expected (None) is not reported, whether it was measured or not:
+    a measurement leaves out what does not apply, such as the `stream` field of a Gemini turn body."""
     for path, wanted in expected.items():
+        if wanted is None:
+            continue
         got, present = _at(facts, path)
         where = prefix + path
         if not present:
