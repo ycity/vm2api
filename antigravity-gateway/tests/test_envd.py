@@ -259,16 +259,20 @@ def test_usage_answer():
 
 def test_profile_link():
     with tempfile.TemporaryDirectory() as root:
-        base = pathlib.Path(root)
+        base = pathlib.Path(root) / 'fresh' / '.gemini'
         state = envd.Daemon.__new__(envd.Daemon)
         state.name = 'test'
         original, envd.gemini_dir = envd.gemini_dir, lambda name: base
         try:
+            state._link_profile()
+            link = base / 'antigravity-cli'
+            check('profile: creates a missing .gemini directory before linking',
+                  base.is_dir() and link.is_symlink() and os.readlink(link) == 'antigravity-acp', sorted(os.listdir(base)) if base.is_dir() else None)
+            link.unlink()
             (base / 'antigravity-acp').mkdir()
             (base / 'antigravity-cli').mkdir()
             (base / 'antigravity-cli' / 'cli.log').write_text('an earlier run\n')
             state._link_profile()
-            link = base / 'antigravity-cli'
             kept = [path for path in base.iterdir() if path.name.startswith('antigravity-cli.before-link-')]
             check("profile: the quota command's directory is a link to the sign-in's",
                   link.is_symlink() and os.readlink(link) == 'antigravity-acp', sorted(os.listdir(base)))
