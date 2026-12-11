@@ -16,10 +16,12 @@ stage="$(mktemp -d "${target%/*}/.antigravity-gateway.XXXXXX")"
 previous="${target%/*}/.antigravity-gateway.previous"
 finish() { rm -rf "$stage"; }
 trap finish EXIT
-for item in src/run.py src/agw selftest README.md tests/testproxy.py; do
-  [ -e "$here/$item" ] || continue
-  mkdir -p "$stage/$(dirname "$item")"
-  cp -r "$here/$item" "$stage/$item"
+# In a checkout the program lies under src/; installed, run.py and agw/ lie at the root.
+copy() { mkdir -p "$stage/$(dirname "$2")"; cp -r "$here/$1" "$stage/$2"; }
+copy src/run.py run.py
+copy src/agw agw
+for item in selftest README.md tests/testproxy.py; do
+  [ -e "$here/$item" ] && copy "$item" "$item"
 done
 find "$stage" -name __pycache__ -prune -exec rm -rf {} +
 if grep -rIl $'\r' "$stage" --include='*.py' --include='*.sh' --include='*.mjs' | grep -q .; then
