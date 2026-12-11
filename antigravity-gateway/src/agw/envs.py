@@ -497,14 +497,15 @@ def restart(name):
     print('environment %s restarted' % name)
 
 
-def vm2api_patch(name, **fields):
-    """Change what vm2api is told about an environment. Fields left out or set to None keep their value."""
+def vm2api_patch(environment, **fields):
+    """Change what vm2api is told about an environment. Fields left out or set to None keep their value.
+    (The environment is not called `name` here: `name` is one of vm2api's fields, the title in its panel.)"""
     need_root()
     registry = load_registry()
-    entry = registry['envs'].get(name)
+    entry = registry['envs'].get(environment)
     if entry is None:
-        raise SystemExit('no environment named %s' % name)
-    record = entry.setdefault('vm2api', {'id': vm2api_id(name), 'name': name, 'added': now()})
+        raise SystemExit('no environment named %s' % environment)
+    record = entry.setdefault('vm2api', {'id': vm2api_id(environment), 'name': environment, 'added': now()})
     record.update({key: value for key, value in fields.items() if value is not None})
     entry['changed'] = now()
     save_registry(registry)

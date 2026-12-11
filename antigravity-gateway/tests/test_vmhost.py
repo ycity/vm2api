@@ -27,7 +27,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 SRC = os.environ.get('AGW_SRC') or str(HERE.parent / 'src')
 sys.path.insert(0, SRC)
 
-from agw import hostadmin, rpc, vmcheck  # noqa: E402
+from agw import envs, hostadmin, rpc, vmcheck  # noqa: E402
 from agw.common import vm2api_id  # noqa: E402
 
 failures = []
@@ -738,6 +738,7 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
         helper_tests(root)
     check('helper: what the operations printed went to the journal, three times', journal.getvalue().count('another proxy') == 3,
           journal.getvalue())
+    adopt_tests(root)
 
     # ---- the check against vm2api's own client ----------------------------------------------------------------------
 
@@ -859,8 +860,8 @@ def helper_tests(root):
         def set_workers(self, name, limit, restart=False):
             self.calls.append(('workers', name, limit, restart))
 
-        def vm2api_patch(self, name, **fields):
-            self.calls.append(('record', name, fields))
+        def vm2api_patch(self, environment, **fields):
+            self.calls.append(('record', environment, fields))
 
         def store_identity(self, name, identity):
             self.calls.append(('identity', name, identity))
@@ -914,6 +915,67 @@ def helper_tests(root):
     answer = hostadmin.handle({'op': 'proxy', 'name': 'alpha', 'proxy_url': 'http://last:9'}, envs)
     check('helper: what an operation printed never ends up in the answer',
           answer == {'ok': True, 'result': {'previous': 'http://after:2'}}, answer)
+
+
+def adopt_tests(root):
+    """`envs.adopt`, `envs.vm2api_patch` and `envs.vm2api_forget` on a temporary registry, without root."""
+    box = root / 'adopt-box'
+    box.mkdir(exist_ok=True)
+    reg_file = box / 'envs.json'
+    state = {'envs': {'alpha': {'enabled': True, 'max_workers': 2, 'uid': 30010, 'hostname': 'agw-a', 'created': stamp()}}}
+    reg_file.write_text(json.dumps(state))
+    proxy_path = box / 'alpha.proxy'
+    proxy_path.write_text(PROXY + '\n')
+    ident_path = box / 'alpha.identity.json'
+    ident_path.write_text('{"computer_profile": {}}\n')
+
+    saved = (envs.need_root, envs.load_registry, envs.save_registry, envs.proxy_file, envs.identity_file)
+    try:
+        envs.need_root = lambda: None
+        envs.load_registry = lambda: json.loads(reg_file.read_text())
+        envs.save_registry = lambda data: reg_file.write_text(json.dumps(data))
+        envs.proxy_file = lambda name: box / (name + '.proxy')
+        envs.identity_file = lambda name: box / (name + '.identity.json')
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            envs.adopt('alpha', proxy_id='px-adopt1')
+        rec = json.loads(reg_file.read_text())['envs']['alpha'].get('vm2api') or {}
+        check('adopt: registers the environment with its default name and proxy digest',
+              rec.get('id') == vm2api_id('alpha') and rec.get('name') == 'alpha'
+              and rec.get('proxy_id') == 'px-adopt1' and rec.get('proxy_sha256') == digest(PROXY), rec)
+
+        added = rec.get('added')
+        with contextlib.redirect_stdout(io.StringIO()):
+            envs.adopt('alpha', display_name='Alpha Panel', proxy_id='px-adopt2')
+        rec = json.loads(reg_file.read_text())['envs']['alpha'].get('vm2api') or {}
+        check('adopt: updates panel display name and proxy without losing id or added',
+              rec.get('id') == vm2api_id('alpha') and rec.get('added') == added
+              and rec.get('name') == 'Alpha Panel' and rec.get('proxy_id') == 'px-adopt2', rec)
+
+        patched = envs.vm2api_patch('alpha', name='Renamed', email='alpha@example.com', proxy_id=None)
+        check('vm2api_patch: accepts panel name alongside environment without clashing and skips None',
+              patched.get('name') == 'Renamed' and patched.get('email') == 'alpha@example.com'
+              and patched.get('proxy_id') == 'px-adopt2', patched)
+
+        for label, call in (
+            ('missing env', lambda: envs.adopt('nope', proxy_id='px-1')),
+            ('bad proxy id', lambda: envs.adopt('alpha', proxy_id='bad id!')),
+            ('multiline display name', lambda: envs.adopt('alpha', display_name='a\nb', proxy_id='px-1')),
+        ):
+            try:
+                call()
+                check('adopt: refuses %s' % label, False)
+            except SystemExit:
+                check('adopt: refuses %s' % label, True)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            envs.vm2api_forget('alpha')
+        after = json.loads(reg_file.read_text())['envs']['alpha']
+        check('vm2api_forget: clears panel record and identity while keeping the environment',
+              'vm2api' not in after and not ident_path.exists() and after.get('hostname') == 'agw-a', after)
+    finally:
+        envs.need_root, envs.load_registry, envs.save_registry, envs.proxy_file, envs.identity_file = saved
 
 
 if __name__ == '__main__':
