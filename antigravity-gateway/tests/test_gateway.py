@@ -185,16 +185,35 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           'Be terse.' in prompt and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt, prompt[:200])
     check('prompt: rules also sent as system-level appendix', all_hits()[-1]['appendix'] is True)
     # The count the agent states with the result of the turn is preferred to what its context notices suggest.
+    # ACP reports uncached inputTokens separately from cachedReadTokens (321 + 7 = 328 total prompt);
+    # OpenAI and Gemini include cached tokens in prompt/input counts, while Anthropic keeps them separate.
     status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'COUNTED please'}]))
     counted = json.loads(raw).get('usage') or {}
     check('chat: the usage stated with the result of the turn', status == 200 and
-          (counted.get('prompt_tokens'), counted.get('completion_tokens'), counted.get('total_tokens')) == (321, 12, 333), counted)
+          (counted.get('prompt_tokens'), counted.get('completion_tokens'), counted.get('total_tokens')) == (328, 12, 340), counted)
     check('chat: with its details', (counted.get('prompt_tokens_details') or {}).get('cached_tokens') == 7
           and (counted.get('completion_tokens_details') or {}).get('reasoning_tokens') == 5, counted)
     status, raw = call(port, 'POST', '/v1/chat/completions',
                        chat([{'role': 'user', 'content': 'COUNTED stream'}], stream=True, stream_options={'include_usage': True}))
     check('chat stream: the usage frame carries it too', status == 200
-          and any((event.get('usage') or {}).get('prompt_tokens') == 321 for event in frames(raw)), raw[-240:])
+          and any((event.get('usage') or {}).get('prompt_tokens') == 328 for event in frames(raw)), raw[-240:])
+    status, raw = call(port, 'POST', '/v1/messages',
+                       {'model': 'fake-pro', 'max_tokens': 64, 'messages': [{'role': 'user', 'content': 'COUNTED anthropic'}]})
+    acount = json.loads(raw).get('usage') or {}
+    check('anthropic: keeps uncached input_tokens separate from cache_read_input_tokens', status == 200
+          and (acount.get('input_tokens'), acount.get('cache_read_input_tokens'), acount.get('output_tokens')) == (321, 7, 12), acount)
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': 'COUNTED responses'})
+    rcount = json.loads(raw).get('usage') or {}
+    check('responses: input_tokens includes cached_tokens', status == 200
+          and (rcount.get('input_tokens'), (rcount.get('input_tokens_details') or {}).get('cached_tokens'),
+               rcount.get('output_tokens'), rcount.get('total_tokens')) == (328, 7, 12, 340), rcount)
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent',
+                       {'contents': [{'role': 'user', 'parts': [{'text': 'COUNTED gemini'}]}]})
+    gcount = json.loads(raw).get('usageMetadata') or {}
+    check('gemini: promptTokenCount includes cached and candidatesTokenCount excludes thoughts', status == 200
+          and (gcount.get('promptTokenCount'), gcount.get('cachedContentTokenCount'),
+               gcount.get('candidatesTokenCount'), gcount.get('thoughtsTokenCount'), gcount.get('totalTokenCount'))
+          == (328, 7, 7, 5, 340), gcount)
     status, raw = call(port, 'POST', '/v1/chat/completions',
                        chat([{'role': 'user', 'content': 'streaming please'}], stream=True, stream_options={'include_usage': True}))
     events = frames(raw)

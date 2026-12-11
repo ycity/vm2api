@@ -84,9 +84,12 @@ def parse(body, params, query):
 
 def _usage(request, result):
     prompt, completion = token_counts(result, request)
-    usage = {'prompt_tokens': prompt, 'completion_tokens': completion, 'total_tokens': prompt + completion}
+    cached = (result.usage or {}).get('cached') or 0
+    # ACP reports uncached inputTokens separately from cachedReadTokens; OpenAI's prompt_tokens includes cached_tokens.
+    total_prompt = prompt + cached
+    usage = {'prompt_tokens': total_prompt, 'completion_tokens': completion, 'total_tokens': total_prompt + completion}
     if result.usage and ('cached' in result.usage or 'reasoning' in result.usage):
-        usage['prompt_tokens_details'] = {'cached_tokens': result.usage.get('cached') or 0}
+        usage['prompt_tokens_details'] = {'cached_tokens': cached}
         usage['completion_tokens_details'] = {'reasoning_tokens': result.usage.get('reasoning') or 0}
     return usage
 
