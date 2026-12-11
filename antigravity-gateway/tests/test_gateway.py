@@ -1,0 +1,632 @@
+"""End-to-end tests of the gateway against two fake environments.
+
+Host only (needs Unix sockets), needing neither root nor a deployment:
+    python3 -I -B test_gateway.py            (or: AGW_SRC=<directory holding run.py> python3 -I -B test_gateway.py)
+Starts two fake environment daemons and a real gateway process on a free loopback port, then drives
+the four inbound protocols over HTTP. Everything stays in a temporary directory."""
+import http.client
+import hashlib
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+SRC = os.environ.get('AGW_SRC') or str(HERE.parent / 'src')
+failures = []
+
+
+def check(label, condition, detail=''):
+    print('%-4s %s %s' % ('ok' if condition else 'FAIL', label, '' if condition else str(detail)[:300]), flush=True)
+    if not condition:
+        failures.append(label)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def call(port, method, path, body=None, key='test-key', headers=None, timeout=120):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    head = {'Content-Type': 'application/json'}
+    if key:
+        head['Authorization'] = 'Bearer ' + key
+    head.update(headers or {})
+    connection.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=head)
+    response = connection.getresponse()
+    raw = response.read()
+    connection.close()
+    return response.status, raw
+
+
+def frames(raw):
+    """Every JSON payload of a server-sent-event stream, in order."""
+    out = []
+    for block in raw.decode().split('\n\n'):
+        for line in block.splitlines():
+            if line.startswith('data: ') and line[6:] != '[DONE]':
+                out.append(json.loads(line[6:]))
+    return out
+
+
+def chat(messages, **extra):
+    return dict({'model': 'fake-pro', 'messages': messages}, **extra)
+
+
+def main():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='agw-gwtest-'))
+    names = ['alpha', 'beta']
+    replies = {name: root / (name + '.txt') for name in names}
+    records = {name: root / (name + '.log') for name in names}
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+    daemons, logs = {}, []
+
+    def spawn(name):
+        log = open(root / (name + '.out'), 'w')
+        logs.append(log)
+        daemons[name] = subprocess.Popen(
+            [sys.executable, '-I', '-B', str(HERE / 'fake_envd.py'), str(root / (name + '.sock')), str(replies[name]), str(records[name])],
+            env=dict(os.environ, AGW_SRC=SRC), stdout=log, stderr=subprocess.STDOUT, cwd=str(root))
+
+    def stop_env(name):
+        daemons[name].terminate()
+        daemons[name].wait(10)
+
+    def restart_env(name):
+        """What systemd does: the daemon comes back on the same socket; a request follows once it listens."""
+        stop_env(name)
+        spawn(name)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.connect(str(root / (name + '.sock')))
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError('the fake daemon %s did not come back' % name)
+
+    for name in names:
+        spawn(name)
+    port = free_port()
+    config = {'listen': '127.0.0.1:%d' % port, 'api_keys': ['test-key'], 'strategy': 'sticky', 'queue_seconds': 4,
+              'request_seconds': 30, 'cooldown_seconds': 2, 'offline_seconds': 2, 'failure_limit': 2, 'sticky_wait': 1,
+              'probe_seconds': 2, 'environments': {name: {'socket': str(root / (name + '.sock')), 'max_workers': 2} for name in names}}
+    config_path = root / 'gateway.json'
+    registry_path = root / 'envs.json'                 # empty: real environments on the host must not leak into the test
+    registry_path.write_text('{"envs": {}}')
+
+    def configure(**changes):
+        config.update(changes)
+        config_path.write_text(json.dumps(config))
+        future = time.time() + 5
+        os.utime(config_path, (future, future))     # force a different stamp on coarse filesystems
+
+    configure()
+    gateway_log = open(root / 'gateway.out', 'w')
+    logs.append(gateway_log)
+    gateway = subprocess.Popen([sys.executable, '-I', '-B', os.path.join(SRC, 'run.py'), 'gateway'],
+                               env=dict(os.environ, AGW_GATEWAY_CONFIG=str(config_path), AGW_ENVS_REGISTRY=str(registry_path)),
+                               stdout=gateway_log, stderr=subprocess.STDOUT, cwd=str(root))
+    try:
+        run_tests(port, names, replies, records, configure, config, root, gateway, stop_env, restart_env)
+    finally:
+        processes = [*daemons.values(), gateway]
+        for process in processes:
+            process.terminate()
+        for process in processes:
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        for log in logs:
+            log.close()
+    print('\n%s (files under %s)' % ('ALL PASSED' if not failures else 'FAILED: %s' % failures, root))
+    sys.exit(1 if failures else 0)
+
+
+def run_tests(port, names, replies, records, configure, config, root, gateway, stop_env, restart_env):
+    def hits(name):
+        path = records[name]
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def all_hits():
+        # Records of every environment, oldest first.
+        return sorted([hit for name in names for hit in hits(name)], key=lambda hit: hit.get('at', 0))
+
+    def cancels():
+        return len([hit for hit in all_hits() if hit.get('op') == 'cancel'])
+
+    def admin():
+        return json.loads(call(port, 'GET', '/admin/status')[1])
+
+    def said(text):
+        for name in names:
+            replies[name].write_text(text)
+
+    def enabled(**flags):
+        configure(environments={name: {'socket': str(root / (name + '.sock')), 'max_workers': 2, 'enabled': flags.get(name, True)}
+                                for name in names})
+
+    started = time.time()
+    while True:
+        try:
+            if call(port, 'GET', '/healthz', key=None, timeout=5)[0] == 200:
+                break
+        except OSError:
+            pass
+        if gateway.poll() is not None or time.time() - started > 30:
+            check('gateway starts', False, (root / 'gateway.out').read_text()[-800:])
+            return
+        time.sleep(0.2)
+    check('gateway starts and answers /healthz without a key', True)
+    time.sleep(1.5)                                   # let the first refresh pick both environments up
+
+    # ---- authentication and basics
+    check('chat: no key is refused', call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'hi'}]), key=None)[0] == 401)
+    check('chat: wrong key is refused', call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'hi'}]), key='nope')[0] == 401)
+    status, raw = call(port, 'POST', '/v1/chat/completions',
+                       chat([{'role': 'system', 'content': 'Be terse.'}, {'role': 'user', 'content': 'Greet me, basics test.'}]))
+    body = json.loads(raw)
+    message = body['choices'][0]['message']
+    check('chat: plain answer', status == 200 and (message['content'] or '').startswith('Hello from'), raw[:300])
+    check('chat: finish reason and measured usage',
+          body['choices'][0]['finish_reason'] == 'stop' and body['usage']['prompt_tokens'] == 120 and body['usage']['completion_tokens'] == 34, body.get('usage'))
+    prompt = all_hits()[-1]['blocks'][0]['text']
+    check('prompt: carries system and user text and the no-tools choice',
+          'Be terse.' in prompt and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt, prompt[:200])
+    check('prompt: rules also sent as system-level appendix', all_hits()[-1]['appendix'] is True)
+    status, raw = call(port, 'POST', '/v1/chat/completions',
+                       chat([{'role': 'user', 'content': 'streaming please'}], stream=True, stream_options={'include_usage': True}))
+    events = frames(raw)
+    text = ''.join(event['choices'][0]['delta'].get('content', '') for event in events if event.get('choices'))
+    finishes = [event['choices'][0]['finish_reason'] for event in events if event.get('choices')]
+    check('chat stream: text arrives in deltas and ends with [DONE]',
+          status == 200 and raw.endswith(b'data: [DONE]\n\n') and text.startswith('Hello from') and finishes[-1] == 'stop', raw[:200])
+    check('chat stream: usage frame when asked for', any(event.get('usage', {}).get('total_tokens') == 154 for event in events), events[-2:])
+
+    # ---- tool calls
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Paris"}}]</tool_calls>')
+    tools = [{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Weather by city',
+                                                'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}}]
+    status, raw = call(port, 'POST', '/v1/chat/completions',
+                       chat([{'role': 'user', 'content': 'Weather in Paris?'}], tools=tools))
+    body = json.loads(raw)
+    calls = body['choices'][0]['message'].get('tool_calls') or []
+    check('chat tool call: name, arguments, finish reason',
+          status == 200 and body['choices'][0]['message']['content'] is None and calls and calls[0]['function']['name'] == 'get_weather'
+          and json.loads(calls[0]['function']['arguments']) == {'city': 'Paris'} and body['choices'][0]['finish_reason'] == 'tool_calls', raw[:300])
+    check('prompt: tools listed and tool choice auto', '"get_weather"' in all_hits()[-1]['blocks'][0]['text'] and '<tool_choice>auto</tool_choice>' in all_hits()[-1]['blocks'][0]['text'])
+    said('It is 18 degrees.')
+    history = [{'role': 'user', 'content': 'Weather in Paris?'},
+               {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'call_abc', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city": "Paris"}'}}]},
+               {'role': 'tool', 'tool_call_id': 'call_abc', 'name': 'get_weather', 'content': '{"temp": 18}'}]
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat(history, tools=tools))
+    check('chat tool round trip: the tool result reaches the next prompt',
+          status == 200 and 'role="tool"' in all_hits()[-1]['blocks'][0]['text'] and '{"temp": 18}' in all_hits()[-1]['blocks'][0]['text']
+          and 'get_weather' in all_hits()[-1]['blocks'][0]['text'], all_hits()[-1]['blocks'][0]['text'][-300:])
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Rome"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'Rome?'}], tools=tools, stream=True))
+    events = frames(raw)
+    streamed = [call['function']['name'] for event in events if event.get('choices') for call in event['choices'][0]['delta'].get('tool_calls', [])]
+    check('chat stream: tool call arrives as deltas with a tool_calls finish',
+          status == 200 and streamed == ['get_weather'] and [event['choices'][0]['finish_reason'] for event in events if event.get('choices')][-1] == 'tool_calls', raw[:300])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'Rome?'}], tools=tools, tool_choice='none'))
+    check('chat: tool_choice none is passed to the prompt', '<tool_choice>none</tool_choice>' in all_hits()[-1]['blocks'][0]['text'])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- images
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': [
+        {'type': 'text', 'text': 'What is in this picture?'},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='}}]}]))
+    blocks = all_hits()[-1]['blocks']
+    check('image: base64 data URL becomes an image block after the text',
+          status == 200 and len(blocks) == 2 and blocks[1]['type'] == 'image' and blocks[1]['data'] == 12 and '[image attached]' in blocks[0]['text'], blocks[0]['text'][-120:])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': [
+        {'type': 'image_url', 'image_url': {'url': 'https://example.com/x.png'}}]}]))
+    check('image: a URL is refused (the gateway fetches nothing)', status == 400 and 'fetches no URLs' in raw.decode(), raw[:200])
+
+    # ---- OpenAI Responses
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': 'Greet me, responses test.', 'instructions': 'Be terse.'})
+    body = json.loads(raw)
+    check('responses: text answer',
+          status == 200 and body['object'] == 'response' and body['status'] == 'completed'
+          and body['output'][0]['content'][0]['text'].startswith('Hello from') and body['usage']['total_tokens'] == 154, raw[:300])
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Oslo"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': 'Oslo?', 'tools': [
+        {'type': 'function', 'name': 'get_weather', 'description': 'Weather', 'parameters': {'type': 'object'}}, ]})
+    body = json.loads(raw)
+    call_item = [item for item in body['output'] if item['type'] == 'function_call']
+    check('responses: tool call item',
+          call_item and call_item[0]['name'] == 'get_weather' and json.loads(call_item[0]['arguments']) == {'city': 'Oslo'} and call_item[0]['call_id'], raw[:300])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': [
+        {'role': 'user', 'content': 'Oslo?'},
+        {'type': 'function_call', 'call_id': 'call_x', 'name': 'get_weather', 'arguments': '{"city": "Oslo"}'},
+        {'type': 'function_call_output', 'call_id': 'call_x', 'output': 'cold'}], 'stream': True})
+    events = frames(raw)
+    kinds = [event['type'] for event in events]
+    check('responses stream: created, text deltas, completed with the full response',
+          kinds[0] == 'response.created' and 'response.output_text.delta' in kinds and kinds[-1] == 'response.completed'
+          and events[-1]['response']['output'][0]['content'][0]['text'].startswith('Hello from'), kinds)
+    check('responses: function call history is accepted and reaches the prompt', 'cold' in all_hits()[-1]['blocks'][0]['text'])
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Oslo"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': 'Oslo?', 'stream': True})
+    events = frames(raw)
+    kinds = [event['type'] for event in events]
+    items = events[-1]['response']['output'] if events else []
+    check('responses stream: a tool call becomes function_call events',
+          'response.function_call_arguments.done' in kinds and items and items[0]['type'] == 'function_call'
+          and items[0]['name'] == 'get_weather' and json.loads(items[0]['arguments']) == {'city': 'Oslo'}, kinds)
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- Anthropic Messages
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'fake-pro', 'max_tokens': 100, 'system': 'Be terse.',
+                                                      'messages': [{'role': 'user', 'content': 'Greet me, anthropic test.'}]})
+    body = json.loads(raw)
+    check('anthropic: text answer',
+          status == 200 and body['type'] == 'message' and body['stop_reason'] == 'end_turn'
+          and body['content'][0]['text'].startswith('Hello from') and body['usage']['input_tokens'] == 120, raw[:300])
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'fake-pro', 'max_tokens': 100, 'stream': True,
+                                                      'messages': [{'role': 'user', 'content': 'hi'}]})
+    events = frames(raw)
+    types = [event['type'] for event in events]
+    text = ''.join(event['delta']['text'] for event in events if event['type'] == 'content_block_delta')
+    check('anthropic stream: start, text deltas, stop reason, message_stop',
+          types[0] == 'message_start' and types[-1] == 'message_stop' and text.startswith('Hello from')
+          and [event for event in events if event['type'] == 'message_delta'][0]['delta']['stop_reason'] == 'end_turn', types)
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Lima"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'fake-pro', 'max_tokens': 100, 'messages': [{'role': 'user', 'content': 'Lima?'}],
+                                                      'tools': [{'name': 'get_weather', 'description': 'Weather', 'input_schema': {'type': 'object'}}]})
+    body = json.loads(raw)
+    uses = [block for block in body['content'] if block['type'] == 'tool_use']
+    check('anthropic: tool_use block with parsed input and stop reason tool_use',
+          uses and uses[0]['name'] == 'get_weather' and uses[0]['input'] == {'city': 'Lima'} and body['stop_reason'] == 'tool_use', raw[:300])
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'fake-pro', 'max_tokens': 100, 'stream': True,
+                                                      'messages': [{'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': uses[0]['id'], 'content': 'sunny'}]}]})
+    events = frames(raw)
+    check('anthropic stream: tool_result history is accepted and tool_use deltas are framed',
+          status == 200 and any(event['type'] == 'content_block_start' and event['content_block']['type'] == 'tool_use' for event in events)
+          and any(event['delta']['type'] == 'input_json_delta' for event in events if event['type'] == 'content_block_delta'), raw[:300])
+    check('anthropic: tool_result text reaches the prompt', 'sunny' in all_hits()[-1]['blocks'][0]['text'])
+    status, raw = call(port, 'POST', '/v1/messages/count_tokens', {'model': 'fake-pro', 'messages': [{'role': 'user', 'content': 'hello'}]})
+    check('anthropic: count_tokens', status == 200 and json.loads(raw)['input_tokens'] > 0, raw[:200])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- Gemini
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [{'role': 'user', 'parts': [{'text': 'Greet me, gemini test.'}]}]},
+                       key=None)
+    body = json.loads(raw)
+    check('gemini: unauthenticated without a key', status == 401, raw[:200])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}]})
+    body = json.loads(raw)
+    check('gemini: text answer',
+          status == 200 and body['candidates'][0]['content']['parts'][0]['text'].startswith('Hello from')
+          and body['candidates'][0]['finishReason'] == 'STOP' and body['usageMetadata']['totalTokenCount'] == 154, raw[:300])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:streamGenerateContent?alt=sse', {'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}]})
+    events = frames(raw)
+    text = ''.join(event['candidates'][0]['content']['parts'][0]['text'] for event in events if event.get('candidates') and event['candidates'][0]['content']['parts'])
+    check('gemini stream (sse): text chunks then a finish chunk',
+          text.startswith('Hello from') and events[-1]['candidates'][0]['finishReason'] == 'STOP', raw[:200])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:streamGenerateContent', {'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}]})
+    chunks = json.loads(raw)
+    check('gemini stream (json array): a complete array is delivered', status == 200 and isinstance(chunks, list) and chunks[-1]['candidates'][0]['finishReason'] == 'STOP', raw[:200])
+    said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Kyiv"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [{'role': 'user', 'parts': [{'text': 'Kyiv?'}]}],
+                                                                               'tools': [{'functionDeclarations': [{'name': 'get_weather', 'description': 'Weather', 'parameters': {'type': 'object'}}]}]})
+    body = json.loads(raw)
+    functions = [part['functionCall'] for part in body['candidates'][0]['content']['parts'] if 'functionCall' in part]
+    check('gemini: functionCall part', functions and functions[0]['name'] == 'get_weather' and functions[0]['args'] == {'city': 'Kyiv'}, raw[:300])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [
+        {'role': 'user', 'parts': [{'text': 'Kyiv?'}]},
+        {'role': 'model', 'parts': [{'functionCall': {'name': 'get_weather', 'args': {'city': 'Kyiv'}}}]},
+        {'role': 'user', 'parts': [{'functionResponse': {'name': 'get_weather', 'response': {'temp': 9}}}]}]})
+    check('gemini: function call history and response reach the prompt', status == 200 and '"temp": 9' in all_hits()[-1]['blocks'][0]['text'], raw[:200])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:countTokens', {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}]})
+    check('gemini: countTokens', status == 200 and json.loads(raw)['totalTokens'] > 0, raw[:200])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- model lists and admin
+    listing = json.loads(call(port, 'GET', '/v1/models')[1])
+    check('openai model list: selectable models and the combinations the agent offers',
+          [item['id'] for item in listing['data']] == ['fake-pro', 'fake-pro-low', 'fake-pro-medium', 'fake-pro-high'], listing)
+    # ---- models and effort, as the official CLI reports them
+    runs = len(all_hits())
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'no such model'}], model='no-such-model'))
+    check('model: a name the agent does not offer is a 404 that no environment is asked',
+          status == 404 and json.loads(raw)['error']['code'] == 'model_not_found' and json.loads(raw)['error']['type'] == 'invalid_request_error'
+          and len(all_hits()) == runs, (raw[:200], len(all_hits()) - runs))
+    check('model: no environment is blamed for it', {env['state'] for env in admin()['environments']} == {'idle'}, admin()['environments'])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'level in the name'}], model='fake-pro-high'))
+    check('model: a level in the name selects it', status == 200 and all_hits()[-1]['model'] == 'fake-pro' and all_hits()[-1]['thought'] == 'high',
+          all_hits()[-1])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'effort in the request'}], reasoning_effort='low'))
+    check('model: the requested effort selects the level', status == 200 and all_hits()[-1]['thought'] == 'low', all_hits()[-1])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'effort not offered'}], reasoning_effort='xhigh'))
+    check('model: an effort the model lacks becomes the nearest one it has', status == 200 and all_hits()[-1]['thought'] == 'high', all_hits()[-1])
+    configure(models={'alias-pro': {'id': 'fake-pro', 'effort': 'medium'}})
+    status, raw = call(port, 'POST', '/v1/chat/completions', {'model': 'alias-pro', 'messages': [{'role': 'user', 'content': 'through an alias'}]})
+    check('model: a configured alias names the model and the level',
+          status == 200 and all_hits()[-1]['model'] == 'fake-pro' and all_hits()[-1]['thought'] == 'medium', all_hits()[-1])
+    configure(models={})
+
+    # ---- a conversation too large for the agent, which would otherwise cut its end off
+    configure(prompt_limit=1500)
+    runs = len(all_hits())
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'word ' * 150}]))
+    body = json.loads(raw)
+    check('size: a conversation over the agent\'s limit is refused before any environment is asked',
+          status == 400 and body['error']['code'] == 'context_length_exceeded' and body['error']['type'] == 'invalid_request_error'
+          and 'prompt is too long' in body['error']['message'] and len(all_hits()) == runs, (raw[:300], len(all_hits()) - runs))
+    check('size: no environment is blamed for it', {env['state'] for env in admin()['environments']} == {'idle'}, admin()['environments'])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'small enough'}]))
+    check('size: a conversation under the limit still goes through', status == 200, raw[:200])
+    configure(prompt_limit=191588)
+    listing = json.loads(call(port, 'GET', '/v1/models', headers={'Authorization': '', 'x-api-key': 'test-key'})[1])
+    check('anthropic model list', listing['data'][0]['type'] == 'model' and listing['data'][0]['id'] == 'fake-pro', listing)
+    listing = json.loads(call(port, 'GET', '/v1beta/models')[1])
+    check('gemini model list', listing['models'][0]['name'] == 'models/fake-pro', listing)
+    state = admin()
+    check('admin status: both environments idle', {env['name']: env['state'] for env in state['environments']} == {'alpha': 'idle', 'beta': 'idle'}
+          and state['requests_served'] > 10, state['environments'])
+
+    # ---- pooling
+    homes, spread = {}, set()
+    for index in range(12):
+        opener = 'conversation number %d' % index
+        first = json.loads(call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': opener}]))[1])
+        second = json.loads(call(port, 'POST', '/v1/chat/completions', chat(
+            [{'role': 'user', 'content': opener}, {'role': 'assistant', 'content': first['choices'][0]['message']['content']},
+             {'role': 'user', 'content': 'and one more thing'}]))[1])
+        homes[opener] = first['choices'][0]['message']['content']
+        spread.add(homes[opener])
+        check('sticky: second turn of conversation %d stays on its environment' % index,
+              second['choices'][0]['message']['content'] == homes[opener], (homes[opener], second['choices'][0]['message']['content']))
+    check('sticky: conversations spread over every environment', spread == {'Hello from alpha.', 'Hello from beta.'}, spread)
+    before = len(all_hits())
+    enabled(alpha=False)
+    time.sleep(0.5)
+    answers = {json.loads(call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'disabled test %d' % index}]))[1])['choices'][0]['message']['content']
+               for index in range(6)}
+    check('pool: a disabled environment gets no traffic', answers == {'Hello from beta.'}, answers)
+    enabled(alpha=False, beta=False)
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'nobody home'}]))
+    check('pool: nothing available is a 503 that names the reason',
+          status == 503 and json.loads(raw)['error']['type'] == 'no_environment_available' and 'disabled' in json.loads(raw)['error']['message'], raw[:300])
+    enabled()
+
+    # ---- sign-in lost, then restored
+    enabled(beta=False)
+    said('AUTH_FAIL')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'auth test'}]))
+    check('auth lost: the failure is reported as such', status == 503 and json.loads(raw)['error']['type'] == 'environment_needs_login'
+          and 'Authentication required' in json.loads(raw)['error']['message'], raw[:300])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'auth test again'}]))
+    check('auth lost: the environment is taken out of service', status == 503 and 'no environment can serve' in json.loads(raw)['error']['message'], raw[:300])
+    check('auth lost: shown in admin status', admin()['environments'][0]['state'] == 'needs_login', admin()['environments'])
+    said('Hello from alpha.')
+    time.sleep(6)
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'auth test recovered'}]))
+    check('auth restored: the environment is back in service by itself',
+          status == 200 and json.loads(raw)['choices'][0]['message']['content'] == 'Hello from alpha.'
+          and admin()['environments'][0]['state'] == 'idle', raw[:200])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- quota
+    enabled(beta=False)
+    said('QUOTA_FAIL')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'quota test'}]))
+    check('quota exhausted: reported as 429 and the environment cools down',
+          status == 429 and json.loads(raw)['error']['type'] == 'quota_exhausted' and admin()['environments'][0]['state'] == 'cooldown', raw[:300])
+    said('Hello from alpha.')
+    time.sleep(3)
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'quota test recovered'}]))
+    check('quota: the environment returns after the cooldown', status == 200, raw[:200])
+    enabled()
+
+    # ---- one environment gives out: the other one answers, and the caller does not see it
+    def home_of(text):
+        """The environment a new conversation would stick to, by the gateway's own rule."""
+        key = hashlib.blake2b(text.encode(), digest_size=16).hexdigest()
+        return max(names, key=lambda name: hashlib.blake2b(('%s\0%s' % (key, name)).encode(), digest_size=16).digest())
+
+    def states_of():
+        return {env['name']: env['state'] for env in admin()['environments']}
+
+    def tries_since(before):
+        return {name: len(hits(name)) - before[name] for name in names}
+
+    def settles(**states):
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if states_of() == states:
+                return True
+            time.sleep(0.3)
+        return False
+
+    def openers_for(name, count, label):
+        found, index = [], 0
+        while len(found) < count:
+            index += 1
+            if home_of('%s %d' % (label, index)) == name:
+                found.append('%s %d' % (label, index))
+        return found
+
+    def answer_of(raw):
+        return json.loads(raw)['choices'][0]['message']['content']
+
+    first = openers_for('beta', 3, 'failover beta')
+    said('QUOTA_FAIL')
+    before = {name: len(hits(name)) for name in names}
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'everybody is out of quota'}]))
+    check('failover: when every environment refuses, each is tried once and the refusal is reported',
+          status == 429 and json.loads(raw)['error']['type'] == 'quota_exhausted' and tries_since(before) == {'alpha': 1, 'beta': 1},
+          (raw[:300], tries_since(before)))
+    time.sleep(2.5)                                   # the cooldown is 2 seconds
+    replies['alpha'].write_text('Hello from alpha.')
+    before = {name: len(hits(name)) for name in names}
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': first[1]}]))
+    check('failover: an environment out of quota is skipped without the caller noticing',
+          status == 200 and answer_of(raw) == 'Hello from alpha.' and tries_since(before) == {'alpha': 1, 'beta': 1}
+          and states_of()['beta'] == 'cooldown', (raw[:200], tries_since(before), states_of()))
+    time.sleep(2.5)
+    replies['beta'].write_text('PARTIAL_FAIL')
+    before = {name: len(hits(name)) for name in names}
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': first[2]}]))
+    check('failover: an environment that dies mid-answer is replaced for a request that is not streamed',
+          status == 200 and answer_of(raw) == 'Hello from alpha.' and tries_since(before) == {'alpha': 1, 'beta': 1}, (raw[:200], tries_since(before)))
+    time.sleep(2.5)                                   # the second failure in a row takes the environment offline for 2 seconds
+    before = {name: len(hits(name)) for name in names}
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': first[0]}], stream=True))
+    events = frames(raw)
+    text = ''.join(event['choices'][0]['delta'].get('content', '') for event in events if event.get('choices'))
+    errors = [event['error']['type'] for event in events if event.get('error')]
+    check('failover: once part of a streamed answer went out, it ends with an error and no other environment is tried',
+          status == 200 and text == 'Partial answer. ' and errors == ['environment_failed'] and tries_since(before) == {'alpha': 0, 'beta': 1},
+          (text, errors, tries_since(before)))
+    time.sleep(2.5)
+    # From here the background probe would put a signed-out environment back in service after 2 seconds.
+    configure(probe_seconds=3600)
+    time.sleep(2.5)
+    said('Hello from alpha.')
+    replies['beta'].write_text('AUTH_FAIL')
+    before = {name: len(hits(name)) for name in names}
+    answers = [call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': text}])) for text in first]
+    follow = call(port, 'POST', '/v1/chat/completions', chat(
+        [{'role': 'user', 'content': first[0]}, {'role': 'assistant', 'content': answer_of(answers[0][1])},
+         {'role': 'user', 'content': 'and again'}]))
+    check('failover: conversations that belong to a signed-out environment are still answered',
+          [code for code, _ in answers] == [200] * 3 and [answer_of(body) for _, body in answers] == ['Hello from alpha.'] * 3
+          and follow[0] == 200 and answer_of(follow[1]) == 'Hello from alpha.', [(code, body[:120]) for code, body in answers] + [follow[:1]])
+    check('failover: the signed-out environment was tried once and then set aside',
+          tries_since(before) == {'alpha': 4, 'beta': 1} and states_of() == {'alpha': 'idle', 'beta': 'needs_login'},
+          (tries_since(before), states_of()))
+    configure(probe_seconds=2)
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+    check('failover: both environments are back in service', settles(alpha='idle', beta='idle'), states_of())
+
+    # ---- an agent that uses tools of its own
+    said('TOOLUSE')
+    before = cancels()
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'tool misuse test'}]), timeout=90)
+    time.sleep(0.5)
+    check('agent tool use: refused as an error and the run is cancelled',
+          status == 502 and json.loads(raw)['error']['type'] == 'agent_tool_use' and cancels() == before + 1, (raw[:200], cancels(), before))
+    check('agent tool use: the environment is not blamed', {env['state'] for env in admin()['environments']} == {'idle'})
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- caller disconnects mid-answer
+    said('HANG please')
+    before = cancels()
+    client = socket.create_connection(('127.0.0.1', port), timeout=20)
+    payload = json.dumps(chat([{'role': 'user', 'content': 'hang test'}], stream=True)).encode()
+    client.sendall(b'POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\n'
+                   b'Content-Length: ' + str(len(payload)).encode() + b'\r\n\r\n' + payload)
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = client.recv(4096)
+        if not chunk:
+            break
+        head += chunk
+    time.sleep(0.5)
+    client.close()
+    deadline = time.time() + 15
+    while cancels() == before and time.time() < deadline:
+        time.sleep(0.2)
+    check('disconnect: the environment is told to stop', cancels() == before + 1, (cancels(), before))
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- malformed requests
+    check('unknown endpoint is 404', call(port, 'POST', '/v1/nothing', {})[0] == 404)
+    status, raw = call(port, 'POST', '/v1/chat/completions', {})
+    check('empty chat request is 400', status == 400 and 'messages' in json.loads(raw)['error']['message'], raw[:200])
+    status, raw = call(port, 'POST', '/v1/chat/completions', {'model': 'x', 'messages': [{'role': 'bogus', 'content': 'x'}]})
+    check('unknown role is 400', status == 400, raw[:200])
+    status, raw = call(port, 'POST', '/v1/chat/completions', dict(chat([{'role': 'user', 'content': 'x'}]), stream='maybe'))
+    check('stream flag of the wrong type is handled', status in (200, 400), raw[:200])
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'x', 'tools': [{'type': 'web_search'}]})
+    check('unsupported tool type is 400', status == 400, raw[:200])
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'x', 'messages': [{'role': 'user', 'content': 'x'}], 'tool_choice': {'type': 'bogus'}})
+    check('unsupported tool choice is 400', status == 400, raw[:200])
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [{'role': 'parrot', 'parts': [{'text': 'x'}]}]})
+    check('unknown gemini role is 400', status == 400, raw[:200])
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+    connection.request('POST', '/v1/chat/completions', body=b'{not json', headers={'Authorization': 'Bearer test-key', 'Content-Type': 'application/json'})
+    response = connection.getresponse()
+    check('invalid JSON is 400', response.status == 400)
+    response.read()
+    connection.close()
+
+    # ---- an environment daemon that restarts, and one that is down
+    def state_of(name):
+        return next(env for env in admin()['environments'] if env['name'] == name)
+
+    enabled(alpha=False)                                     # one environment: the answer can only come from it
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'before the restart'}]))
+    before = state_of('beta')
+    restart_env('beta')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'after the restart'}]))
+    check('a request right after the daemon restarted is answered, not refused with 502',
+          status == 200 and b'Hello from beta' in raw, (status, raw[:200]))
+    after = state_of('beta')
+    check('the restart leaves no failure behind', after['failed'] == before['failed'] and after['state'] == 'idle', (before, after))
+    stop_env('beta')
+    down = state_of('beta')['failed']
+    for attempt in range(3):
+        status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'daemon down %d' % attempt}]))
+    check('a daemon that is down is 503 environment_unreachable, not an internal error',
+          status == 503 and b'environment_unreachable' in raw, (status, raw[:200]))
+    check('a daemon that is down fails fast and does not put its environment on hold',
+          state_of('beta')['state'] == 'idle' and state_of('beta')['failed'] == down + 3, state_of('beta'))
+    restart_env('beta')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'daemon back'}]))
+    check('once the daemon is back, requests are answered again at once',
+          status == 200 and b'Hello from beta' in raw, (status, raw[:200]))
+    enabled()
+
+    check('gateway still healthy at the end', call(port, 'GET', '/healthz', key=None)[0] == 200 and gateway.poll() is None)
+
+    # ---- the admin's login command, against the fake daemon
+    program = ("import sys, types; sys.path.insert(0, %r); from agw import cli; cli.env_sock = lambda name: %r; "
+               "cli._do_login(types.SimpleNamespace(name='alpha'))" % (SRC, str(root / 'alpha.sock')))
+    login = subprocess.Popen([sys.executable, '-I', '-B', '-c', program], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, cwd=str(root))
+    login.stdin.write(b'4/ab-pasted-code\n')
+    login.stdin.flush()                                      # stdin stays open, as on a terminal
+    try:
+        login.wait(20)
+        hung = False
+    except subprocess.TimeoutExpired:
+        hung = True
+        login.kill()
+        login.wait(10)
+    login.stdin.close()
+    out = login.stdout.read().decode(errors='replace')
+    login.stdout.close()
+    check('login command returns while the terminal is still open', not hung)
+    check('login command shows the whole link, not a redacted one',
+          'https://accounts.google.com/o/oauth2/auth?' + 'x' * 500 in out, out[:300])
+    check('login command passes the pasted code to the environment',
+          [hit.get('input') for hit in hits('alpha') if hit.get('op') == 'login'] == ['4/ab-pasted-code\n'])
+    check('login command does not repeat the pasted code', 'ab-pasted-code' not in out, out[-300:])
+    check('login command reports success', login.returncode == 0 and 'sign-in state: signed in' in out, (login.returncode, out[-300:]))
+
+
+if __name__ == '__main__':
+    main()

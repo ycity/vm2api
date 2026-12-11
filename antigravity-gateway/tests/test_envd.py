@@ -1,0 +1,238 @@
+"""The environment daemon's handling of runs, cancels and workers that stop answering, against the
+stand-in agent: run on Linux with `AGW_SRC=<source> python3 -I -B tests/test_envd.py`. Needs neither
+root nor systemd."""
+import asyncio
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+if os.name != 'posix':
+    # The daemon and the modules it is built from are Linux only.
+    print('ENVD CHECKS SKIPPED: the daemon runs on Linux only')
+    sys.exit(0)
+sys.path.insert(0, os.environ.get('AGW_SRC') or str(HERE.parent / 'src'))
+
+from agw import acp, envd  # noqa: E402
+
+failures = []
+
+
+class Screen:
+    """Keeps the daemon's own log lines out of the list of checks."""
+
+    def __init__(self, stream):
+        self.stream, self.held = stream, ''
+
+    def write(self, text):
+        self.held += text
+        while '\n' in self.held:
+            line, self.held = self.held.split('\n', 1)
+            if not line.startswith(('[envd]', '[agent]')):
+                self.stream.write(line + '\n')
+
+    def flush(self):
+        self.stream.flush()
+
+
+def check(label, condition, detail=''):
+    print('%-4s %s %s' % ('ok' if condition else 'FAIL', label, detail if not condition else ''), flush=True)
+    if not condition:
+        failures.append(label)
+
+
+def daemon(root, workers=2):
+    """A daemon with only what a run needs: no sandbox, no relay, no socket."""
+    state = envd.Daemon.__new__(envd.Daemon)
+    state.name, state.work, state.max_workers = 'test', pathlib.Path(root), workers
+    state.workers, state.next_number = [], 0
+    state.runs, state.winding, state.changed = {}, set(), asyncio.Event()
+    state.stats = {'spawned': 0, 'runs': 0, 'failed': 0}
+    state.argv = lambda *extra: [sys.executable, '-I', '-B', str(HERE / 'fake_agent.py'), *extra]
+    state.child_env = lambda: dict(os.environ)
+    return state
+
+
+def nothing(event):
+    pass
+
+
+def start(state, run_id, text, timeout=30):
+    """The run in a task of its own, as the daemon's server runs it, and what it reported along the way."""
+    seen = {'updates': 0, 'worker': None}
+
+    def send(event):
+        if event.get('type') == 'update':
+            seen['updates'] += 1
+        elif event.get('type') == 'started':
+            seen['worker'] = event.get('worker')
+
+    task = asyncio.create_task(state.op_run({'blocks': [{'type': 'text', 'text': text}], 'run_id': run_id, 'timeout': timeout}, send))
+    return task, seen
+
+
+async def finished(task):
+    """What a run ended with: its result, the error code, or 'cancelled'."""
+    try:
+        return await asyncio.wait_for(task, 60)
+    except envd.rpc.RpcError as problem:
+        return problem.code
+    except asyncio.CancelledError:
+        return 'cancelled'
+    except asyncio.TimeoutError:
+        return 'test timed out'
+
+
+async def until(predicate, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not predicate() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    return predicate()
+
+
+async def close(state):
+    for worker in list(state.workers):
+        if worker.client is not None:
+            await worker.client.close()
+        state.workers.remove(worker)
+    # A replaced worker is stopped by a task of its own; let any that is under way finish.
+    await asyncio.sleep(0.2)
+
+
+async def test_cancel_keeps_the_worker():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        task, seen = start(state, 'r1', 'SLOW')
+        check('cancel: the run streams meanwhile', await until(lambda: seen['updates'] >= 2))
+        answer = await state.op_cancel({'run_id': 'r1'}, nothing)
+        outcome = await finished(task)
+        check('cancel: the agent is told and the run ends as cancelled', answer == {'found': True} and isinstance(outcome, dict)
+              and outcome.get('stopReason') == 'cancelled', (answer, outcome))
+        check('cancel: the worker is kept, nothing is left winding down', len(state.workers) == 1 and not state.workers[0].busy
+              and not state.winding and not state.runs, (len(state.workers), state.winding, state.runs))
+        await close(state)
+
+
+async def test_request_during_wind_down():
+    """The moment that once produced a worker that never answered: a request arrives while a cancelled
+    run is still stopping."""
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        task, seen = start(state, 'r1', 'SLOW')
+        await until(lambda: seen['updates'] >= 2)
+        await state.op_cancel({'run_id': 'r1'}, nothing)
+        second, later = start(state, 'r2', 'plain')
+        outcomes = await asyncio.gather(finished(task), finished(second))
+        check('during wind-down: both runs are answered', isinstance(outcomes[0], dict) and isinstance(outcomes[1], dict), outcomes)
+        check('during wind-down: the next run takes the worker that was stopping, and no second agent is started',
+              seen['worker'] == 1 and later['worker'] == 1 and state.stats['spawned'] == 1, (seen['worker'], later['worker'], state.stats))
+        await close(state)
+
+
+async def test_silent_worker_is_replaced():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        marker = os.path.join(root, 'silent')
+        open(marker, 'w').close()
+        os.environ['FAKE_SILENT_ONCE'] = marker
+        old = acp.SESSION_START_TIMEOUT
+        acp.SESSION_START_TIMEOUT = 0.5
+        try:
+            first, seen = start(state, 'r1', 'plain')
+            outcome = await finished(first)
+            check('silent once: the run is answered on a second worker', isinstance(outcome, dict) and seen['worker'] == 2, (outcome, seen))
+            check('silent once: two agents were started, the quiet one is gone', state.stats['spawned'] == 2
+                  and [worker.number for worker in state.workers] == [2], (state.stats, [worker.number for worker in state.workers]))
+            check('silent once: the failed attempt is not counted as a failed run', state.stats['failed'] == 0, state.stats)
+            third, seen = start(state, 'r2', 'plain')
+            outcome = await finished(third)
+            check('silent once: the second worker goes on to serve', isinstance(outcome, dict) and seen['worker'] == 2
+                  and state.stats['spawned'] == 2, (outcome, seen, state.stats))
+        finally:
+            acp.SESSION_START_TIMEOUT = old
+            os.environ.pop('FAKE_SILENT_ONCE', None)
+        await close(state)
+
+
+async def test_silent_twice():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        os.environ['FAKE_SILENT_ALWAYS'] = os.path.join(root, 'silent')
+        open(os.path.join(root, 'silent'), 'w').close()
+        old = acp.SESSION_START_TIMEOUT
+        acp.SESSION_START_TIMEOUT = 0.5
+        try:
+            task, seen = start(state, 'r1', 'plain')
+            outcome = await finished(task)
+            check('silent twice: the run fails as agent-silent after two workers', outcome == 'agent-silent'
+                  and state.stats['spawned'] == 2, (outcome, state.stats))
+        finally:
+            acp.SESSION_START_TIMEOUT = old
+            os.environ.pop('FAKE_SILENT_ALWAYS', None)
+        check('silent twice: no quiet worker is kept', await until(lambda: not state.workers), [worker.number for worker in state.workers])
+        check('silent twice: nothing is left behind', not state.runs, state.runs)
+        await close(state)
+
+
+async def test_stubborn_agent():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        old = envd.CANCEL_GRACE
+        envd.CANCEL_GRACE = 0.3
+        try:
+            task, seen = start(state, 'r1', 'SLOW STUBBORN')
+            await until(lambda: seen['updates'] >= 2)
+            process = state.workers[0].client.process
+            await state.op_cancel({'run_id': 'r1'}, nothing)
+            check('stubborn: the run is abandoned after the grace', await finished(task) == 'cancelled')
+        finally:
+            envd.CANCEL_GRACE = old
+        check('stubborn: its agent process is gone and no worker is kept', await until(lambda: process.returncode is not None)
+              and not state.workers, (len(state.workers), process.returncode))
+        check('stubborn: nothing is left winding down', not state.winding and not state.runs, (state.winding, state.runs))
+        await close(state)
+
+
+async def test_cancel_while_queued():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root, workers=1)
+        task, seen = start(state, 'r1', 'SLOW')
+        await until(lambda: seen['updates'] >= 2)
+        queued, quiet = start(state, 'r2', 'plain')
+        await asyncio.sleep(0.3)
+        answer = await state.op_cancel({'run_id': 'r2'}, nothing)
+        check('queued: a run still waiting for a worker is found by its cancel', answer == {'found': True}, answer)
+        check('queued: it is dropped without ever reaching an agent', await finished(queued) == 'cancelled' and quiet['worker'] is None, quiet)
+        await state.op_cancel({'run_id': 'r1'}, nothing)
+        await finished(task)
+        check('queued: only the first run was started', state.stats['runs'] == 1 and state.stats['spawned'] == 1, state.stats)
+        await close(state)
+
+
+async def test_deadline_replaces_the_worker():
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root)
+        task, seen = start(state, 'r1', 'HANG', timeout=0.5)
+        outcome = await finished(task)
+        check('deadline: a run that never ends fails as timeout', outcome == 'timeout', outcome)
+        check('deadline: its worker is replaced, because the agent may still be on the turn', await until(lambda: not state.workers)
+              and state.stats['failed'] == 1, (len(state.workers), state.stats))
+        await close(state)
+
+
+async def main():
+    await test_cancel_keeps_the_worker()
+    await test_request_during_wind_down()
+    await test_silent_worker_is_replaced()
+    await test_silent_twice()
+    await test_stubborn_agent()
+    await test_cancel_while_queued()
+    await test_deadline_replaces_the_worker()
+
+
+sys.stdout = Screen(sys.stdout)
+asyncio.run(main())
+print('\n%s' % ('ENVD CHECKS PASSED' if not failures else 'ENVD CHECKS FAILED: %s' % failures))
+sys.exit(1 if failures else 0)

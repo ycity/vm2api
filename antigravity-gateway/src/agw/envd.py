@@ -1,0 +1,769 @@
+"""Environment daemon: runs inside one environment's sandboxed systemd unit.
+
+Start-up order matters and every step refuses to continue if it fails: take the private hostname and
+give back the one capability the unit starts with, verify the official runtime, start the relay, then
+open the control socket. Workers are the CLI's own `acp` processes, launched the way T3 Code launches
+them, one request per process at a time. Nothing here opens the files the CLI keeps in its profile."""
+import asyncio
+import contextlib
+import ctypes
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import struct
+import sys
+import time
+import uuid
+
+from . import acp, relay, rpc, runtime
+from .common import (GW_GROUP, GW_USER, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT, WORKER_IDLE_SECONDS,
+                     WORKER_START_TIMEOUT, env_home, env_sock, env_tmp, env_work, gemini_dir, gid_of, log)
+
+CAPSET = 126                     # x86_64 syscall number
+CAPABILITY_VERSION = 0x20080522
+PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
+REAP_INTERVAL = 30
+LOGIN_TIMEOUT = 15 * 60
+LOGIN_URL = re.compile(r'https://accounts\.google\.com/\S+')
+LOGGED_IN = re.compile(r'Logged in as (\S+)')
+AUTH_TIMEOUT = 45
+USAGE_SLUG = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
+# A run that has been asked to stop normally frees its worker within a second or two. A request that
+# arrives meanwhile waits that long for the worker instead of starting another agent process, because
+# a process started at that moment was once seen never to answer its first session.
+WIND_DOWN_WAIT = 15
+# How long an agent that was asked to stop gets before its worker is taken away, so that one that
+# ignores the cancel cannot hold a worker until the request's own deadline.
+CANCEL_GRACE = 20
+PROBE_HOST = 'www.google.com'
+HTTPS_PROBE = ("import http.client\n"
+               "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=30)\n"
+               "c.set_tunnel('%s', 443)\n"
+               "c.request('GET', '/generate_204')\n"
+               "print(c.getresponse().status)\n" % (RELAY_HTTP_PORT, PROBE_HOST))
+EXIT_PROBE = ("import http.client, re\n"
+              "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=30)\n"
+              "c.set_tunnel('www.cloudflare.com', 443)\n"
+              "c.request('GET', '/cdn-cgi/trace')\n"
+              "found = re.search(r'^ip=(\\S+)$', c.getresponse().read().decode('ascii', 'replace'), re.M)\n"
+              "print(found.group(1) if found else '')\n" % RELAY_HTTP_PORT)
+
+
+def _why(problem):
+    """A short reason for any exception that reaches a probe result."""
+    return getattr(problem, 'strerror', None) or type(problem).__name__
+
+
+def _json_object(text):
+    """The last JSON object in what a command printed, or None. The CLI may say something before it."""
+    decoder, found = json.JSONDecoder(), None
+    for match in re.finditer(r'\{', text):
+        with contextlib.suppress(ValueError):
+            found = decoder.raw_decode(text, match.start())[0]
+    return found if isinstance(found, dict) else None
+
+
+def _reset_time(raw):
+    """A reset time as vm2api takes it: an ISO date, or None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return raw.strip()[:64]
+
+
+def usage_groups(data):
+    """The CLI's `/usage` answer in the shape vm2api keeps: one group per quota group, each with its windows.
+    A window is `{id, period: 5h | weekly, remaining_fraction, reset_at}`; a fraction of exactly 0 is
+    what makes vm2api hold an account back until the window resets."""
+    groups, seen = [], set()
+    entries = data.get('groups') if isinstance(data.get('groups'), list) else data.get('quotaGroups')
+    for group in entries[:12] if isinstance(entries, list) else []:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get('displayName') or group.get('name') or '').strip()[:128]
+        windows = []
+        buckets = group.get('buckets') if isinstance(group.get('buckets'), list) else []
+        for bucket in buckets[:8]:
+            if not isinstance(bucket, dict) or bucket.get('disabled') is True:
+                continue
+            identifier, period = bucket.get('bucketId'), bucket.get('window')
+            if not isinstance(identifier, str) or not USAGE_SLUG.match(identifier) or identifier in seen \
+                    or period not in ('5h', 'weekly'):
+                continue
+            remaining = bucket.get('remainingFraction')
+            if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, (int, float))
+                                          or not 0 <= remaining <= 1):
+                continue
+            seen.add(identifier)
+            windows.append({'id': identifier, 'period': period, 'remaining_fraction': remaining,
+                            'reset_at': _reset_time(bucket.get('resetTime'))})
+        if name and windows:
+            groups.append({'name': name, 'windows': sorted(windows, key=lambda window: window['period'])})
+    return groups
+
+
+def _status(field):
+    with open('/proc/self/status') as handle:
+        for line in handle:
+            if line.startswith(field):
+                return line.split()[1]
+    return None
+
+
+ZERO = '0000000000000000'
+DROPPED = ('CapEff:', 'CapPrm:', 'CapAmb:', 'CapInh:')
+
+
+def _drop_capabilities():
+    """Ask for every capability set to be emptied. The version-3 format carries two 32-bit words per
+    set, so the buffer is 24 bytes; anything shorter lets the kernel read past it into heap memory."""
+
+    class Header(ctypes.Structure):
+        _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]
+
+    class Data(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint32) for name in ('effective', 'permitted', 'inheritable') * 2]
+
+    header = Header(CAPABILITY_VERSION, 0)
+    data = Data()
+    ctypes.memset(ctypes.byref(data), 0, ctypes.sizeof(data))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(CAPSET, ctypes.byref(header), ctypes.byref(data)) != 0:
+        raise SystemExit('refusing to run: cannot drop capabilities (%s)' % os.strerror(ctypes.get_errno()))
+    if libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
+        raise SystemExit('refusing to run: cannot clear ambient capabilities (%s)' % os.strerror(ctypes.get_errno()))
+    left = {field[:-1]: _status(field) for field in DROPPED}
+    if any(value != ZERO for value in left.values()):
+        raise SystemExit('refusing to run: this environment could not give up its capability: %s' % left)
+
+
+def _take_private_hostname():
+    hostname = open('/etc/hostname').read().strip()
+    if not 0 < len(hostname) <= 63:
+        raise SystemExit('refusing to run: this environment has no private hostname')
+    try:
+        os.unshare(os.CLONE_NEWUTS)
+        socket.sethostname(hostname)
+    except OSError as problem:
+        raise SystemExit('refusing to run: cannot take the private hostname (%s)' % problem)
+    _drop_capabilities()
+    if socket.gethostname() != hostname:
+        raise SystemExit('refusing to run: the private hostname did not take effect')
+    return hostname
+
+
+class Worker:
+    def __init__(self, number):
+        self.number = number
+        self.client = None
+        self.busy = False
+        self.starting = False
+        self.idle_since = time.monotonic()
+        self.spawned = 0
+
+    @property
+    def usable(self):
+        return self.client is not None and self.client.alive
+
+    def describe(self):
+        info = self.client.agent_info if self.client else {}
+        return {'number': self.number, 'state': 'starting' if self.starting else 'busy' if self.busy else 'idle',
+                'pid': self.client.process.pid if self.client else None, 'agent': info.get('name'),
+                'agent_version': info.get('version'), 'spawned': self.spawned,
+                'idle_seconds': 0 if self.busy or self.starting else int(time.monotonic() - self.idle_since)}
+
+
+class Daemon:
+    def __init__(self, name):
+        self.name = name
+        self.home = env_home(name)
+        self.tmp = env_tmp(name)
+        self.work = env_work(name)
+        self.max_workers = max(1, min(16, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
+        self.workers = []
+        self.next_number = 0
+        self.changed = asyncio.Event()
+        self.runs = {}
+        self.winding = set()
+        self.started = time.time()
+        self.runtime = None
+        self.hostname = None
+        self.login_running = False
+        self.last_login = 0        # when the last sign-in ended, whoever started it
+        self.usage_running = False
+        self.stats = {'spawned': 0, 'runs': 0, 'failed': 0}
+        self.servers = []
+
+    def child_env(self):
+        """The environment every CLI process gets: nothing inherited, everything set here."""
+        home = str(self.home)
+        proxy = 'http://127.0.0.1:%d' % RELAY_HTTP_PORT
+        return {
+            'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': home,
+            'GEMINI_HOME': str(gemini_dir(self.name)),
+            'TMPDIR': str(self.tmp),
+            'SSH_CONNECTION': '127.0.0.1 0 127.0.0.1 0',
+            'AGY_ACP_FORCE_FILE_STORAGE': '1',
+            'AGY_CLI_DISABLE_AUTO_UPDATE': 'true',
+            'PYTHONUNBUFFERED': '1',
+            'ELECTRON_RUN_AS_NODE': '1',
+            'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'https_proxy': proxy, 'http_proxy': proxy,
+            'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost',
+            'LANG': 'C.UTF-8',
+            'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt',
+        }
+
+    def argv(self, *extra):
+        return [self.runtime['path'], 'acp', '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp', *extra]
+
+    def usage_argv(self):
+        """The CLI's own `/usage` command, with the same profile directories as the agent processes."""
+        return [self.runtime['path'], '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp',
+                '-p', '/usage', '--output-format', 'json']
+
+    async def main(self):
+        self.hostname = _take_private_hostname()
+        self.runtime = runtime.verify()
+        self._clear(self.work)
+        self._clear(self.tmp)
+        self.servers = await relay.serve(self.name)
+        server = rpc.Server(env_sock(self.name), self.dispatch,
+                            allowed_uids={0, pwd.getpwnam(GW_USER).pw_uid}, gid=gid_of(GW_GROUP))
+        await server.start()
+        log('envd', 'ready: environment %s, hostname %s, runtime %s, up to %d workers' % (
+            self.name, self.hostname, self.runtime['version'], self.max_workers))
+        while True:
+            await asyncio.sleep(REAP_INTERVAL)
+            await self._reap()
+
+    @staticmethod
+    def _clear(directory):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path in directory.iterdir():
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+    def _agent_log(self, worker):
+        return lambda line: log('agent', 'w%d %s' % (worker.number, line))
+
+    # ---- workers ---------------------------------------------------------------------------------
+
+    async def spawn(self, worker):
+        workspace = self.work / ('w%d' % worker.number)
+        self._clear(workspace)
+        client = acp.AcpClient(self.argv(), self.child_env(), str(workspace), on_stderr=self._agent_log(worker))
+        started = time.monotonic()
+        try:
+            await client.start(timeout=WORKER_START_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise rpc.RpcError('agent-start-timeout', 'the agent did not finish starting in %d seconds' % WORKER_START_TIMEOUT)
+        except OSError as problem:
+            raise rpc.RpcError('agent-start-failed', 'cannot start the runtime: %s' % _why(problem))
+        worker.client = client
+        worker.starting = False
+        worker.spawned += 1
+        self.stats['spawned'] += 1
+        info = client.agent_info
+        if info.get('name') != acp.AGENT_NAME:
+            log('envd', 'warning: worker %d reports agent %r %r, expected %r' % (worker.number, info.get('name'), info.get('version'), acp.AGENT_NAME))
+        log('envd', 'worker %d ready: %s %s, pid %d, %.1fs' % (
+            worker.number, info.get('name'), info.get('version'), client.process.pid, time.monotonic() - started))
+
+    async def acquire(self):
+        """An idle worker, a new one while there is room, otherwise wait for one to become free.
+
+        While a cancelled run is still winding down, its worker is waited for first (see WIND_DOWN_WAIT)."""
+        waited = time.monotonic()
+        while True:
+            self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
+            for worker in self.workers:
+                if worker.usable and not worker.busy:
+                    worker.busy = True
+                    return worker
+            if len(self.workers) < self.max_workers:
+                if self.winding and time.monotonic() - waited < WIND_DOWN_WAIT:
+                    self.changed.clear()
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), 1)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                self.next_number += 1
+                worker = Worker(self.next_number)
+                worker.busy = worker.starting = True
+                self.workers.append(worker)
+                try:
+                    await self.spawn(worker)
+                except BaseException:
+                    self.workers.remove(worker)
+                    self.changed.set()
+                    raise
+                return worker
+            self.changed.clear()
+            try:
+                await asyncio.wait_for(self.changed.wait(), 5)
+            except asyncio.TimeoutError:
+                pass
+
+    def release(self, worker, recycle=False):
+        worker.busy = False
+        worker.idle_since = time.monotonic()
+        if (recycle or not worker.usable) and worker in self.workers:
+            # Off the list at once, so that nothing is given to a worker on its way out.
+            self.workers.remove(worker)
+            asyncio.create_task(self._retire(worker))
+        self.changed.set()
+
+    async def _retire(self, worker):
+        client, worker.client = worker.client, None
+        if worker in self.workers:
+            self.workers.remove(worker)
+        if client is not None:
+            await client.close()
+        self.changed.set()
+
+    async def _reap(self):
+        for worker in list(self.workers):
+            if worker.usable and not (worker.busy or worker.starting) and time.monotonic() - worker.idle_since > WORKER_IDLE_SECONDS:
+                log('envd', 'worker %d has been idle for %d minutes, stopping it' % (worker.number, WORKER_IDLE_SECONDS // 60))
+                await self._retire(worker)
+        cutoff = time.time() - 2 * WORKER_IDLE_SECONDS
+        for path in self.tmp.iterdir():
+            if path.is_dir() and path.name.startswith('_MEI') and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+
+    async def _auth_state(self):
+        worker = await self.acquire()
+        methods = [method.get('id') for method in worker.client.auth_methods if isinstance(method, dict)]
+        method = 'oauth-personal' if not methods or 'oauth-personal' in methods else methods[0]
+        recycled = False
+        try:
+            await worker.client.request('authenticate', {'methodId': method}, timeout=AUTH_TIMEOUT)
+            return {'signed_in': True, 'method': method}
+        except acp.AcpError as problem:
+            return {'signed_in': False, 'method': method, 'code': problem.code, 'message': acp.scrub(problem, 200)}
+        except asyncio.TimeoutError:
+            recycled = True
+            self.release(worker, recycle=True)
+            return {'signed_in': 'unknown', 'method': method, 'message': 'authenticate did not answer in time; worker replaced'}
+        except OSError as problem:
+            return {'signed_in': False, 'method': method, 'message': 'worker failed: %s' % _why(problem)}
+        finally:
+            if not recycled:
+                self.release(worker)
+
+    # ---- ops -------------------------------------------------------------------------------------
+
+    async def dispatch(self, connection, request, send):
+        op = request.get('op')
+        params = request.get('params') or {}
+        if op == 'ping':
+            # No CLI process is started for this; the gateway asks it of every environment every few seconds.
+            return {'pong': True, 'name': self.name, 'hostname': self.hostname, 'login': self.last_login}
+        if op == 'login':
+            if not request.get('exclusive'):
+                raise rpc.RpcError('bad-request', 'login needs its own connection')
+            return await self.op_login(connection, send)
+        handler = {'status': self.op_status, 'probe': self.op_probe, 'models': self.op_models,
+                   'run': self.op_run, 'cancel': self.op_cancel, 'usage': self.op_usage}.get(op)
+        if handler is None:
+            raise rpc.RpcError('unknown-op', 'unknown op %r' % op)
+        return await handler(params, send)
+
+    async def op_status(self, params, send):
+        state = {'name': self.name, 'hostname': self.hostname, 'pid': os.getpid(),
+                 'max_workers': self.max_workers, 'cap_eff': _status('CapEff:'),
+                 'runtime': {key: self.runtime[key] for key in ('version', 'sha256', 'size')}}
+        if params.get('auth'):
+            state['auth'] = await self._auth_state()
+        # Taken last, so the workers shown are the ones that exist after the sign-in check above.
+        state.update({'uptime': int(time.time() - self.started),
+                      'workers': [worker.describe() for worker in self.workers],
+                      'runs': len(self.runs), 'stats': dict(self.stats)})
+        return state
+
+    async def _direct(self, host, port):
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 5)
+        except asyncio.TimeoutError:
+            return 'blocked (timeout)'
+        except OSError as problem:
+            return 'blocked (%s)' % _why(problem)
+        writer.close()
+        return 'REACHABLE'
+
+    async def _dns(self):
+        try:
+            await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, socket.getaddrinfo, PROBE_HOST, 443), 15)
+            return 'RESOLVED'
+        except asyncio.TimeoutError:
+            return 'blocked (timeout)'
+        except socket.gaierror as problem:
+            return 'blocked (%s)' % _why(problem)
+
+    async def _via_http(self):
+        try:
+            reader, writer = await asyncio.open_connection('127.0.0.1', RELAY_HTTP_PORT)
+            request = 'CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n' % (PROBE_HOST, PROBE_HOST)
+            writer.write(request.encode('ascii'))
+            await writer.drain()
+            status = (await asyncio.wait_for(reader.readline(), 45)).decode('latin-1').strip()
+            reason = ''
+            while True:
+                line = await asyncio.wait_for(reader.readline(), 10)
+                if line in (b'\r\n', b'\n', b''):
+                    break
+                if line.lower().startswith(b'x-agw-reason:'):
+                    reason = line.decode('latin-1').split(':', 1)[1].strip()
+            writer.close()
+            return 'open' if ' 200 ' in status else 'refused (%s)' % (reason or status)
+        except asyncio.TimeoutError:
+            return 'no answer (timeout)'
+        except OSError as problem:
+            return 'failed (%s)' % _why(problem)
+
+    async def _via_socks(self):
+        try:
+            reader, writer = await asyncio.open_connection('127.0.0.1', RELAY_SOCKS_PORT)
+            name = PROBE_HOST.encode('idna')
+            writer.write(b'\x05\x01\x00')
+            await writer.drain()
+            if await reader.readexactly(2) != b'\x05\x00':
+                return 'refused (greeting)'
+            writer.write(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', 443))
+            await writer.drain()
+            reply = await asyncio.wait_for(reader.readexactly(10), 45)
+            writer.close()
+            return 'open' if reply[1] == 0 else 'refused (socks reply %d)' % reply[1]
+        except asyncio.TimeoutError:
+            return 'no answer (timeout)'
+        except (OSError, asyncio.IncompleteReadError) as problem:
+            return 'failed (%s)' % _why(problem)
+
+    async def _through(self, script):
+        """Run a small HTTPS request inside this environment, through the whole chain, trusting only the
+        system certificate store. Returns its output and, when that is empty, why."""
+        try:
+            process = await asyncio.create_subprocess_exec(
+                PYTHON, '-I', '-B', '-c', script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                env={'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt'})
+            out, err = await asyncio.wait_for(process.communicate(), 60)
+        except asyncio.TimeoutError:
+            return '', 'no answer (timeout)'
+        except OSError as problem:
+            return '', 'failed (%s)' % _why(problem)
+        lines = err.decode('utf-8', 'replace').strip().splitlines()
+        return out.decode('ascii', 'replace').strip(), 'failed (%s)' % (acp.scrub(lines[-1] if lines else 'no output', 120))
+
+    async def _via_https(self):
+        """One real encrypted request through the whole chain."""
+        out, failure = await self._through(HTTPS_PROBE)
+        return 'ok (HTTP %s)' % out if out.isdigit() else failure
+
+    async def _exit_ip(self):
+        """The address the world sees when this environment goes out: proof of which egress it uses."""
+        out, failure = await self._through(EXIT_PROBE)
+        return out if re.fullmatch(r'[0-9a-fA-F.:]+', out) else 'not reported (%s)' % failure
+
+    async def op_probe(self, params, send):
+        """What this environment can see of the world and of itself. With `quick`, only whether one
+        encrypted request goes through the whole chain: the answer the gateway needs before it keeps
+        a new proxy binding."""
+        if params.get('quick'):
+            return {'https': await self._via_https()}
+        hosts = [line.strip() for line in open('/etc/hosts').read().splitlines() if line.strip() and not line.startswith('#')]
+        return {
+            'uid': os.getuid(), 'gid': os.getgid(), 'groups': os.getgroups(),
+            'hostname': socket.gethostname(),
+            'hostname_file': open('/etc/hostname').read().strip(),
+            'hosts_file': hosts,
+            'machine_id': open('/etc/machine-id').read().strip(),
+            'interfaces': sorted(os.listdir('/sys/class/net')),
+            'processes_visible': len([entry for entry in os.listdir('/proc') if entry.isdigit()]),
+            'cap_eff': _status('CapEff:'), 'cap_amb': _status('CapAmb:'), 'no_new_privs': _status('NoNewPrivs:'),
+            'runtime': {key: self.runtime[key] for key in ('version', 'sha256')},
+            'direct_tcp': await self._direct('1.1.1.1', 443),
+            'direct_tcp_v6': await self._direct('2606:4700:4700::1111', 443),
+            'dns': await self._dns(),
+            'relay_http': await self._via_http(),
+            'relay_socks': await self._via_socks(),
+            'https': await self._via_https(),
+            'exit_ip': await self._exit_ip(),
+        }
+
+    async def op_models(self, params, send):
+        worker = await self.acquire()
+        session = acp.Session(worker.client)
+        workspace = self.work / ('m-' + uuid.uuid4().hex[:8])
+        recycle = False
+        try:
+            workspace.mkdir(mode=0o700)
+            await session.new(str(workspace))
+            return {'models': session.models, 'model': session.option_values('model'),
+                    'thought_level': session.option_values('thought_level'),
+                    'system_prompt_append': worker.client.supports_system_prompt_append(),
+                    'agent': worker.client.agent_info, 'capabilities': worker.client.agent_capabilities}
+        except asyncio.TimeoutError:
+            recycle = True
+            raise
+        finally:
+            try:
+                await session.close()
+            except Exception:
+                recycle = True
+            finally:
+                shutil.rmtree(workspace, ignore_errors=True)
+                self.release(worker, recycle=recycle)
+
+    async def op_run(self, params, send):
+        blocks = params.get('blocks')
+        if not isinstance(blocks, list) or not blocks or any(
+                not isinstance(block, dict) or block.get('type') not in ('text', 'image') for block in blocks):
+            raise rpc.RpcError('bad-request', 'blocks must be a non-empty list of ACP text and image blocks')
+        # The gateway names the run so that it can cancel it later; ours is used when it does not.
+        run_id = params.get('run_id') if re.fullmatch(r'[A-Za-z0-9_-]{1,48}', str(params.get('run_id') or '')) else uuid.uuid4().hex[:12]
+        # Known before a worker is waited for, so that a cancel also reaches a run still in the queue.
+        self.runs[run_id] = [None, asyncio.current_task()]
+        try:
+            for attempt in (1, 2):
+                worker = await self.acquire()
+                try:
+                    return await self._turn(worker, run_id, params, send)
+                except rpc.RpcError as problem:
+                    # That worker has been replaced; the run gets one more on a fresh one.
+                    if problem.code != 'agent-silent' or attempt == 2:
+                        raise
+                    log('envd', 'run %s: the agent never opened a session; trying once more on a new worker' % run_id)
+        finally:
+            self.runs.pop(run_id, None)
+            self.winding.discard(run_id)
+
+    async def _turn(self, worker, run_id, params, send):
+        """One attempt at one run on one worker. A worker on which the agent stops answering before the
+        prompt is even sent is replaced, because it has been seen to stay that way for good."""
+        session = acp.Session(worker.client)
+        self.runs[run_id][0] = session
+        blocks = params['blocks']
+        workspace = self.work / ('r-' + run_id)
+        recycle, outcome, clock, stages = False, 'answered', time.monotonic(), []
+        seen = []
+
+        def stage(name):
+            stages.append('%s %.1fs' % (name, time.monotonic() - clock))
+
+        def forward(update):
+            if not seen:
+                seen.append(True)
+                stage('first update')
+            send({'type': 'update', 'update': update})
+
+        def silent(verb, past):
+            nonlocal recycle, outcome
+            recycle, outcome = True, 'never %s' % past
+            return rpc.RpcError('agent-silent', 'the agent did not %s within the time allowed' % verb)
+
+        try:
+            workspace.mkdir(mode=0o700)
+            try:
+                await session.new(str(workspace), params.get('system_append'))
+            except asyncio.TimeoutError:
+                raise silent('open a session', 'opened a session') from None
+            stage('session')
+            if params.get('model'):
+                try:
+                    await session.set_model(params['model'])
+                except acp.AcpError as problem:
+                    # The caller's fault, not this environment's: the gateway answers 404 without blaming it.
+                    outcome = 'refused the model'
+                    raise rpc.RpcError('bad-model', 'the agent does not accept model %r (%s)' % (
+                        params['model'], acp.scrub(problem, 120))) from None
+                except asyncio.TimeoutError:
+                    raise silent('take the model', 'took the model') from None
+            if params.get('thought'):
+                try:
+                    await session.set_thought(params['thought'])
+                except acp.AcpError:
+                    send({'type': 'notice', 'text': 'the agent refused thought level %r and keeps its own' % params['thought']})
+                except asyncio.TimeoutError:
+                    raise silent('take the thought level', 'took the thought level') from None
+            send({'type': 'started', 'worker': worker.number, 'model': params.get('model'),
+                  'system_append_accepted': session.system_append_accepted})
+            stage('ready')
+            self.stats['runs'] += 1
+            result = await session.run(blocks, forward, timeout=params.get('timeout'))
+            stop = result.get('stopReason') if isinstance(result, dict) else None
+            send({'type': 'stop', 'stopReason': stop})
+            outcome = 'answered, stop %s' % stop
+            return {'stopReason': stop, 'result': result}
+        except asyncio.CancelledError:
+            self.stats['failed'] += 1
+            recycle, outcome = True, 'cancelled'
+            raise
+        except acp.AcpError as problem:
+            self.stats['failed'] += 1
+            outcome = 'agent error %s' % problem.code
+            send({'type': 'error', 'code': problem.code, 'message': acp.scrub(problem, 200)})
+            raise rpc.RpcError('agent-error', '%s: %s' % (problem.code, acp.scrub(problem, 200))) from None
+        except asyncio.TimeoutError:
+            self.stats['failed'] += 1
+            recycle, outcome = True, 'did not finish before the deadline'
+            send({'type': 'error', 'code': 'timeout', 'message': 'the agent did not finish before the deadline'})
+            raise rpc.RpcError('timeout', 'the agent did not finish before the deadline') from None
+        finally:
+            recycle = recycle or getattr(session, 'interrupted', False)
+            try:
+                await session.close()
+            except Exception:
+                recycle = True
+            shutil.rmtree(workspace, ignore_errors=True)
+            self.release(worker, recycle=recycle)
+            # One line per run: where its time went, never what was said.
+            log('envd', 'run %s on worker %d: %s%s (%s)' % (
+                run_id, worker.number, outcome, ', worker replaced' if recycle else '', ', '.join(stages) or 'nothing staged'))
+
+    async def op_cancel(self, params, send):
+        entry = self.runs.get(params.get('run_id'))
+        if entry is None:
+            return {'found': False}
+        session, task = entry
+        self.winding.add(params.get('run_id'))
+        if session is None or not session.session_id:
+            # Still waiting for a worker or for its session: nothing is under way, so it is dropped now.
+            task.cancel()
+        else:
+            session.client.notify('session/cancel', {'sessionId': session.session_id})
+            asyncio.get_running_loop().call_later(CANCEL_GRACE, self._abandon, params.get('run_id'), task)
+        return {'found': True}
+
+    def _abandon(self, run_id, task):
+        """CANCEL_GRACE seconds after a cancel: an agent still on that run loses its worker."""
+        if run_id in self.runs and not task.done():
+            log('envd', 'run %s did not stop within %d seconds of being cancelled; its worker is replaced' % (run_id, CANCEL_GRACE))
+            task.cancel()
+
+    async def op_login(self, connection, send):
+        """Run the CLI's own `--login` inside the environment; the admin's terminal is its terminal."""
+        if self.login_running:
+            raise rpc.RpcError('busy', 'a login is already in progress for this environment')
+        self.login_running = True
+        workspace = self.work / 'login'
+        self._clear(workspace)
+        process = await asyncio.create_subprocess_exec(
+            *self.argv('--login'), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=self.child_env(), cwd=str(workspace), limit=acp.LINE_LIMIT)
+
+        async def pump(stream, label):
+            while True:
+                line = await stream.readline()
+                if not line:
+                    return
+                text = line.decode('utf-8', 'replace').strip()
+                found = LOGIN_URL.search(text)
+                if found:
+                    # The CLI prints the link indented. It goes to the admin whole and unredacted,
+                    # or it cannot be opened; every other line is shortened as usual.
+                    send({'type': 'url', 'url': found.group(0)})
+                    continue
+                account = LOGGED_IN.search(text)
+                if account:
+                    # Who signed in, for the panel that shows it. The line itself is not passed on.
+                    send({'type': 'account', 'email': account.group(1)[:254]})
+                send({'type': 'line', 'stream': label, 'text': acp.scrub(text)})
+
+        pumps = [asyncio.create_task(pump(process.stdout, 'stdout')),
+                 asyncio.create_task(pump(process.stderr, 'stderr'))]
+        watch = asyncio.create_task(process.wait())
+        deadline = time.monotonic() + LOGIN_TIMEOUT
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    send({'type': 'notice', 'text': 'login timed out after %d minutes' % (LOGIN_TIMEOUT // 60)})
+                    process.kill()
+                    break
+                feeding = asyncio.ensure_future(connection.recv())
+                try:
+                    await asyncio.wait({watch, feeding}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    feeding.cancel()
+                    await asyncio.gather(feeding, return_exceptions=True)
+                if watch.done() or feeding.cancelled():
+                    break
+                message = feeding.result()
+                if message is None:
+                    process.kill()
+                    break
+                text = message.get('input')
+                if text is None:
+                    process.stdin.close()
+                else:
+                    process.stdin.write((text if text.endswith('\n') else text + '\n').encode())
+                    await process.stdin.drain()
+            code = await watch
+        except asyncio.CancelledError:
+            raise
+        finally:
+            for task in pumps:
+                task.cancel()
+            if process.returncode is None:
+                process.kill()
+            await asyncio.gather(watch, *pumps, return_exceptions=True)
+            self._clear(workspace)
+            self.login_running = False
+            self.last_login = time.time()
+        send({'type': 'exit', 'code': code})
+        auth = await self._auth_state()
+        send({'type': 'auth', 'auth': auth})
+        return {'exit_code': code, 'auth': auth}
+
+    async def op_usage(self, params, send):
+        """What is left of the account's quota, from the official CLI's own `/usage` command, run in this
+        environment like any other CLI process. Nothing here reads what the CLI keeps in its profile.
+        The gateway asks for this far more seldom than the control plane asks it."""
+        if self.usage_running:
+            raise rpc.RpcError('busy', 'a usage query is already running for this environment')
+        self.usage_running = True
+        workspace = self.work / 'usage'
+        self._clear(workspace)
+        limit = max(3, min(120, int(params.get('timeout') or 60)))
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self.usage_argv(), stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self.child_env(), cwd=str(workspace),
+                limit=acp.LINE_LIMIT)
+            try:
+                out, err = await asyncio.wait_for(process.communicate(), limit)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.communicate()
+                return {'ok': False, 'code': 'timeout', 'message': 'the usage query did not answer in %d seconds' % limit}
+        except OSError as problem:
+            return {'ok': False, 'code': 'spawn_failed', 'message': 'worker failed: %s' % _why(problem)}
+        finally:
+            self._clear(workspace)
+            self.usage_running = False
+        lines = err.decode('utf-8', 'replace').strip().splitlines()
+        data = _json_object(out.decode('utf-8', 'replace'))
+        if process.returncode != 0 or not isinstance(data, dict):
+            # The last line the CLI printed says why; it is shortened and scrubbed like every other line.
+            return {'ok': False, 'code': 'usage_failed', 'message': acp.scrub(lines[-1] if lines else 'no output', 200)}
+        return {'ok': True, 'quota_groups': usage_groups(data)}
+
+
+def main(name):
+    daemon = Daemon(name)
+    try:
+        asyncio.run(daemon.main())
+    except KeyboardInterrupt:
+        pass
+    except (runtime.RuntimeProblem, OSError) as problem:
+        log('envd', 'refusing to run: %s' % problem)
+        sys.exit(1)
