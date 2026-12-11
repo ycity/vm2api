@@ -21,16 +21,23 @@ from urllib.parse import parse_qs, urlsplit
 from . import VERSION, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
-from .emulate import ReplyParser, render
+from .emulate import (ReplyParser, assistant_message, config_fingerprint, message_fingerprint,
+                      render, render_delta)
 
 CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
-# The official CLI (1.5.28) does not refuse a larger prompt: it cuts the end off and says so only inside
-# the prompt itself. The end of a conversation is its latest messages, so it is refused here instead.
+# The official CLI (1.5.28) silently truncates any single `session/prompt` user input past 191,588 bytes.
 # Measured on 2026-12-10: a prompt of 199,051 bytes lost 7,463, one of 193,016 lost 1,428.
+# `_meta.antigravity.systemPrompt.append` has no such 191 KB cap (tested untruncated past 1.49 MB), and
+# reusing an open ACP session keeps per-turn prompts to only the newly appended messages.
 PROMPT_LIMIT = 191588
+CONTEXT_LIMIT = 4 * 1024 * 1024
+SESSION_TTL = 600
+MAX_GW_SESSIONS = 32
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
-            'probe_seconds': 300, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT}
+            'probe_seconds': 300, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
+            'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
+            'disable_built_in_tools': True}
 EFFORTS = {'low': 'low', 'medium': 'medium', 'high': 'high'}
 THOUGHT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh']
 COMBINED = re.compile(r'^(?P<base>.+)-(?P<effort>minimal|low|medium|high|xhigh)$')
@@ -70,6 +77,7 @@ class Environment:
         self.cooldown = self.offline_seconds = self.failure_limit = 0
         self.knowledge = None
         self.known_at = 0.0
+        self.sessions = {}
 
     def resize(self, limit):
         """Another number of turns at once, as the registry now says (the panel's concurrency setting
@@ -95,6 +103,7 @@ class Environment:
         if self.client is not None:
             self.client.close()
         self.client = None
+        self.sessions.clear()
 
     async def connect(self):
         # A daemon that was restarted leaves a connection that looks alive; it is not.
@@ -108,7 +117,8 @@ class Environment:
         return {'name': self.name, 'state': self.state, 'reason': self.reason, 'enabled': self.enabled,
                 'seconds_left': int(max(0, self.until - time.time())) if self.state in ('cooldown', 'offline') else None,
                 'in_flight': self.in_flight, 'capacity': self.capacity, 'requests': self.requests,
-                'failed': self.failed, 'agent_version': self.knowledge['agent'] if self.knowledge else None}
+                'failed': self.failed, 'sessions': len(self.sessions),
+                'agent_version': self.knowledge['agent'] if self.knowledge else None}
 
 
 class Pool:
@@ -266,6 +276,16 @@ def sticky_key(request):
     return None
 
 
+def conversation_session_key(request, cfg_hash, msg_hashes):
+    """Key for ACP session reuse: caller-provided prompt_cache_key when present, else config + first message."""
+    cache_key = request.get('cache_key')
+    if isinstance(cache_key, str) and cache_key.strip():
+        return 'pk:' + hashlib.blake2b(cache_key.strip().encode(), digest_size=16).hexdigest()
+    if msg_hashes:
+        return 'm0:' + hashlib.blake2b(('%s\0%s' % (cfg_hash, msg_hashes[0])).encode(), digest_size=16).hexdigest()
+    return None
+
+
 def read_knowledge(info):
     """What an agent offers, from what its environment reports (the same as `agw env models`).
 
@@ -410,37 +430,54 @@ class Gateway:
 
     @staticmethod
     def _fits(request, settings):
-        """Refuse a conversation the agent would cut the end off, before any environment is touched."""
+        """Refuse a conversation that exceeds the gateway's total context ceiling before any environment is touched."""
         size = len(render(request)['text'].encode('utf-8'))
-        if size > settings['prompt_limit']:
+        if size > settings['context_limit']:
             raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
-                               'shorten or compact the history' % (size, settings['prompt_limit']), 'context_too_long')
+                               'shorten or compact the history' % (size, settings['context_limit']), 'context_too_long')
+
+    def _save_session(self, env, skey, session_id, cfg_hash, msg_hashes, request, reply, settings):
+        now_mono = time.monotonic()
+        asst_hash = message_fingerprint(assistant_message(reply, request.get('tool_kinds')))
+        env.sessions[skey] = {
+            'session_id': session_id,
+            'config_hash': cfg_hash,
+            'msg_hashes': list(msg_hashes) + [asst_hash],
+            'last_used': now_mono,
+            'in_use': False,
+        }
+        ttl = settings['session_ttl']
+        for key in list(env.sessions):
+            entry = env.sessions[key]
+            if not entry['in_use'] and now_mono - entry['last_used'] > ttl:
+                env.sessions.pop(key, None)
+        while len(env.sessions) > MAX_GW_SESSIONS:
+            idle = [key for key, entry in env.sessions.items() if not entry['in_use'] and key != skey]
+            if not idle:
+                break
+            oldest = min(idle, key=lambda key: env.sessions[key]['last_used'])
+            env.sessions.pop(oldest, None)
 
     async def _answer(self, env, request, emit, live):
         """One attempt on one environment: the reply, or the problem together with what was under way,
         namely whether the caller has seen any of it and which text the parser was still holding back."""
         settings = self.config
-        run_id = new_id('run')
-        parser, shown = None, False
-        try:
-            knowledge = await self.knowledge(env)
-            prompt = render(request, appendix=knowledge['appendix'])
-            model, thought = self.resolve(request, knowledge)
-            params = {'blocks': [{'type': 'text', 'text': prompt['text']}, *prompt['images']], 'run_id': run_id,
-                      'timeout': settings['request_seconds']}
-            if prompt['system_append']:
-                params['system_append'] = prompt['system_append']
-            if model:
-                params['model'] = model
-            if thought:
-                params['thought'] = thought
+        active_run_id = [None]
+        active_parser = [None]
+        shown = [False]
+
+        async def execute(run_id, params):
+            active_run_id[0] = run_id
             parser, reply = ReplyParser(), Reply()
+            active_parser[0] = parser
             stop = {'stopReason': 'end_turn'}
+            had_unparsed = [False]
 
             def shape(item):
-                nonlocal shown
                 if live and item[0] in ('text', 'tool_calls'):
-                    shown = True
+                    shown[0] = True
+                if item[0] == 'unparsed':
+                    had_unparsed[0] = True
                 if item[0] == 'tool_calls':
                     item = ('tool_calls', [{'id': new_id('call'), 'name': call['name'],
                                             'arguments': call['arguments'] if isinstance(call['arguments'], str)
@@ -473,8 +510,131 @@ class Gateway:
                 elif kind == 'error' and event.get('code') not in ('timeout', None):
                     raise rpc.RpcError(event.get('code'), event.get('message'))
 
+            outcome = await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
+            # With the result of the turn the agent states what the turn used: counts, where there were
+            # only estimates from how full the context window is. Taken before the reply is completed,
+            # which is when protocols that report usage do so.
+            measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
+            if measured:
+                shape(('usage', measured))
+            for item in parser.finish():
+                shape(item)
+            reason = stop.get('stopReason') or 'end_turn'
+            reply.stop = ('tool_use' if reply.tool_calls else
+                          reason if reason in ('max_tokens', 'cancelled', 'refusal') else 'end_turn')
+            return reply, outcome, had_unparsed[0]
+
+        try:
+            knowledge = await self.knowledge(env)
+            model, thought = self.resolve(request, knowledge)
+            cfg_hash = config_fingerprint(request, model)
+            msg_hashes = [message_fingerprint(message) for message in request['messages']]
+            skey = conversation_session_key(request, cfg_hash, msg_hashes)
+            stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey)
+            close_sid = None
+
             try:
-                outcome = await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
+                # 1) Try reusing an open ACP session when the conversation is an exact append-only continuation.
+                cached = env.sessions.get(skey) if stateful else None
+                if cached is not None:
+                    expired = (time.monotonic() - cached['last_used']) >= settings['session_ttl']
+                    saved = cached['msg_hashes']
+                    prefix_ok = (not expired and not cached['in_use']
+                                 and cached['config_hash'] == cfg_hash
+                                 and len(msg_hashes) > len(saved)
+                                 and msg_hashes[:len(saved)] == saved)
+                    if prefix_ok:
+                        delta = render_delta(request, len(saved))
+                        if len(delta['text'].encode('utf-8')) <= settings['prompt_limit']:
+                            cached['in_use'] = True
+                            warm_params = {
+                                'blocks': [{'type': 'text', 'text': delta['text']}, *delta['images']],
+                                'run_id': new_id('run'),
+                                'timeout': settings['request_seconds'],
+                                'reuse_session_id': cached['session_id'],
+                                'keep_session': True,
+                            }
+                            if model:
+                                warm_params['model'] = model
+                            if thought:
+                                warm_params['thought'] = thought
+                            try:
+                                reply, outcome, had_unparsed = await execute(warm_params['run_id'], warm_params)
+                            except rpc.RpcError as failure:
+                                if env.sessions.get(skey) is cached:
+                                    env.sessions.pop(skey, None)
+                                cached['in_use'] = False
+                                if failure.code != 'session-miss' or shown[0]:
+                                    raise
+                            except BaseException:
+                                if env.sessions.get(skey) is cached:
+                                    env.sessions.pop(skey, None)
+                                cached['in_use'] = False
+                                raise
+                            else:
+                                cached['in_use'] = False
+                                if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
+                                    if env.sessions.get(skey) is cached:
+                                        env.sessions.pop(skey, None)
+                                else:
+                                    sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
+                                    self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
+                                                       request, reply, settings)
+                                return reply, None, None
+                        else:
+                            # Single delta exceeds session/prompt cap: close warm session and cold-start via systemPrompt.append.
+                            close_sid = cached['session_id']
+                            env.sessions.pop(skey, None)
+                    elif not cached['in_use']:
+                        close_sid = cached['session_id']
+                        env.sessions.pop(skey, None)
+
+                # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, or non-appendix agent).
+                use_appendix = bool(knowledge['appendix'])
+                for attempt in (1, 2):
+                    prompt = render(request, appendix=use_appendix, prompt_limit=settings['prompt_limit'])
+                    prompt_bytes = len(prompt['text'].encode('utf-8'))
+                    total_bytes = prompt_bytes + len((prompt['system_append'] or '').encode('utf-8'))
+                    if prompt_bytes > settings['prompt_limit']:
+                        raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
+                                           'shorten or compact the history' % (prompt_bytes, settings['prompt_limit']), 'context_too_long')
+                    if total_bytes > settings['context_limit']:
+                        raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
+                                           'shorten or compact the history' % (total_bytes, settings['context_limit']), 'context_too_long')
+                    keep = bool(use_appendix and settings.get('session_reuse', True) and skey)
+                    cold_params = {
+                        'blocks': [{'type': 'text', 'text': prompt['text']}, *prompt['images']],
+                        'run_id': new_id('run'),
+                        'timeout': settings['request_seconds'],
+                    }
+                    if prompt['system_append']:
+                        cold_params['system_append'] = prompt['system_append']
+                    if prompt.get('require_system_append'):
+                        cold_params['require_system_append'] = True
+                    if settings.get('disable_built_in_tools', True):
+                        cold_params['disable_built_in_tools'] = True
+                    if keep:
+                        cold_params['keep_session'] = True
+                    if close_sid:
+                        cold_params['close_session_id'] = close_sid
+                        close_sid = None
+                    if model:
+                        cold_params['model'] = model
+                    if thought:
+                        cold_params['thought'] = thought
+                    try:
+                        reply, outcome, had_unparsed = await execute(cold_params['run_id'], cold_params)
+                    except rpc.RpcError as failure:
+                        if failure.code == 'appendix-refused' and attempt == 1 and use_appendix and not shown[0]:
+                            knowledge['appendix'] = False
+                            use_appendix = False
+                            continue
+                        raise
+                    if keep and isinstance(outcome, dict) and outcome.get('session_id') and not had_unparsed \
+                            and reply.stop in ('end_turn', 'tool_use', 'max_tokens'):
+                        self._save_session(env, skey, outcome['session_id'], cfg_hash, msg_hashes,
+                                           request, reply, settings)
+                    return reply, None, None
             except rpc.RpcError as failure:
                 if failure.code == 'timeout':
                     raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
@@ -489,26 +649,15 @@ class Gateway:
                 raise ApiError(503, 'environment %s cannot be reached (%s)' % (env.name, failure), 'environment_unreachable') from None
             except asyncio.TimeoutError:
                 raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
-            # With the result of the turn the agent states what the turn used: counts, where there were
-            # only estimates from how full the context window is. Taken before the reply is completed,
-            # which is when protocols that report usage do so.
-            measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
-            if measured:
-                shape(('usage', measured))
-            for item in parser.finish():
-                shape(item)
-            reason = stop.get('stopReason') or 'end_turn'
-            reply.stop = ('tool_use' if reply.tool_calls else
-                          reason if reason in ('max_tokens', 'cancelled', 'refusal') else 'end_turn')
-            return reply, None, None
         except asyncio.CancelledError:
             # The caller went away mid-answer: stop the agent too, so no quota is spent on it.
-            await asyncio.shield(self._cancel(env, run_id))
+            if active_run_id[0]:
+                await asyncio.shield(self._cancel(env, active_run_id[0]))
             raise
         except ApiError as problem:
-            if problem.kind == 'agent_tool_use':
-                await asyncio.shield(self._cancel(env, run_id))
-            return None, problem, {'shown': shown, 'items': parser.abandon() if parser is not None else []}
+            if problem.kind == 'agent_tool_use' and active_run_id[0]:
+                await asyncio.shield(self._cancel(env, active_run_id[0]))
+            return None, problem, {'shown': shown[0], 'items': active_parser[0].abandon() if active_parser[0] is not None else []}
 
     async def watch(self):
         """Now and then ask environments that lack a sign-in whether that has been fixed.

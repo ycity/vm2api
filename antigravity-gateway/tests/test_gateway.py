@@ -185,10 +185,14 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('chat: plain answer', status == 200 and (message['content'] or '').startswith('Hello from'), raw[:300])
     check('chat: finish reason and measured usage',
           body['choices'][0]['finish_reason'] == 'stop' and body['usage']['prompt_tokens'] == 120 and body['usage']['completion_tokens'] == 34, body.get('usage'))
-    prompt = all_hits()[-1]['blocks'][0]['text']
-    check('prompt: carries system and user text and the no-tools choice',
-          'Be terse.' in prompt and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt, prompt[:200])
-    check('prompt: rules also sent as system-level appendix', all_hits()[-1]['appendix'] is True)
+    last = all_hits()[-1]
+    prompt = last['blocks'][0]['text']
+    appendix_text = last.get('system_append') or ''
+    check('prompt: carries system in system_append, user and no-tools choice in prompt',
+          'Be terse.' in appendix_text and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt,
+          (appendix_text[:120], prompt[:200]))
+    check('prompt: rules and disable_built_in_tools sent at session creation',
+          last['appendix'] is True and last.get('disable_built_in_tools') is True, last)
     # The count the agent states with the result of the turn is preferred to what its context notices suggest.
     # ACP reports uncached inputTokens separately from cachedReadTokens (321 + 7 = 328 total prompt);
     # OpenAI and Gemini include cached tokens in prompt/input counts, while Anthropic keeps them separate.
@@ -239,15 +243,21 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('chat tool call: name, arguments, finish reason',
           status == 200 and body['choices'][0]['message']['content'] is None and calls and calls[0]['function']['name'] == 'get_weather'
           and json.loads(calls[0]['function']['arguments']) == {'city': 'Paris'} and body['choices'][0]['finish_reason'] == 'tool_calls', raw[:300])
-    check('prompt: tools listed and tool choice auto', '"get_weather"' in all_hits()[-1]['blocks'][0]['text'] and '<tool_choice>auto</tool_choice>' in all_hits()[-1]['blocks'][0]['text'])
+    turn1_hit = all_hits()[-1]
+    check('prompt: tools listed in system_append and tool choice auto in prompt',
+          '"get_weather"' in (turn1_hit.get('system_append') or '') and '<tool_choice>auto</tool_choice>' in turn1_hit['blocks'][0]['text'])
     said('It is 18 degrees.')
     history = [{'role': 'user', 'content': 'Weather in Paris?'},
                {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'call_abc', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city": "Paris"}'}}]},
                {'role': 'tool', 'tool_call_id': 'call_abc', 'name': 'get_weather', 'content': '{"temp": 18}'}]
     status, raw = call(port, 'POST', '/v1/chat/completions', chat(history, tools=tools))
+    turn2_hit = all_hits()[-1]
     check('chat tool round trip: the tool result reaches the next prompt',
-          status == 200 and 'role="tool"' in all_hits()[-1]['blocks'][0]['text'] and '{"temp": 18}' in all_hits()[-1]['blocks'][0]['text']
-          and 'get_weather' in all_hits()[-1]['blocks'][0]['text'], all_hits()[-1]['blocks'][0]['text'][-300:])
+          status == 200 and 'role="tool"' in turn2_hit['blocks'][0]['text'] and '{"temp": 18}' in turn2_hit['blocks'][0]['text']
+          and 'get_weather' in turn2_hit['blocks'][0]['text'], turn2_hit['blocks'][0]['text'][-300:])
+    check('chat tool round trip: reuses the open ACP session and sends only the delta',
+          turn2_hit.get('reused') is True and turn2_hit.get('session_id') == turn1_hit.get('session_id')
+          and 'Weather in Paris?' not in turn2_hit['blocks'][0]['text'], turn2_hit)
     said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Rome"}}]</tool_calls>')
     status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'Rome?'}], tools=tools, stream=True))
     events = frames(raw)
@@ -398,18 +408,107 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and all_hits()[-1]['model'] == 'fake-pro' and all_hits()[-1]['thought'] == 'medium', all_hits()[-1])
     configure(models={})
 
-    # ---- a conversation too large for the agent, which would otherwise cut its end off
-    configure(prompt_limit=1500)
+    # ---- size limits: total context ceiling vs per-prompt overflow via systemPrompt.append
+    configure(context_limit=1500)
     runs = len(all_hits())
     status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'word ' * 150}]))
     body = json.loads(raw)
-    check('size: a conversation over the agent\'s limit is refused before any environment is asked',
+    check('size: a conversation over context_limit is refused before any environment is asked',
           status == 400 and body['error']['code'] == 'context_length_exceeded' and body['error']['type'] == 'invalid_request_error'
           and 'prompt is too long' in body['error']['message'] and len(all_hits()) == runs, (raw[:300], len(all_hits()) - runs))
     check('size: no environment is blamed for it', {env['state'] for env in admin()['environments']} == {'idle'}, admin()['environments'])
-    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'small enough'}]))
-    check('size: a conversation under the limit still goes through', status == 200, raw[:200])
-    configure(prompt_limit=191588)
+    configure(context_limit=4 * 1024 * 1024, prompt_limit=1500)
+    big_msg = 'OVERFLOW_HEAD ' + ('word ' * 600) + ' OVERFLOW_TAIL'
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': big_msg}]))
+    overflow_hit = all_hits()[-1]
+    check('size: single message over prompt_limit succeeds via systemPrompt.append while prompt stays under limit',
+          status == 200 and len(overflow_hit['blocks'][0]['text'].encode('utf-8')) <= 1500
+          and 'OVERFLOW_HEAD' in (overflow_hit.get('system_append') or '')
+          and 'OVERFLOW_TAIL' in (overflow_hit.get('system_append') or ''), (status, len(overflow_hit['blocks'][0]['text'])))
+
+    # ---- stateful Codex Responses reuse, mid-session effort update, giant delta, edit divergence, and session-miss recovery
+    codex_tools = [
+        {'type': 'custom', 'name': 'apply_patch', 'description': 'Patch files',
+         'format': {'type': 'grammar', 'syntax': 'lark', 'definition': 'start: /.+/'}},
+    ]
+    said('<tool_calls>[{"name": "apply_patch", "arguments": {"input": "*** Begin Patch\\n*** End Patch"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Codex.', 'prompt_cache_key': 'codex-thread-1',
+        'reasoning': {'effort': 'low'}, 'tools': codex_tools,
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Patch foo.py'}]}],
+    })
+    c1_hit = all_hits()[-1]
+    c1_body = json.loads(raw)
+    c1_call = [item for item in c1_body['output'] if item['type'] == 'custom_tool_call'][0]
+    check('stateful codex turn 1: cold start opens reusable session',
+          status == 200 and c1_hit.get('reused') is False and c1_hit.get('session_id')
+          and 'You are Codex.' in (c1_hit.get('system_append') or ''), c1_hit)
+
+    said('Patch verified.')
+    codex_t2_input = [
+        {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Patch foo.py'}]},
+        {'type': 'custom_tool_call', 'call_id': c1_call['call_id'], 'name': 'apply_patch', 'input': c1_call['input']},
+        {'type': 'custom_tool_call_output', 'call_id': c1_call['call_id'], 'output': 'Success. Updated foo.py'},
+    ]
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Codex.', 'prompt_cache_key': 'codex-thread-1',
+        'reasoning': {'effort': 'high'}, 'tools': codex_tools, 'input': codex_t2_input,
+    })
+    c2_hit = all_hits()[-1]
+    check('stateful codex turn 2: custom_tool_call replay hits warm session and updates effort',
+          status == 200 and c2_hit.get('reused') is True and c2_hit.get('session_id') == c1_hit.get('session_id')
+          and c2_hit.get('thought') == 'high' and 'Success. Updated foo.py' in c2_hit['blocks'][0]['text']
+          and 'Patch foo.py' not in c2_hit['blocks'][0]['text'], c2_hit)
+
+    # Giant delta (> prompt_limit=1500) closes old warm session and cold-starts cleanly via system_append.
+    said('Read huge output.')
+    codex_t3_input = codex_t2_input + [
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Patch verified.'}]},
+        {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'BIG_DELTA ' + ('x' * 2000)}]},
+    ]
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Codex.', 'prompt_cache_key': 'codex-thread-1',
+        'reasoning': {'effort': 'high'}, 'tools': codex_tools, 'input': codex_t3_input,
+    })
+    c3_hit = all_hits()[-1]
+    check('stateful codex turn 3: giant delta over prompt_limit closes warm session and overflows via system_append',
+          status == 200 and c3_hit.get('reused') is False and c3_hit.get('closed_session_id') == c1_hit.get('session_id')
+          and len(c3_hit['blocks'][0]['text'].encode('utf-8')) <= 1500
+          and 'BIG_DELTA' in (c3_hit.get('system_append') or ''), (c3_hit.get('reused'), c3_hit.get('closed_session_id'), len(c3_hit['blocks'][0]['text'])))
+
+    # Simulate worker retiring/losing sessions between turns -> transparent session-miss cold recovery.
+    for name in names:
+        (root / (name + '.log.drop_sessions')).write_text('1')
+    said('Recovered seamlessly.')
+    codex_t4_input = codex_t3_input + [
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Read huge output.'}]},
+        {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Still there?'}]},
+    ]
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Codex.', 'prompt_cache_key': 'codex-thread-1',
+        'reasoning': {'effort': 'high'}, 'tools': codex_tools, 'input': codex_t4_input,
+    })
+    c4_hit = all_hits()[-1]
+    check('stateful codex turn 4: session-miss recovers transparently via cold start',
+          status == 200 and c4_hit.get('reused') is False and 'Still there?' in c4_hit['blocks'][0]['text']
+          and 'BIG_DELTA' in (c4_hit.get('system_append') or ''), (status, c4_hit.get('reused')))
+
+    # History edit / compaction under same prompt_cache_key closes old session and cold-starts cleanly.
+    said('Fresh after edit.')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Codex.', 'prompt_cache_key': 'codex-thread-1',
+        'reasoning': {'effort': 'high'}, 'tools': codex_tools,
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Edited opener.'}]}],
+    })
+    c5_hit = all_hits()[-1]
+    check('stateful codex turn 5: history divergence closes previous session and opens fresh one',
+          status == 200 and c5_hit.get('reused') is False and c5_hit.get('closed_session_id') == c4_hit.get('session_id')
+          and c5_hit.get('session_id') != c4_hit.get('session_id'), c5_hit)
+
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+        (root / (name + '.log.drop_sessions')).unlink(missing_ok=True)
+    configure(prompt_limit=191588, context_limit=4 * 1024 * 1024)
     listing = json.loads(call(port, 'GET', '/v1/models', headers={'Authorization': '', 'x-api-key': 'test-key'})[1])
     check('anthropic model list', listing['data'][0]['type'] == 'model' and listing['data'][0]['id'] == 'fake-pro', listing)
     listing = json.loads(call(port, 'GET', '/v1beta/models')[1])

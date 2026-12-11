@@ -41,6 +41,8 @@ WIND_DOWN_WAIT = 15
 # How long an agent that was asked to stop gets before its worker is taken away, so that one that
 # ignores the cancel cannot hold a worker until the request's own deadline.
 CANCEL_GRACE = 20
+SESSION_IDLE_SECONDS = 600
+MAX_CACHED_SESSIONS = 16
 PROBE_HOST = 'www.google.com'
 HTTPS_PROBE = ("import http.client\n"
                "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=30)\n"
@@ -176,6 +178,15 @@ def _take_private_hostname():
     return hostname
 
 
+class CachedSession:
+    def __init__(self, session, workspace, model, thought):
+        self.session = session
+        self.workspace = workspace
+        self.model = model
+        self.thought = thought
+        self.last_used = time.monotonic()
+
+
 class Worker:
     def __init__(self, number):
         self.number = number
@@ -184,6 +195,8 @@ class Worker:
         self.starting = False
         self.idle_since = time.monotonic()
         self.spawned = 0
+        self.sessions = {}
+        self.pending_close = set()
 
     @property
     def usable(self):
@@ -193,7 +206,7 @@ class Worker:
         info = self.client.agent_info if self.client else {}
         return {'number': self.number, 'state': 'starting' if self.starting else 'busy' if self.busy else 'idle',
                 'pid': self.client.process.pid if self.client else None, 'agent': info.get('name'),
-                'agent_version': info.get('version'), 'spawned': self.spawned,
+                'agent_version': info.get('version'), 'spawned': self.spawned, 'sessions': len(self.sessions),
                 'idle_seconds': 0 if self.busy or self.starting else int(time.monotonic() - self.idle_since)}
 
 
@@ -355,10 +368,11 @@ class Daemon:
         waited = time.monotonic()
         while True:
             self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
-            for worker in self.workers:
-                if worker.usable and not worker.busy:
-                    worker.busy = True
-                    return worker
+            idle = [worker for worker in self.workers if worker.usable and not worker.busy]
+            if idle:
+                worker = min(idle, key=lambda item: len(item.sessions))
+                worker.busy = True
+                return worker
             if len(self.workers) < self.max_workers:
                 if self.winding and time.monotonic() - waited < WIND_DOWN_WAIT:
                     self.changed.clear()
@@ -384,6 +398,56 @@ class Daemon:
             except asyncio.TimeoutError:
                 pass
 
+    async def acquire_session(self, session_id):
+        """Acquire the worker holding an open ACP session, or signal `session-miss` when it is gone
+        or busy while another worker could serve a cold start right away."""
+        while True:
+            self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
+            owner = next((worker for worker in self.workers if worker.usable and session_id in worker.sessions), None)
+            if owner is None:
+                raise rpc.RpcError('session-miss', 'session %s is not open' % session_id)
+            if not owner.busy:
+                owner.busy = True
+                return owner
+            if any(worker.usable and not worker.busy for worker in self.workers) or len(self.workers) < self.max_workers:
+                raise rpc.RpcError('session-miss', 'session %s worker is busy while another worker is free' % session_id)
+            self.changed.clear()
+            try:
+                await asyncio.wait_for(self.changed.wait(), 5)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _close_cached_entry(self, entry):
+        try:
+            await entry.session.close()
+        except Exception:
+            pass
+        shutil.rmtree(entry.workspace, ignore_errors=True)
+
+    async def _drain_pending_closes(self, worker):
+        while worker.pending_close:
+            sid = worker.pending_close.pop()
+            entry = worker.sessions.pop(sid, None)
+            if entry is not None:
+                await self._close_cached_entry(entry)
+
+    async def _drop_session(self, session_id):
+        for worker in list(self.workers):
+            if session_id not in worker.sessions:
+                continue
+            if worker.busy or worker.starting or not worker.usable:
+                worker.pending_close.add(session_id)
+                return
+            worker.busy = True
+            try:
+                entry = worker.sessions.pop(session_id, None)
+                if entry is not None:
+                    await self._close_cached_entry(entry)
+            finally:
+                worker.busy = False
+                self.changed.set()
+            return
+
     def release(self, worker, recycle=False):
         worker.busy = False
         worker.idle_since = time.monotonic()
@@ -395,17 +459,39 @@ class Daemon:
 
     async def _retire(self, worker):
         client, worker.client = worker.client, None
+        entries = list(worker.sessions.values())
+        worker.sessions.clear()
+        worker.pending_close.clear()
         if worker in self.workers:
             self.workers.remove(worker)
         if client is not None:
             await client.close()
+        for entry in entries:
+            shutil.rmtree(entry.workspace, ignore_errors=True)
         self.changed.set()
 
     async def _reap(self):
+        now_mono = time.monotonic()
         for worker in list(self.workers):
-            if worker.usable and not (worker.busy or worker.starting) and time.monotonic() - worker.idle_since > WORKER_IDLE_SECONDS:
+            if not (worker.usable and not (worker.busy or worker.starting)):
+                continue
+            if now_mono - worker.idle_since > WORKER_IDLE_SECONDS:
                 log('envd', 'worker %d has been idle for %d minutes, stopping it' % (worker.number, WORKER_IDLE_SECONDS // 60))
                 await self._retire(worker)
+                continue
+            expired = [sid for sid, entry in worker.sessions.items()
+                       if sid in worker.pending_close or now_mono - entry.last_used > SESSION_IDLE_SECONDS]
+            if expired:
+                worker.busy = True
+                try:
+                    for sid in expired:
+                        worker.pending_close.discard(sid)
+                        entry = worker.sessions.pop(sid, None)
+                        if entry is not None:
+                            await self._close_cached_entry(entry)
+                finally:
+                    worker.busy = False
+                    self.changed.set()
         cutoff = time.time() - 2 * WORKER_IDLE_SECONDS
         for path in self.tmp.iterdir():
             if path.is_dir() and path.name.startswith('_MEI') and path.stat().st_mtime < cutoff:
@@ -604,6 +690,12 @@ class Daemon:
         # Known before a worker is waited for, so that a cancel also reaches a run still in the queue.
         self.runs[run_id] = [None, asyncio.current_task()]
         try:
+            if params.get('close_session_id'):
+                await self._drop_session(params['close_session_id'])
+            reuse_id = params.get('reuse_session_id')
+            if reuse_id:
+                worker = await self.acquire_session(reuse_id)
+                return await self._turn(worker, run_id, params, send, reuse_id=reuse_id)
             for attempt in (1, 2):
                 worker = await self.acquire()
                 try:
@@ -617,18 +709,21 @@ class Daemon:
             self.runs.pop(run_id, None)
             self.winding.discard(run_id)
 
-    async def _turn(self, worker, run_id, params, send):
+    async def _turn(self, worker, run_id, params, send, reuse_id=None):
         """One attempt at one run on one worker. A worker on which the agent stops answering before the
         prompt is even sent is replaced, because it has been seen to stay that way for good."""
-        session = acp.Session(worker.client)
-        self.runs[run_id][0] = session
+        session, workspace, entry = None, None, None
         blocks = params['blocks']
-        workspace = self.work / ('r-' + run_id)
-        recycle, outcome, clock, stages = False, 'answered', time.monotonic(), []
+        recycle, kept, outcome, clock, stages = False, False, 'answered', time.monotonic(), []
         seen = []
 
         def stage(name):
             stages.append('%s %.1fs' % (name, time.monotonic() - clock))
+
+        def silent(verb, past):
+            nonlocal recycle, outcome
+            recycle, outcome = True, 'never %s' % past
+            return rpc.RpcError('agent-silent', 'the agent did not %s within the time allowed' % verb)
 
         def forward(update):
             if not seen:
@@ -636,44 +731,78 @@ class Daemon:
                 stage('first update')
             send({'type': 'update', 'update': update})
 
-        def silent(verb, past):
-            nonlocal recycle, outcome
-            recycle, outcome = True, 'never %s' % past
-            return rpc.RpcError('agent-silent', 'the agent did not %s within the time allowed' % verb)
-
         try:
-            workspace.mkdir(mode=0o700)
-            try:
-                await session.new(str(workspace), params.get('system_append'))
-            except asyncio.TimeoutError:
-                raise silent('open a session', 'opened a session') from None
-            stage('session')
-            if params.get('model'):
+            if reuse_id:
+                entry = worker.sessions.pop(reuse_id, None)
+                if entry is None:
+                    outcome = 'session miss'
+                    raise rpc.RpcError('session-miss', 'session %s is no longer open' % reuse_id)
+                session, workspace = entry.session, entry.workspace
+                if params.get('model') and entry.model and params['model'] != entry.model:
+                    outcome = 'session model mismatch'
+                    raise rpc.RpcError('session-miss', 'session %s uses a different model' % reuse_id)
+                self.runs[run_id][0] = session
+                stage('reused')
+                if params.get('thought') and params['thought'] != entry.thought:
+                    try:
+                        await session.set_thought(params['thought'])
+                        entry.thought = params['thought']
+                    except acp.AcpError:
+                        send({'type': 'notice', 'text': 'the agent refused thought level %r and keeps its own' % params['thought']})
+                    except asyncio.TimeoutError:
+                        recycle, outcome = True, 'never took the thought level'
+                        raise rpc.RpcError('session-miss', 'reused session did not take thought level in time') from None
+            else:
+                session = acp.Session(worker.client)
+                self.runs[run_id][0] = session
+                workspace = self.work / (('s-' + uuid.uuid4().hex[:12]) if params.get('keep_session') else ('r-' + run_id))
+                workspace.mkdir(mode=0o700)
                 try:
-                    await session.set_model(params['model'])
-                except acp.AcpError as problem:
-                    # The caller's fault, not this environment's: the gateway answers 404 without blaming it.
-                    outcome = 'refused the model'
-                    raise rpc.RpcError('bad-model', 'the agent does not accept model %r (%s)' % (
-                        params['model'], acp.scrub(problem, 120))) from None
+                    await session.new(str(workspace), params.get('system_append'),
+                                      disable_built_in_tools=bool(params.get('disable_built_in_tools')))
                 except asyncio.TimeoutError:
-                    raise silent('take the model', 'took the model') from None
-            if params.get('thought'):
-                try:
-                    await session.set_thought(params['thought'])
-                except acp.AcpError:
-                    send({'type': 'notice', 'text': 'the agent refused thought level %r and keeps its own' % params['thought']})
-                except asyncio.TimeoutError:
-                    raise silent('take the thought level', 'took the thought level') from None
-            send({'type': 'started', 'worker': worker.number, 'model': params.get('model'),
-                  'system_append_accepted': session.system_append_accepted})
+                    raise silent('open a session', 'opened a session') from None
+                stage('session')
+                if params.get('require_system_append') and not session.system_append_accepted:
+                    outcome = 'refused system prompt append'
+                    raise rpc.RpcError('appendix-refused', 'the agent refused systemPrompt.append')
+                if params.get('model'):
+                    try:
+                        await session.set_model(params['model'])
+                    except acp.AcpError as problem:
+                        # The caller's fault, not this environment's: the gateway answers 404 without blaming it.
+                        outcome = 'refused the model'
+                        raise rpc.RpcError('bad-model', 'the agent does not accept model %r (%s)' % (
+                            params['model'], acp.scrub(problem, 120))) from None
+                    except asyncio.TimeoutError:
+                        raise silent('take the model', 'took the model') from None
+                if params.get('thought'):
+                    try:
+                        await session.set_thought(params['thought'])
+                    except acp.AcpError:
+                        send({'type': 'notice', 'text': 'the agent refused thought level %r and keeps its own' % params['thought']})
+                    except asyncio.TimeoutError:
+                        raise silent('take the thought level', 'took the thought level') from None
+                entry = CachedSession(session, workspace, params.get('model'), params.get('thought'))
+            send({'type': 'started', 'worker': worker.number, 'model': entry.model, 'session_id': session.session_id,
+                  'reused': bool(reuse_id), 'system_append_accepted': session.system_append_accepted,
+                  'built_in_tools_disabled': session.built_in_tools_disabled})
             stage('ready')
             self.stats['runs'] += 1
             result = await session.run(blocks, forward, timeout=params.get('timeout'))
             stop = result.get('stopReason') if isinstance(result, dict) else None
             send({'type': 'stop', 'stopReason': stop})
-            outcome = 'answered, stop %s' % stop
-            return {'stopReason': stop, 'result': result}
+            if params.get('keep_session') and not getattr(session, 'interrupted', False) and stop != 'cancelled' and worker.usable:
+                while len(worker.sessions) >= MAX_CACHED_SESSIONS:
+                    oldest_id = min(worker.sessions, key=lambda sid: worker.sessions[sid].last_used)
+                    await self._close_cached_entry(worker.sessions.pop(oldest_id))
+                entry.last_used = time.monotonic()
+                worker.sessions[session.session_id] = entry
+                kept = True
+            outcome = 'answered, stop %s%s' % (stop, ', kept' if kept else '')
+            return {'stopReason': stop, 'result': result, 'session_id': session.session_id,
+                    'reused': bool(reuse_id), 'system_append_accepted': session.system_append_accepted,
+                    'built_in_tools_disabled': session.built_in_tools_disabled}
         except asyncio.CancelledError:
             self.stats['failed'] += 1
             recycle, outcome = True, 'cancelled'
@@ -689,12 +818,18 @@ class Daemon:
             send({'type': 'error', 'code': 'timeout', 'message': 'the agent did not finish before the deadline'})
             raise rpc.RpcError('timeout', 'the agent did not finish before the deadline') from None
         finally:
-            recycle = recycle or getattr(session, 'interrupted', False)
-            try:
-                await session.close()
-            except Exception:
-                recycle = True
-            shutil.rmtree(workspace, ignore_errors=True)
+            if session is not None:
+                recycle = recycle or getattr(session, 'interrupted', False)
+            if not kept:
+                if session is not None:
+                    try:
+                        await session.close()
+                    except Exception:
+                        recycle = True
+                if workspace is not None:
+                    shutil.rmtree(workspace, ignore_errors=True)
+            if not recycle and worker.usable:
+                await self._drain_pending_closes(worker)
             self.release(worker, recycle=recycle)
             # One line per run: where its time went, never what was said.
             log('envd', 'run %s on worker %d: %s%s (%s)' % (

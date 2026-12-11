@@ -276,6 +276,7 @@ def parse(body, params, query):
     request = {'model': body.get('model') or '', 'system_messages': system, 'messages': messages, 'tools': tools,
                'tool_choice': _tool_choice(body.get('tool_choice')), 'effort': config_effort or reasoning.get('effort'),
                'sticky': body.get('user') or body.get('prompt_cache_key'),
+               'cache_key': body.get('prompt_cache_key'),
                'tool_kinds': tool_kinds, 'tool_namespaces': tool_namespaces}
     return request, {'stream': bool(body.get('stream'))}
 

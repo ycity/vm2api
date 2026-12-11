@@ -130,7 +130,10 @@ antigravity-gateway/tests/run_all.sh ../vm2api       # 再加端到端契约，�
 
 - 官方 CLI 在每个回合的结果里报告该回合的 token 数（输入、输出、思考、缓存读取），网关用它作为用量。拿不到时退而求其次：CLI 在回合结束时说上下文窗口有多满（含它自己约 9,000 token 的开场内容），总数减去回答的估算值当作提示 token，回答 token 按文本估算——这种数字只能当参考。
 - **额度查询（面板里看到的剩余额度）**靠官方 CLI 的配额命令。它只在打印模式下可用，不接受指定配置目录的参数，而环境的登录是在 ACP 模式下做的、存放在另一个目录里。环境守护进程启动时把这两个目录用一个符号链接连起来，官方命令才看得到登录。每查一次，CLI 会在环境资料里留下约半 MB 自己的会话记录，守护进程随后删掉；所以查询只在没有回合进行时做，每个环境每 30 分钟至多一次。
-- CLI 的提示词上限是 191,588 字节，超过会被悄悄截尾；网关在上限之上直接拒绝。这个数按整条提示算：拆成几块文字一起发并不放宽（2026-12-11 实测，两块各 185 KB 时，模型只看到第一块和第二块开头的约 6 KB）。升级 CLI 后要重测这个数。
+- 官方 CLI 1.5.28 的单次 `session/prompt` 用户输入上限为 191,588 字节（按整条提示合计，拆成多块不放宽，超限会被悄悄截尾），但 `session/new` 的 `_meta.antigravity.systemPrompt.append` 不受此 191 KB 截尾限制（2026-12-11 实测 1.49 MB / 535K token 无截断）。网关现采用混合架构：
+  - 系统提示词、`<tools>` 定义、冷启动历史以及任何超过 `prompt_limit`（默认 191,588 字节）的单条大消息/大工具输出自动经 `_meta.antigravity.systemPrompt.append` 承载，保证单次 `session/prompt` 永远不超过 `prompt_limit`；整段对话总上限改由 `context_limit`（默认 4 MiB）约束（不支持 `systemPrompt.append` 的 agent 仍按 `prompt_limit` 拒绝）。
+  - 同一对话的增量多轮追问（按 `prompt_cache_key` 或 `配置 + 首条消息` 识别）直接复用已打开的 ACP 会话，仅发送新增 delta 消息（每 worker 最多保留 16 个空闲会话、空闲 10 分钟回收），保持同一 `Conversation ID` 从而命中 Google 隐式前缀缓存（实测同档位多轮达 91%–97%）；中途切换思考档位不新建会话，历史编辑/压缩/工具或模型变更/worker 重启会自动关闭旧会话或透明冷启动回退，无脏状态泄漏。
+  - `session/new` 默认附带 `_meta.disable_built_in_tools: true`（不支持时自动回退）。升级官方 CLI 后须重测 `session/prompt` 截尾阈值与 `systemPrompt.append` 行为。
 - `/v1/responses` 按 Codex 这类客户端的实际用法来读：自定义工具（客户端给出的语法会写进工具说明，这里的模型不像 OpenAI 的那样边写边受语法约束）、命名空间里的工具、内置的本地 shell 等工具，以及工具调用与结果、`agent_message`、`compaction`、中途的 developer 消息等输入项。两点局限：服务端托管的 `web_search`、`image_generation` 工具被忽略（这里没有这些工具，模型不会联网搜索，调用方也得不到搜索结果）；思考摘要（`reasoning` 输出项）不返回。
 - 多账号池化（多个环境同时被调度）在真实账号上尚未验证过。
 - 一次提示的取消约需 1 秒生效。
