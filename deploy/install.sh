@@ -811,6 +811,14 @@ ensure_env() {
   chmod 600 "$envf" || true
 }
 
+# The control plane's container. docker-compose.yml names it after the compose service unless .env
+# names it otherwise (VM2API_CONTAINER_NAME): `docker` needs the container's name, `compose` the
+# service's.
+control_container() {
+  local name="${VM2API_CONTAINER_NAME-$(env_get VM2API_CONTAINER_NAME)}"
+  printf '%s\n' "${name:-${SERVICE_NAME}}"
+}
+
 wait_health() {
   local port url i
   port="$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
@@ -824,7 +832,7 @@ wait_health() {
     fi
     sleep 2
   done
-  warn "探活超时。看日志: docker logs ${SERVICE_NAME}"
+  warn "探活超时。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -1498,6 +1506,35 @@ PY
   return 1
 )
 
+# The Antigravity gateway of this repository (antigravity-gateway/) answers as the Gemini host instead
+# of vm2api-gemini.service when .env says so: VM2API_GEMINI_HOST=gateway, with the directory of its
+# socket in VM2API_GEMINI_SOCKET_DIR (docker-compose.yml mounts it where the control plane looks).
+gemini_host_is_gateway() {
+  local setting="${VM2API_GEMINI_HOST-$(env_get VM2API_GEMINI_HOST)}"
+  [ "$setting" = gateway ]
+}
+
+gateway_gemini_host() (
+  local directory="${VM2API_GEMINI_SOCKET_DIR-$(env_get VM2API_GEMINI_SOCKET_DIR)}" unit
+  directory="${directory:-/var/lib/antigravity-gateway/vm2api}"
+  # The host of this install must not answer next to the gateway: neither now nor after a reboot.
+  for unit in vm2api-gemini.service vm2api-gemini-maintenance.service; do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || true
+    systemctl mask "$unit" >/dev/null 2>&1 || true
+  done
+  if [ ! -S "${directory}/control.sock" ]; then
+    warn "Antigravity 网关未在 ${directory}/control.sock 应答；控制面继续，请修复网关后执行 agw vm2api check"
+    return 1
+  fi
+  ok "Gemini 宿主为 Antigravity 网关（${directory}/control.sock）；自带的宿主服务已停用并掩蔽"
+  if command -v agw >/dev/null 2>&1; then
+    agw vm2api check || warn "vm2api 与网关的约定有变化，见上方；详见 antigravity-gateway/README.md"
+  else
+    warn "未找到 agw；升级后请执行 agw vm2api check 复核"
+  fi
+  return 0
+)
+
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -1507,6 +1544,12 @@ prepare_gemini_host() (
     info "--no-start：已跳过 Gemini 宿主服务和载荷准备"
     return 0
   fi
+  if gemini_host_is_gateway; then
+    gateway_gemini_host
+    return $?
+  fi
+  # Back from the gateway to this host, whose units were masked while the gateway answered.
+  systemctl unmask vm2api-gemini.service vm2api-gemini-maintenance.service >/dev/null 2>&1 || true
   if [ -z "$source" ] && { [ "$HOST_ARCH" != amd64 ] || [ "$(uname -s)" != Linux ]; }; then
     info "Gemini 宿主仅支持 Linux amd64，已跳过"
     return 0
@@ -2658,10 +2701,12 @@ refresh_slot_services() {
   # A stale kin-egress can keep the old binary and its listen port after this
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+  local container
+  container="$(control_container)"
+  if ! docker exec "$container" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/fleet-services.mjs; then
+  elif ! docker exec "$container" node /opt/vm2api/scripts/fleet-services.mjs; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -2705,10 +2750,12 @@ sync_crag_debian13_os() {
   if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
     docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
   fi
-  docker_exec+=("$SERVICE_NAME")
+  local container
+  container="$(control_container)"
+  docker_exec+=("$container")
   if command -v docker >/dev/null 2>&1 &&
-    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ] &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+    [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ] &&
+    docker exec "$container" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
     if "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
       --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
       ok "crag-debian13 OS 资产已就绪"
@@ -2748,8 +2795,10 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api "$CRAG_TARGET_VERSION"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
+    docker exec "$container" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api "$CRAG_TARGET_VERSION"
     return
   fi
   node "${INSTALL_DIR}/scripts/update-crag.mjs" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
@@ -2777,8 +2826,10 @@ cmd_fleet_reconcile() {
   if [ "$RECONCILE_DRY_RUN" != 1 ]; then
     refresh_kvm_runner_images
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
-    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+  local container
+  container="$(control_container)"
+  if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${container} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
   local -a args=(/opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile)
@@ -2787,7 +2838,7 @@ cmd_fleet_reconcile() {
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" node "${args[@]}"
+  docker exec "$container" node "${args[@]}"
 }
 
 cmd_vm_maintain() {

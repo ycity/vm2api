@@ -48,6 +48,7 @@
 - [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Gemini 维护（`vm2api-gemini-maintenance.service`）操作与回滚
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控
+- [Antigravity 网关](antigravity-gateway.md) — 另一种 Gemini 宿主端：官方 CLI 原版、一账号一环境，环境与调度在面板里统一管理
 
 ## 开发、CI 与历史记录
 

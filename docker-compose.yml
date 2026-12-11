@@ -192,7 +192,8 @@ services:
       PORT: ${PORT:-8787}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - /run/vm2api-gemini:/run/vm2api-gemini:ro
+      # Gemini 宿主端的套接字目录；用本仓库的 Antigravity 网关作宿主时（VM2API_GEMINI_HOST=gateway）指向它的目录
+      - ${VM2API_GEMINI_SOCKET_DIR:-/run/vm2api-gemini}:/run/vm2api-gemini:ro
       - /run/vm2api-gemini-maintenance:/run/vm2api-gemini-maintenance:ro
       - type: bind
         source: '${VM2API_CRAG_HOST_ID_FILE:-/etc/machine-id}'

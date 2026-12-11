@@ -1039,7 +1039,9 @@ function parseRawSseFrameMeta(frame) {
 
 // Native wire names are already final. Validate only this turn's declarations;
 // history and normalized IR aliases must not authorize additional native calls.
-function nativeToolContract(body, protocol) {
+// Exported for the Antigravity gateway's tests (antigravity-gateway/), which feed what that gateway
+// streams through this same consumer: a change in what a stream must contain is then seen by them.
+export function nativeToolContract(body, protocol) {
   const tools = Array.isArray(body?.tools) ? body.tools : []
   if (protocol === 'anthropic') {
     const declared = new Set()
@@ -1276,7 +1278,7 @@ function isLocalCancelEcho(err) {
   )
 }
 
-async function consumePassthroughStreamResponse(
+export async function consumePassthroughStreamResponse(
   response,
   {
     wireProtocol,
