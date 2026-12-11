@@ -20,7 +20,7 @@ VM2API_GEMINI_HOST=gateway
 VM2API_GEMINI_SOCKET_DIR=/var/lib/antigravity-gateway/vm2api
 ```
 
-然后重建控制面容器，并执行 `deploy/install.sh prepare-gemini`：安装器会停用并掩蔽自带的两个宿主服务，再运行 `agw vm2api check`。把这两行删掉、重建容器、再执行 `prepare-gemini` 即可切回自带的宿主，它的数据一直在 `/var/lib/vm2api-gemini/`。
+然后重建控制面容器，并执行 `deploy/install.sh prepare-gemini`：安装器会停用自带的两个宿主服务并给它们各加一条拒绝启动的 drop-in，再运行 `agw vm2api check`。用上游的安装器或面板升级时 `docker-compose.yml` 会被换成上游模板；把挂载写进不会被替换的 `docker-compose.override.yml`（`services.vm2api.volumes` 下加 `- /var/lib/antigravity-gateway/vm2api:/run/vm2api-gemini:ro`）就不怕。把这两行删掉、重建容器、再执行 `prepare-gemini` 即可切回自带的宿主，它的数据一直在 `/var/lib/vm2api-gemini/`。
 
 ## vm2api 这一侧改了什么
 
@@ -33,7 +33,7 @@ VM2API_GEMINI_SOCKET_DIR=/var/lib/antigravity-gateway/vm2api
 
 ## 升级 vm2api 之后
 
-宿主端命令是 vm2api 的内部约定，没有文档。每次升级后执行 `agw vm2api check`，并确认自带的两个宿主服务仍处于掩蔽状态。
+宿主端命令是 vm2api 的内部约定，没有文档。每次升级后执行 `agw vm2api check`，并确认自带的两个宿主服务仍是停用的（`systemctl is-active vm2api-gemini.service vm2api-gemini-maintenance.service` 都应为 `inactive`）。
 
 ## 风险
 
