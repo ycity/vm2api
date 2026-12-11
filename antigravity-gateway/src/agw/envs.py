@@ -249,7 +249,7 @@ def gateway_config():
     path = ETC / 'gateway.json'
     if not path.exists():
         config = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'api_keys': ['agw-' + secrets.token_urlsafe(32)],
-                  'strategy': 'sticky', 'models': {}, 'effort': {}, 'environments': {}}
+                  'strategy': 'sticky', 'models': {}, 'effort': {}, 'environments': {}, 'vm2api': {}}
         write_json(path, config, mode=0o640, gid=gid_of(GW_GROUP))
     return path
 

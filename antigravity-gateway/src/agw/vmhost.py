@@ -47,6 +47,7 @@ DEFAULTS = {'socket': str(VM2API_SOCK), 'admin': str(ADMIN_SOCK), 'remote': REMO
             'usage_seconds': 1800,      # how often the official CLI may be asked for the account's usage
             'ttl_ms': 110000, 'busy_seconds': 20}
 TOKEN_SECONDS = 130            # the control plane keeps a target for ttl_ms and reuses its token
+BUSY_RETRY_SECONDS = 60       # a quota query refused because a turn was running is asked again after this
 OPERATION = re.compile(r'^[a-z][a-z-]{0,40}$')
 MODEL = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
 PROXY_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
@@ -735,6 +736,9 @@ class Host:
                 answer = {'ok': False, 'message': str(failure)[:240]}
             quota = {'at': time.time(), 'ok': bool(answer.get('ok')), 'groups': answer.get('quota_groups') or [],
                      'message': str(answer.get('message') or 'the official CLI did not report usage')[:240]}
+            if answer.get('code') == 'busy':
+                # A turn was running; the next call in a minute asks again rather than in half an hour.
+                quota['at'] -= max(0, self.settings['usage_seconds'] - BUSY_RETRY_SECONDS)
             with self.lock:
                 self.quotas[name] = quota
         # A query that is not due is not run: the last answer stands, with its true time.

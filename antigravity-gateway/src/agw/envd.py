@@ -30,7 +30,10 @@ LOGIN_TIMEOUT = 15 * 60
 LOGIN_URL = re.compile(r'https://accounts\.google\.com/\S+')
 LOGGED_IN = re.compile(r'Logged in as (\S+)')
 AUTH_TIMEOUT = 45
-USAGE_SLUG = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
+USAGE_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$')
+# The CLI's quota command (print mode) keeps what it writes under these names of the profile's data
+# directory: one conversation of its own per run. The agent processes write conversations there too.
+USAGE_LITTER = ('conversations', 'brain', 'implicit', 'log')
 # A run that has been asked to stop normally frees its worker within a second or two. A request that
 # arrives meanwhile waits that long for the worker instead of starting another agent process, because
 # a process started at that moment was once seen never to answer its first session.
@@ -58,12 +61,25 @@ def _why(problem):
 
 
 def _json_object(text):
-    """The last JSON object in what a command printed, or None. The CLI may say something before it."""
-    decoder, found = json.JSONDecoder(), None
+    """The JSON document a command printed, or None. The CLI may say something before it. Taken as the
+    last line that is one whole object, else as the whole output when that parses, else as the first
+    complete object in it: never a smaller object inside the answer, such as one bucket of the quota
+    report."""
+    for candidate in reversed([line.strip() for line in text.splitlines() if line.strip()]):
+        if candidate.startswith('{') and candidate.endswith('}'):
+            with contextlib.suppress(ValueError):
+                found = json.loads(candidate)
+                if isinstance(found, dict):
+                    return found
+    with contextlib.suppress(ValueError):
+        found = json.loads(text)
+        if isinstance(found, dict):
+            return found
+    decoder = json.JSONDecoder()
     for match in re.finditer(r'\{', text):
         with contextlib.suppress(ValueError):
-            found = decoder.raw_decode(text, match.start())[0]
-    return found if isinstance(found, dict) else None
+            return decoder.raw_decode(text, match.start())[0]
+    return None
 
 
 def _reset_time(raw):
@@ -73,32 +89,38 @@ def _reset_time(raw):
     return raw.strip()[:64]
 
 
-def usage_groups(data):
-    """The CLI's `/usage` answer in the shape vm2api keeps: one group per quota group, each with its windows.
-    A window is `{id, period: 5h | weekly, remaining_fraction, reset_at}`; a fraction of exactly 0 is
-    what makes vm2api hold an account back until the window resets."""
+def usage_groups(payload):
+    """The answer of the CLI's quota command in the shape vm2api keeps: one group per quota group, each
+    with its windows. The command answers `{status, command: {name: 'usage', data: {groups: [{name,
+    buckets: [{id, window, remaining_fraction, reset_time}]}]}}}`; a window is `{id, period: 5h | weekly,
+    remaining_fraction, reset_at}`, and a fraction of exactly 0 is what makes vm2api hold an account
+    back until the window resets."""
+    if not isinstance(payload, dict):
+        return []
+    command = payload.get('command') if isinstance(payload.get('command'), dict) else payload
+    data = command.get('data') if isinstance(command.get('data'), dict) else command
     groups, seen = [], set()
     entries = data.get('groups') if isinstance(data.get('groups'), list) else data.get('quotaGroups')
     for group in entries[:12] if isinstance(entries, list) else []:
         if not isinstance(group, dict):
             continue
-        name = str(group.get('displayName') or group.get('name') or '').strip()[:128]
+        name = str(group.get('name') or group.get('displayName') or '').strip()[:128]
         windows = []
         buckets = group.get('buckets') if isinstance(group.get('buckets'), list) else []
         for bucket in buckets[:8]:
             if not isinstance(bucket, dict) or bucket.get('disabled') is True:
                 continue
-            identifier, period = bucket.get('bucketId'), bucket.get('window')
+            identifier, period = bucket.get('id') or bucket.get('bucketId'), bucket.get('window')
             if not isinstance(identifier, str) or not USAGE_SLUG.match(identifier) or identifier in seen \
                     or period not in ('5h', 'weekly'):
                 continue
-            remaining = bucket.get('remainingFraction')
-            if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, (int, float))
-                                          or not 0 <= remaining <= 1):
+            remaining = bucket.get('remaining_fraction') if bucket.get('remaining_fraction') is not None \
+                else bucket.get('remainingFraction')
+            if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
                 continue
             seen.add(identifier)
-            windows.append({'id': identifier, 'period': period, 'remaining_fraction': remaining,
-                            'reset_at': _reset_time(bucket.get('resetTime'))})
+            windows.append({'id': identifier, 'period': period, 'remaining_fraction': max(0.0, min(1.0, remaining)),
+                            'reset_at': _reset_time(bucket.get('reset_time') or bucket.get('resetTime'))})
         if name and windows:
             groups.append({'name': name, 'windows': sorted(windows, key=lambda window: window['period'])})
     return groups
@@ -220,13 +242,60 @@ class Daemon:
         return [self.runtime['path'], 'acp', '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp', *extra]
 
     def usage_argv(self):
-        """The CLI's own `/usage` command, with the same profile directories as the agent processes."""
-        return [self.runtime['path'], '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp',
-                '-p', '/usage', '--output-format', 'json']
+        """The CLI's own `/usage`, as its print mode answers it in JSON. It takes no flag for the profile:
+        it always keeps its state in `antigravity-cli`, which `_link_profile` made the same as the
+        `antigravity-acp` the agent processes were signed in under."""
+        return [self.runtime['path'], '-p', '/usage', '--output-format', 'json', '--print-timeout', '12s']
+
+    def _link_profile(self):
+        """The sign-in of this environment was made in ACP mode, which keeps its state in
+        `antigravity-acp` in the profile. The quota command has no flag for that directory and always
+        uses `antigravity-cli` next to it, so a symbolic link from one to the other is what lets the
+        official command see the sign-in. A real directory of that name, left by a run before the link
+        existed, is renamed rather than deleted."""
+        link = gemini_dir(self.name) / 'antigravity-cli'
+        if link.is_symlink():
+            if os.readlink(link) == 'antigravity-acp':
+                return
+            link.unlink()
+        elif link.exists():
+            os.rename(link, link.with_name('antigravity-cli.before-link-%d' % int(time.time())))
+        os.symlink('antigravity-acp', link)
+        log('envd', 'linked antigravity-cli to antigravity-acp in the profile: the CLI can now report usage')
+
+    def _litter(self):
+        """What is present in the places the quota command writes to."""
+        data = gemini_dir(self.name) / 'antigravity-acp'
+        found = set()
+        for part in USAGE_LITTER:
+            folder = data / part
+            if folder.is_dir():
+                found.update(str(path.relative_to(data)) for path in folder.iterdir())
+        return found
+
+    def _sweep(self, before):
+        """Remove what the quota command left behind since `before`: the conversation it keeps about its
+        own run, and its log. Nothing there is written by an agent process while no turn runs, which is
+        the only time the command is started."""
+        data = gemini_dir(self.name) / 'antigravity-acp'
+        removed = 0
+        for name in self._litter() - before:
+            path = data / name
+            if name.startswith('log/') and not path.name.startswith('cli-'):
+                continue                 # the logs of the agent processes are not ours to remove
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            removed += 1
+        if removed:
+            log('envd', 'removed %d item(s) the quota command left in the profile' % removed)
 
     async def main(self):
         self.hostname = _take_private_hostname()
         self.runtime = runtime.verify()
+        self._link_profile()
         self._clear(self.work)
         self._clear(self.tmp)
         self.servers = await relay.serve(self.name)
@@ -730,9 +799,14 @@ class Daemon:
         The gateway asks for this far more seldom than the control plane asks it."""
         if self.usage_running:
             raise rpc.RpcError('busy', 'a usage query is already running for this environment')
+        if self.runs:
+            # Not beside a turn: the command writes into the same profile, and what it leaves is swept
+            # only when no turn can have written there too.
+            return {'ok': False, 'code': 'busy', 'message': 'a turn is in progress in this environment'}
         self.usage_running = True
         workspace = self.work / 'usage'
         self._clear(workspace)
+        before = self._litter()
         limit = max(3, min(120, int(params.get('timeout') or 60)))
         try:
             process = await asyncio.create_subprocess_exec(
@@ -750,6 +824,8 @@ class Daemon:
         finally:
             self._clear(workspace)
             self.usage_running = False
+        if not self.runs:
+            self._sweep(before)
         lines = err.decode('utf-8', 'replace').strip().splitlines()
         data = _json_object(out.decode('utf-8', 'replace'))
         if process.returncode != 0 or not isinstance(data, dict):

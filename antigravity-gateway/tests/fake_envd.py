@@ -111,7 +111,8 @@ async def main():
                 result = await session.run(params['blocks'], lambda update: send({'type': 'update', 'update': update}),
                                            timeout=params.get('timeout'))
                 send({'type': 'stop', 'stopReason': result.get('stopReason')})
-                return result
+                # As the real daemon answers: the reason, and the agent's result with it.
+                return {'stopReason': result.get('stopReason'), 'result': result}
             finally:
                 runs.pop(params.get('run_id'), None)
                 await session.close()

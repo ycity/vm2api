@@ -73,9 +73,10 @@ def estimate_tokens(*texts):
 def token_counts(result, request):
     """(prompt, completion) for a reply.
 
-    Measured when the agent reported token usage. The official CLI does not: once the turn is over it
-    only says how full the context window is, its own preamble (some 9,000 tokens) included. That
-    total minus the answer is then taken as the prompt. Without either, both sides are estimated."""
+    Measured when the agent reported token usage: it states the counts of a turn with the result of that
+    turn. Without them, all the official CLI has said by then is how full the context window is, its own
+    preamble (some 9,000 tokens) included; that total minus the answer is taken as the prompt. Without
+    either, both sides are estimated."""
     if result.usage:
         return result.usage.get('prompt') or 0, result.usage.get('completion') or 0
     arguments = ''.join(call['arguments'] for call in result.tool_calls)
