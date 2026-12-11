@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -129,8 +130,12 @@ def main():
                 process.kill()
         for log in logs:
             log.close()
-    print('\n%s (files under %s)' % ('ALL PASSED' if not failures else 'FAILED: %s' % failures, root))
-    sys.exit(1 if failures else 0)
+    if failures:
+        print('\nFAILED: %s (files under %s)' % (failures, root))
+        sys.exit(1)
+    shutil.rmtree(root, ignore_errors=True)      # the files are kept only when something failed, to look at
+    print('\nALL PASSED')
+    sys.exit(0)
 
 
 def run_tests(port, names, replies, records, configure, config, root, gateway, stop_env, restart_env):

@@ -281,8 +281,12 @@ def main():
                 process.kill()
         for log in state['logs'] + [gateway_log]:
             log.close()
-    print('\n%s (files under %s)' % ('ALL PASSED' if not failures else 'FAILED: %s' % failures, root))
-    sys.exit(1 if failures else 0)
+    if failures:
+        print('\nFAILED: %s (files under %s)' % (failures, root))
+        sys.exit(1)
+    shutil.rmtree(root, ignore_errors=True)      # the files are kept only when something failed, to look at
+    print('\nALL PASSED')
+    sys.exit(0)
 
 
 def free_port():
