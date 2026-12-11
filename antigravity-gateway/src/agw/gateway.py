@@ -1,0 +1,762 @@
+"""The front gateway: model APIs on loopback, answered by the pooled environments.
+
+It runs under its own account. It can reach the environments' control sockets and nothing else: it
+cannot leave the host, and it cannot read any environment's profile or proxy binding. Per request it
+picks an environment, renders the conversation into one prompt, has the environment's CLI answer it,
+and turns the reply back into the caller's protocol."""
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import queue
+import re
+import socket
+import threading
+import time
+from concurrent import futures
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from . import VERSION, protocols, rpc, vmhost
+from .api import ApiError, Reply, new_id
+from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
+from .emulate import ReplyParser, render
+
+CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
+# The official CLI (1.5.28) does not refuse a larger prompt: it cuts the end off and says so only inside
+# the prompt itself. The end of a conversation is its latest messages, so it is refused here instead.
+# Measured on 2026-12-10: a prompt of 199,051 bytes lost 7,463, one of 193,016 lost 1,428.
+PROMPT_LIMIT = 191588
+DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
+            'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
+            'probe_seconds': 300, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT}
+EFFORTS = {'low': 'low', 'medium': 'medium', 'high': 'high'}
+THOUGHT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh']
+COMBINED = re.compile(r'^(?P<base>.+)-(?P<effort>minimal|low|medium|high|xhigh)$')
+REFUSALS = {'bad-request': (400, 'invalid_request_error'), 'bad-model': (404, 'model_not_found')}
+# Failures that are the request's own fault: the environment is not blamed, and no other one is tried.
+REQUEST_FAULT = ('agent_tool_use', 'context_too_long', 'model_not_found', 'invalid_request_error')
+QUOTA = re.compile(r'quota|rate.?limit|resource[ _-]?exhaust|too many requests|\b429\b|exhausted|out of credits|try again in', re.I)
+AUTH = re.compile(r'authenticat|sign[ -]?in|\blog[ -]?in\b|unauthori[sz]ed|credential|verification|permission denied|forbidden', re.I)
+LIMIT = re.compile(r'prompt is too (?:long|large)|exceeds|too many tokens|context (?:length|window)', re.I)
+LOOPBACK = ('127.0.0.1', '::1', 'localhost')
+GEMINI_MODES = {'generateContent': 'chat', 'streamGenerateContent': 'stream', 'countTokens': 'count'}
+FAILOVER = ('environment_needs_login', 'quota_exhausted', 'environment_failed', 'environment_unreachable')   # the environment's fault, not the request's
+
+
+def read_config():
+    with open(CONFIG) as handle:
+        config = json.load(handle)
+    merged = dict(DEFAULTS)
+    merged.update({key: value for key, value in config.items() if value is not None})
+    if not merged.get('api_keys'):
+        raise ValueError('%s has no API keys' % CONFIG)
+    return merged
+
+
+class Environment:
+    def __init__(self, name, socket, limit, enabled=True):
+        self.name, self.path, self.enabled = name, socket, bool(enabled)
+        self.capacity = max(1, int(limit))
+        self.seats = self.capacity        # the size of the semaphore in use; it follows `capacity` when nothing runs
+        self.limit = asyncio.Semaphore(self.capacity)
+        self.state, self.until, self.reason = 'idle', 0.0, ''
+        self.client = None
+        self.in_flight = 0
+        self.requests = 0
+        self.failed = 0
+        self.streak = 0
+        self.cooldown = self.offline_seconds = self.failure_limit = 0
+        self.knowledge = None
+        self.known_at = 0.0
+
+    def resize(self, limit):
+        """Another number of turns at once, as the registry now says (the panel's concurrency setting
+        for the environment). Taken into account at once when nothing is running, else when the last
+        turn in flight has ended."""
+        self.capacity = max(1, int(limit))
+        self._reseat()
+
+    def _reseat(self):
+        if self.in_flight == 0 and self.seats != self.capacity:
+            self.limit, self.seats = asyncio.Semaphore(self.capacity), self.capacity
+
+    def available(self):
+        if self.state in ('cooldown', 'offline') and time.time() >= self.until:
+            self.state, self.reason = 'idle', ''
+        return self.enabled and self.state == 'idle'
+
+    def hold(self, state, seconds, reason):
+        self.state, self.until, self.reason = state, time.time() + seconds, reason[:300]
+        log('gateway', 'environment %s: %s (%s)' % (self.name, state, self.reason))
+
+    def forget(self):
+        if self.client is not None:
+            self.client.close()
+        self.client = None
+
+    async def connect(self):
+        # A daemon that was restarted leaves a connection that looks alive; it is not.
+        if self.client is not None and self.client.closed():
+            self.forget()
+        if self.client is None:
+            self.client = await rpc.Client.connect(self.path, timeout=10)
+        return self.client
+
+    def describe(self):
+        return {'name': self.name, 'state': self.state, 'reason': self.reason, 'enabled': self.enabled,
+                'seconds_left': int(max(0, self.until - time.time())) if self.state in ('cooldown', 'offline') else None,
+                'in_flight': self.in_flight, 'capacity': self.capacity, 'requests': self.requests,
+                'failed': self.failed, 'agent_version': self.knowledge['agent'] if self.knowledge else None}
+
+
+class Pool:
+    """Chooses an environment for each request and keeps track of which ones are usable."""
+
+    def __init__(self):
+        self.envs = {}
+        self.round = 0
+
+    def sync(self, config, registry):
+        """Reconcile with the registry; the configuration may override a socket, a limit or the enabled flag."""
+        wanted = {}
+        for name, entry in (registry.get('envs') or {}).items():
+            wanted[name] = [str(env_sock(name)), entry.get('max_workers') or 1, entry.get('enabled', True)]
+        for name, extra in (config.get('environments') or {}).items():
+            if name not in wanted:
+                wanted[name] = [extra.get('socket'), extra.get('max_workers') or 1, extra.get('enabled', True)]
+                continue
+            if extra.get('socket'):
+                wanted[name][0] = extra['socket']
+            if extra.get('max_workers'):
+                wanted[name][1] = extra['max_workers']
+            if 'enabled' in extra:
+                wanted[name][2] = wanted[name][2] and bool(extra['enabled'])
+        for name in list(self.envs):
+            if name not in wanted:
+                self.envs.pop(name).forget()
+        for name, (socket, limit, enabled) in wanted.items():
+            if name not in self.envs:
+                self.envs[name] = Environment(name, socket, limit, enabled)
+            self.envs[name].enabled = bool(enabled and socket)
+            self.envs[name].resize(limit)
+
+    def summary(self):
+        return ', '.join('%s: %s' % (env.name, env.reason or ('disabled' if not env.enabled else env.state))
+                         for env in self.envs.values()) or 'no environments are configured'
+
+    def _pick(self, ready, strategy, key, waited, sticky_wait):
+        if strategy == 'round-robin':
+            free = sorted((env for env in ready if not env.limit.locked()), key=lambda env: env.name)
+            self.round += 1
+            return free[self.round % len(free)] if free else None
+        if strategy == 'least-load' or not key:
+            return min(ready, key=lambda env: (env.limit.locked(), env.in_flight))
+        target = max(ready, key=lambda env: hashlib.blake2b(('%s\0%s' % (key, env.name)).encode(), digest_size=16).digest())
+        if target.limit.locked() and (waited >= sticky_wait or any(env.in_flight == 0 for env in ready)):
+            # Keeping the conversation together would cost more than a short wait: take a free one.
+            return min((env for env in ready if not env.limit.locked()), key=lambda env: env.in_flight, default=None)
+        return target
+
+    def spare(self, tried):
+        """An environment that has not been tried for this request yet and could take it."""
+        return any(env.name not in tried and env.available() for env in self.envs.values())
+
+    async def acquire(self, key, settings, skip=frozenset(), only=None):
+        """Take a free environment, skipping those in `skip`; wait while all are busy; fail only when
+        none can be used at all.
+
+        With `only`, that one environment is taken whether or not the pool would have picked it: the
+        caller (vm2api, which schedules between environments itself) has already chosen it, holds its
+        concurrency, and cools it down on failure, so no other one is tried in its place."""
+        started = time.monotonic()
+        if only is not None:
+            env = self.envs.get(only)
+            if env is None:
+                raise ApiError(503, 'environment %s is not configured here' % only, 'environment_unavailable')
+            while env.limit.locked():
+                if time.monotonic() - started >= settings.get('busy_seconds', 20):
+                    raise ApiError(429, 'environment %s is busy; retry later' % only, 'environment_busy')
+                await asyncio.sleep(0.1)
+            await env.limit.acquire()
+            env.in_flight += 1
+            env.requests += 1
+            return env
+        while True:
+            ready = [env for env in self.envs.values() if env.available() and env.name not in skip]
+            if not ready:
+                raise ApiError(503, 'no environment can serve this request: ' + self.summary(), 'no_environment_available')
+            target = self._pick(ready, settings['strategy'], key, time.monotonic() - started, settings['sticky_wait'])
+            if target is not None and not target.limit.locked():
+                await target.limit.acquire()
+                target.in_flight += 1
+                target.requests += 1
+                return target
+            if time.monotonic() - started >= settings['queue_seconds']:
+                raise ApiError(429, 'every environment is busy; retry later', 'rate_limit_exceeded')
+            await asyncio.sleep(0.2)
+
+    def release(self, env, problem=None):
+        env.in_flight -= 1
+        env.limit.release()
+        env._reseat()
+        if problem is None:
+            env.streak = 0
+        elif problem.kind == 'quota_exhausted':
+            env.failed += 1
+            env.hold('cooldown', env.cooldown, str(problem))
+        elif problem.kind == 'environment_needs_login':
+            env.failed += 1
+            env.hold('needs_login', 365 * 24 * 3600, str(problem))
+        elif problem.kind == 'environment_unreachable':
+            # Not a streak: trying again costs one refused connection, and a daemon that was only
+            # restarting must not keep its environment switched off.
+            env.failed += 1
+            env.forget()
+        else:
+            env.failed += 1
+            env.streak += 1
+            env.forget()
+            if env.streak >= env.failure_limit:
+                env.hold('offline', env.offline_seconds, str(problem))
+
+
+def classify(message):
+    """What an environment's failure means for the next request."""
+    if AUTH.search(message):
+        return 'environment_needs_login', 503
+    if QUOTA.search(message):
+        return 'quota_exhausted', 429
+    if LIMIT.search(message):
+        return 'context_too_long', 400
+    return 'environment_failed', 502
+
+
+def normalise_usage(usage):
+    """ACP usage as plain counts; tolerates integers, {total: n} and snake_case keys."""
+    if not isinstance(usage, dict):
+        return None
+
+    def number(*values):
+        for value in values:
+            if isinstance(value, (int, float)):
+                return int(value)
+            if isinstance(value, dict) and isinstance(value.get('total'), (int, float)):
+                return int(value['total'])
+        return None
+    prompt = number(usage.get('inputTokens'), usage.get('input_tokens'), usage.get('promptTokens'), usage.get('prompt_tokens'))
+    completion = number(usage.get('outputTokens'), usage.get('output_tokens'), usage.get('completionTokens'), usage.get('completion_tokens'))
+    if prompt is None and completion is None:
+        return None
+    return {'prompt': prompt or 0, 'completion': completion or 0,
+            'cached': number(usage.get('cacheRead'), usage.get('cache_read'), usage.get('cachedTokens'), usage.get('cached_tokens'),
+                               usage.get('cachedContentTokenCount')) or 0,
+            'reasoning': number(usage.get('reasoning'), usage.get('reasoningTokens'), usage.get('reasoning_tokens')) or 0}
+
+
+def sticky_key(request):
+    """A conversation is identified by its first user message, so every later turn lands on the same environment."""
+    for message in request.get('messages') or []:
+        if message.get('role') == 'user':
+            text = ''.join(part.get('text', '') for part in message.get('content') or [] if part.get('type') == 'text')
+            if text.strip():
+                return hashlib.blake2b(text.strip().encode(), digest_size=16).hexdigest()
+    return None
+
+
+def read_knowledge(info):
+    """What an agent offers, from what its environment reports (the same as `agw env models`).
+
+    The official CLI has one list of selectable models and one of thought levels. Its model list is
+    an object whose `availableModels` names the combinations it offers, such as `gemini-4-neon-high`;
+    that also tells which levels each model has. A plain list is accepted as well."""
+    listed = info.get('models') or []
+    if isinstance(listed, dict):
+        listed = listed.get('availableModels') or []
+    available = [item.get('modelId') for item in listed if isinstance(item, dict) and item.get('modelId')]
+
+    def options(group):
+        return [option.get('value') for option in ((info.get(group) or {}).get('options') or []) if option.get('value')]
+    selectable = options('model')
+    levels = {}
+    for name in available:
+        found = COMBINED.match(name)
+        if found:
+            levels.setdefault(found.group('base'), []).append(found.group('effort'))
+    return {'models': selectable + [name for name in available if name not in selectable], 'selectable': selectable,
+            'levels': levels, 'thoughts': options('thought_level'),
+            'appendix': bool(info.get('system_prompt_append')), 'agent': (info.get('agent') or {}).get('version')}
+
+
+class Gateway:
+    def __init__(self):
+        self.config = read_config()
+        self.pool = Pool()
+        self.started = time.time()
+        self.served = 0
+        self.failed = 0
+        self.stamp = None
+        self.refresh()
+
+    def refresh(self):
+        """Pick up configuration and registry changes."""
+        try:
+            stamp = os.stat(CONFIG).st_mtime_ns
+            if stamp != self.stamp:
+                self.stamp = stamp
+                self.config = read_config()
+        except (OSError, ValueError) as problem:
+            log('gateway', 'keeping the previous configuration: %s' % problem)
+        self.pool.sync(self.config, load_registry())
+        for env in self.pool.envs.values():
+            env.cooldown = self.config['cooldown_seconds']
+            env.offline_seconds = self.config['offline_seconds']
+            env.failure_limit = self.config['failure_limit']
+
+    def authorized(self, key):
+        return bool(key) and any(hmac.compare_digest(key, known) for known in self.config['api_keys'])
+
+    def catalogue(self):
+        names = list(self.config.get('models') or {})
+        for env in self.pool.envs.values():
+            names += [model for model in env.knowledge['models'] if model not in names] if env.knowledge else []
+        return names
+
+    async def knowledge(self, env):
+        """What the environment's agent offers: models, thought levels, extra system instructions.
+        Kept for an hour; when the environment would not say, it is asked again on the next request."""
+        if env.knowledge is not None and time.time() - env.known_at < 3600:
+            return env.knowledge
+        try:
+            info = await self._call(env, 'models', timeout=300)
+        except (rpc.RpcError, OSError, asyncio.TimeoutError):
+            info = {}
+        env.knowledge = read_knowledge(info)
+        env.known_at = time.time() if info else 0.0
+        return env.knowledge
+
+    async def _call(self, env, op, params=None, **options):
+        """One op on an environment. A request that could not be written never reached the daemon,
+        so it is sent once more on a new connection; that is what a daemon restart looks like."""
+        try:
+            return await (await env.connect()).call(op, params, **options)
+        except rpc.RpcError as failure:
+            if failure.code != 'not-sent':
+                raise
+            env.forget()
+            return await (await env.connect()).call(op, params, **options)
+
+    def resolve(self, request, knowledge):
+        """The agent's model and thought level for what the caller asked for, or an error naming a
+        model the agent does not offer. A name such as `gemini-4-neon-high` carries its own level."""
+        alias = (self.config.get('models') or {}).get(request.get('model') or '') or {}
+        asked = str(alias.get('id') or request.get('model') or self.config.get('default_model') or '')
+        model, level = asked, None
+        combined = COMBINED.match(asked)
+        if combined and combined.group('base') in knowledge['models']:
+            model, level = combined.group('base'), combined.group('effort')
+        if knowledge['models'] and model not in knowledge['models'] and model.startswith('ag-') and model[3:] in knowledge['models']:
+            # How vm2api names a model of another maker: `ag-claude-…` for the agent's `claude-…`.
+            model = model[3:]
+        if knowledge['models'] and model not in knowledge['models']:
+            raise ApiError(404, 'model %r is not offered; see /v1/models' % asked, 'model_not_found')
+        wanted = str(alias.get('effort') or request.get('effort') or level or self.config.get('default_effort') or 'medium').lower()
+        thought = (self.config.get('effort') or EFFORTS).get(wanted)
+        # Levels the model itself offers when the agent says so, else the agent's list for all models.
+        offered = (knowledge['levels'].get(model) or []) if knowledge['levels'] else knowledge['thoughts']
+        if offered and thought not in offered:
+            rank = lambda value: THOUGHT_ORDER.index(value) if value in THOUGHT_ORDER else len(THOUGHT_ORDER)  # noqa: E731
+            wanted_rank = rank(wanted)
+            thought = min(offered, key=lambda value: abs(rank(value) - wanted_rank))
+        return (model or None), (thought if offered else None)
+
+    async def _cancel(self, env, run_id):
+        try:
+            await asyncio.wait_for((await env.connect()).call('cancel', {'run_id': run_id}, timeout=15), 20)
+        except (rpc.RpcError, OSError, asyncio.TimeoutError):
+            env.forget()
+
+    async def run(self, request, emit, live=True, only=None):
+        """Answer one canonical request; `emit(kind, value)` sees the answer as it arrives. `live` says
+        whether the caller watches it arrive (a stream) or gets it whole at the end.
+
+        An environment that turns out to be unusable is set aside and the request is tried on another
+        one, each environment at most once, and only while the caller has seen nothing of the answer.
+        With `only` the request stays on that environment whatever happens."""
+        settings = self.config
+        self._fits(request, settings)
+        key, tried = sticky_key(request), set()
+        while True:
+            env = await self.pool.acquire(key, settings, tried, only=only)
+            tried.add(env.name)
+            problem = tail = None
+            try:
+                reply, problem, tail = await self._answer(env, request, emit, live)
+            finally:
+                # A failure that is the request's own fault says nothing about the environment.
+                self.pool.release(env, problem if problem is not None and problem.kind not in REQUEST_FAULT else None)
+            if problem is None:
+                self.served += 1
+                return reply
+            self.failed += 1
+            if only is None and problem.kind in FAILOVER and not tail['shown'] and self.pool.spare(tried):
+                log('gateway', 'environment %s: %s; trying another one' % (env.name, problem.kind))
+                continue
+            for item in tail['items']:
+                emit(*item)
+            raise problem
+
+    @staticmethod
+    def _fits(request, settings):
+        """Refuse a conversation the agent would cut the end off, before any environment is touched."""
+        size = len(render(request)['text'].encode('utf-8'))
+        if size > settings['prompt_limit']:
+            raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
+                               'shorten or compact the history' % (size, settings['prompt_limit']), 'context_too_long')
+
+    async def _answer(self, env, request, emit, live):
+        """One attempt on one environment: the reply, or the problem together with what was under way,
+        namely whether the caller has seen any of it and which text the parser was still holding back."""
+        settings = self.config
+        run_id = new_id('run')
+        parser, shown = None, False
+        try:
+            knowledge = await self.knowledge(env)
+            prompt = render(request, appendix=knowledge['appendix'])
+            model, thought = self.resolve(request, knowledge)
+            params = {'blocks': [{'type': 'text', 'text': prompt['text']}, *prompt['images']], 'run_id': run_id,
+                      'timeout': settings['request_seconds']}
+            if prompt['system_append']:
+                params['system_append'] = prompt['system_append']
+            if model:
+                params['model'] = model
+            if thought:
+                params['thought'] = thought
+            parser, reply = ReplyParser(), Reply()
+            stop = {'stopReason': 'end_turn'}
+
+            def shape(item):
+                nonlocal shown
+                if live and item[0] in ('text', 'tool_calls'):
+                    shown = True
+                if item[0] == 'tool_calls':
+                    item = ('tool_calls', [{'id': new_id('call'), 'name': call['name'],
+                                            'arguments': call['arguments'] if isinstance(call['arguments'], str)
+                                            else json.dumps(call['arguments'], ensure_ascii=False)} for call in item[1]])
+                emit(*item)
+                reply.apply(item)
+
+            def on_event(event):
+                nonlocal stop
+                kind = event.get('type')
+                if kind == 'update':
+                    update = event.get('update') or {}
+                    case = update.get('sessionUpdate')
+                    if case == 'agent_message_chunk' and (update.get('content') or {}).get('type') == 'text':
+                        for item in parser.feed(update['content'].get('text') or ''):
+                            shape(item)
+                    elif case == 'usage_update':
+                        usage = normalise_usage(update.get('usage'))
+                        if usage:
+                            shape(('usage', usage))
+                        if isinstance(update.get('used'), int):
+                            # How full the context window is now; the last notice is the one after the turn.
+                            shape(('context', update['used']))
+                    elif case in ('tool_call', 'tool_call_update'):
+                        # The agent reached for a tool of its own; whatever follows is not a model answer.
+                        raise ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
+                                       'agent_tool_use')
+                elif kind == 'stop':
+                    stop = event
+                elif kind == 'error' and event.get('code') not in ('timeout', None):
+                    raise rpc.RpcError(event.get('code'), event.get('message'))
+
+            try:
+                await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
+            except rpc.RpcError as failure:
+                if failure.code == 'timeout':
+                    raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
+                if failure.code in REFUSALS:
+                    raise ApiError(*REFUSALS[failure.code], str(failure)) from None
+                kind, status = classify(str(failure))
+                raise ApiError(status, str(failure), kind) from None
+            except OSError as failure:
+                # The daemon is down or its socket is gone: the environment's fault, and a reason to
+                # try another one. It is not put on hold for that: a daemon that is back a second
+                # later (a restart) must be used again at once, and one that stays away fails fast.
+                raise ApiError(503, 'environment %s cannot be reached (%s)' % (env.name, failure), 'environment_unreachable') from None
+            except asyncio.TimeoutError:
+                raise ApiError(504, 'the environment did not answer in time', 'timeout') from None
+            for item in parser.finish():
+                shape(item)
+            reason = stop.get('stopReason') or 'end_turn'
+            reply.stop = ('tool_use' if reply.tool_calls else
+                          reason if reason in ('max_tokens', 'cancelled', 'refusal') else 'end_turn')
+            return reply, None, None
+        except asyncio.CancelledError:
+            # The caller went away mid-answer: stop the agent too, so no quota is spent on it.
+            await asyncio.shield(self._cancel(env, run_id))
+            raise
+        except ApiError as problem:
+            if problem.kind == 'agent_tool_use':
+                await asyncio.shield(self._cancel(env, run_id))
+            return None, problem, {'shown': shown, 'items': parser.abandon() if parser is not None else []}
+
+    async def watch(self):
+        """Now and then ask environments that lack a sign-in whether that has been fixed.
+
+        It wakes every second, so a changed interval (or configuration) is honoured without a request
+        having to arrive first."""
+        probed = time.monotonic()
+        while True:
+            await asyncio.sleep(1)
+            try:
+                self.refresh()
+                if time.monotonic() - probed < self.config['probe_seconds']:
+                    continue
+                probed = time.monotonic()
+                for env in list(self.pool.envs.values()):
+                    if env.state == 'needs_login':
+                        try:
+                            state = await (await env.connect()).call('status', {'auth': True}, timeout=300)
+                            if (state or {}).get('auth', {}).get('signed_in') is True:
+                                env.state, env.reason = 'idle', ''
+                                log('gateway', 'environment %s is signed in again' % env.name)
+                        except (rpc.RpcError, OSError, asyncio.TimeoutError):
+                            env.forget()
+            except Exception as failure:
+                log('gateway', 'watch: %s' % failure)
+
+    def status(self):
+        return {'service': 'antigravity-gateway %s' % VERSION, 'uptime': int(time.time() - self.started),
+                'listen': self.config['listen'], 'strategy': self.config['strategy'], 'requests_served': self.served,
+                'requests_failed': self.failed, 'environments': [env.describe() for env in self.pool.envs.values()]}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    server_version = 'antigravity-gateway'
+    gateway = None
+    loop = None
+    pinned = None      # set by the vm2api adapter: the one environment a request has to run on
+
+    def log_message(self, format, *args):  # noqa: A002 - signature fixed by the base class
+        pass
+
+    def log_request(self, code='-', size='-'):
+        # Never the query string: Gemini clients may carry the API key there.
+        log('gateway', '%s %s -> %s' % (self.command, self.path.split('?')[0], code))
+
+    def _key(self, query):
+        header = self.headers.get('Authorization') or ''
+        if header.lower().startswith('bearer '):
+            return header[7:].strip()
+        return self.headers.get('x-api-key') or self.headers.get('x-goog-api-key') or (query.get('key') or [''])[0]
+
+    @staticmethod
+    def _json(status, body):
+        data = json.dumps(body, ensure_ascii=False).encode()
+        return status, [('Content-Type', 'application/json'), ('Content-Length', str(len(data))), ('Cache-Control', 'no-store')], data
+
+    def _send(self, status, head, data):
+        self.answered = True
+        self.send_response(status)
+        for name, value in head:
+            self.send_header(name, value)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+            self.wfile.flush()
+
+    def _fail(self, problem, module=None):
+        status, body = module.error(problem) if module else (problem.status, {'error': {'message': str(problem), 'type': problem.kind}})
+        return self._send(*self._json(status, body))
+
+    def _body(self):
+        if 'chunked' in (self.headers.get('Transfer-Encoding') or '').lower():
+            data = b''
+            while True:
+                size = int(self.rfile.readline().split(b';')[0].strip() or b'0', 16)
+                if size == 0:
+                    while self.rfile.readline().strip():
+                        pass
+                    break
+                data += self.rfile.read(size)
+                self.rfile.read(2)
+                if len(data) > self.gateway.config['max_body']:
+                    raise ApiError(413, 'request body is too large', 'request_too_large')
+            return data
+        length = int(self.headers.get('Content-Length') or 0)
+        if length > self.gateway.config['max_body']:
+            raise ApiError(413, 'request body is too large', 'request_too_large')
+        return self.rfile.read(length) if length > 0 else b''
+
+    def _discard(self):
+        """Throw away the body of a request that will be refused; beyond a small bound, just hang up."""
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = 0
+        if 'chunked' in (self.headers.get('Transfer-Encoding') or '').lower() or length > 1024 * 1024:
+            self.close_connection = True
+            return b''
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+        return b''
+
+    def _route(self, path):
+        gemini = protocols.GEMINI.match(path)
+        if gemini:
+            return protocols.gemini, {'mode': GEMINI_MODES[gemini.group(2)], 'model': gemini.group(1)}
+        if self.command == 'GET' and path == '/v1/models':
+            # Both OpenAI and Anthropic clients list models here; they differ by the header they send.
+            return (protocols.anthropic if 'x-api-key' in self.headers else protocols.openai_chat), {'mode': 'models'}
+        for method, pattern, module, *rest in protocols.ROUTES:
+            if pattern == path and method == self.command:
+                return module, {'mode': rest[0] if rest else 'chat'}
+        raise ApiError(404, 'unknown endpoint %s' % path, 'not_found_error')
+
+    def _start(self, request, emit, live=False):
+        async def wrapped():
+            try:
+                return await self.gateway.run(request, emit, live, only=self.pinned)
+            finally:
+                emit('end', None)
+        return asyncio.run_coroutine_threadsafe(wrapped(), self.loop)
+
+    def _peer_gone(self):
+        """True once the caller closed its side; nothing is consumed while looking."""
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b''
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _stream(self, stream, request, content_type='text/event-stream'):
+        self.close_connection = True
+        self.answered = True
+        self.send_response(200)
+        for name, value in (('Content-Type', content_type), ('Cache-Control', 'no-cache'), ('Connection', 'close')):
+            self.send_header(name, value)
+        self.end_headers()
+        inbox = queue.Queue()
+        future = self._start(request, lambda kind, value: self.loop.call_soon_threadsafe(inbox.put_nowait, (kind, value)), live=True)
+        try:
+            self.wfile.write(stream.start())
+            self.wfile.flush()
+            while True:
+                try:
+                    item = inbox.get(timeout=0.5)
+                except queue.Empty:
+                    # A caller that hangs up before the first token would otherwise never be noticed.
+                    if self._peer_gone():
+                        future.cancel()
+                        return
+                    continue
+                if item[0] == 'end':
+                    break
+                data = stream.event(*item)
+                if data:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+            try:
+                self.wfile.write(stream.end(future.result()))
+            except futures.CancelledError:
+                # Stopped from outside, by the vm2api adapter's cancel: the agent has been told to stop.
+                return
+        except ApiError as problem:
+            self.wfile.write(stream.error(problem))
+        except (BrokenPipeError, ConnectionResetError):
+            future.cancel()
+        except Exception as failure:
+            future.cancel()
+            log('gateway', 'stream: %s: %s' % (type(failure).__name__, failure))
+            self.wfile.write(stream.error(ApiError(500, 'internal gateway error', 'api_error')))
+        self.wfile.flush()
+
+    def _handle(self):
+        url = urlsplit(self.path)
+        query = parse_qs(url.query)
+        if url.path == '/healthz':
+            return self._send(*self._json(200, {'status': 'ok'}))
+        module = None
+        raw = b''
+        try:
+            authorized = self.gateway.authorized(self._key(query))
+            if self.command == 'POST':
+                # Read the body before answering, even with a refusal: bytes left behind would be
+                # parsed as the next request on this keep-alive connection.
+                raw = self._body() if authorized else self._discard()
+            if not authorized:
+                raise ApiError(401, 'a valid API key is required', 'authentication_error')
+            self.gateway.refresh()
+            if url.path == '/admin/status' and self.command == 'GET':
+                return self._send(*self._json(200, self.gateway.status()))
+            module, params = self._route(url.path)
+            if params.get('mode') == 'models':
+                return self._send(*self._json(200, module.models(self.gateway.catalogue())))
+            request, options = module.parse(json.loads(raw or b'{}') if self.command == 'POST' else {}, params, query)
+            if params.get('mode') == 'count':
+                return self._send(*self._json(200, module.count(request)))
+        except ApiError as problem:
+            return self._fail(problem, module)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError) as problem:
+            return self._fail(ApiError(400, 'malformed request: %s' % problem, 'invalid_request_error'), module)
+        if options.get('stream'):
+            if module is protocols.gemini and not options.get('sse'):
+                return self._stream(module.Stream(request, request['model'], options), request, 'application/json')
+            return self._stream(module.Stream(request, request['model'], options), request)
+        try:
+            result = self._start(request, lambda kind, value: None).result()
+        except ApiError as problem:
+            return self._fail(problem, module)
+        return self._send(*self._json(200, module.reply(result, request, request['model'], options)))
+
+    def _dispatch(self):
+        self.answered = False
+        try:
+            self._handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as failure:
+            # Anything unexpected: say so to the caller instead of leaving it waiting.
+            log('gateway', '%s %s: %s: %s' % (self.command, self.path.split('?')[0], type(failure).__name__, failure))
+            if not self.answered:
+                try:
+                    self._send(*self._json(500, {'error': {'message': 'internal gateway error', 'type': 'api_error'}}))
+                except OSError:
+                    pass
+
+    do_GET = _dispatch
+    do_POST = _dispatch
+
+
+def main():
+    async def serve():
+        gateway = Gateway()
+        Handler.gateway, Handler.loop = gateway, asyncio.get_running_loop()
+        host, _, port = gateway.config['listen'].rpartition(':')
+        if host not in LOOPBACK:
+            raise ValueError('refusing to listen on %r: the gateway stays on loopback' % host)
+        server = ThreadingHTTPServer((host, int(port)), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+        log('gateway', 'listening on %s' % gateway.config['listen'])
+        # Present in the configuration, even when empty: this gateway also answers vm2api as its Gemini host.
+        if 'vm2api' in gateway.config:
+            await vmhost.serve(gateway, Handler)
+        await gateway.watch()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError) as problem:
+        log('gateway', 'refusing to run: %s' % problem)
+        raise SystemExit(1)

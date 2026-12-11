@@ -1,0 +1,130 @@
+# Antigravity 网关（`antigravity-gateway/`）
+
+把官方的 Antigravity CLI 当作模型后端的网关：**一个 Google 账号一个隔离环境**，对外提供 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini 原生四种协议；既可以单独调用，也可以作为 vm2api 的“Gemini 宿主端”，由 vm2api 统一列出、调度和计费。
+
+本目录自成一体，与 vm2api 的其余部分没有文件交集；vm2api 侧的改动只有 `deploy/install.sh`、`docker-compose.yml`、`src/lib/gemini/scheduler.mjs`（两个 `export`）和 `.github/workflows/test.yml`（一个作业），见文末。
+
+## 不做的事
+
+- 不给官方 CLI 打补丁、不加客户端伪装、不做验证绕过或自动注册。运行时就是官方发布的二进制，按官方清单的 SHA-512 校验后安装。
+- 一个环境只属于一个账号。换账号只能重建环境，不能在同一个环境里切换登录。
+- 每个环境的出口代理由使用者提供；Google 登录由使用者在浏览器里完成。
+- 这种用法不符合 Google 的服务条款，账号有被限制的风险；隔离降低关联风险，但不消除。
+
+## 名词
+
+| 词 | 含义 |
+|---|---|
+| 环境 | 一个 Google 账号的全部：两个系统账号、一份登录数据、一条出口代理、独立的网络命名空间、主机名和 machine-id |
+| 环境守护进程 | 每个环境一个（`antigravity-env-<名字>.service`），在环境内拉起并管理官方 CLI 进程 |
+| 出口进程 | 每个环境一个（`antigravity-egress-<名字>.service`），在宿主网络里把环境的流量送进出站代理 |
+| 网关 | 对外的服务（`antigravity-gateway.service`，只听 `127.0.0.1:8791`），把四种协议的请求交给某个环境 |
+| `agw` | 管理命令（`/usr/local/bin/agw`），必须 root |
+| 特权助手 | 网关自己不带 root；创建、删除环境，改代理这类事通过一个套接字交给按需拉起的一次性 root 进程（`antigravity-hostadmin.socket`） |
+| 宿主适配层 | 网关里应答 vm2api“宿主端命令”的那部分，套接字在 `/var/lib/antigravity-gateway/vm2api/control.sock` |
+
+## 主机要求
+
+- Linux，systemd 247 或更新（单元里用到 `ProcSubset=`、`ProtectClock=`、`PrivateNetwork=`、`IPAddressDeny=` 等；只在 255 上验证过），内核支持用户命名空间。
+- `/usr/bin/python3`（3.8 以上，只用标准库）、`curl`、`tar`。不需要 pip 包，不需要 Node。
+- 环境的出口代理：HTTP CONNECT 或 SOCKS5，带或不带认证，形如 `http://用户:密码@主机:端口`、`socks5h://…`。代理地址只写入 `/etc/antigravity-gateway/envs/<名字>.proxy`（0440，所属组可读），不出现在任何日志里。
+
+## 安装
+
+在仓库的检出处执行；`<目标>` 是 `ssh` 认得的任意写法（主机名或 `~/.ssh/config` 里的别名）：
+
+```sh
+antigravity-gateway/deploy.sh <目标>        # 传送程序文件并在目标机上以 root 安装到 /opt/antigravity-gateway
+ssh <目标> agw install                      # 目录、网关账号、agw、systemd 单元、特权助手套接字
+ssh <目标> agw runtime install              # 下载官方 CLI，校验后安装
+ssh <目标> agw gateway init                 # 生成配置和 API Key，启动网关
+```
+
+已经在目标机上时，直接运行本目录的 `install.sh` 即可，效果相同。重复执行是安全的；被替换的旧程序文件留在 `/opt/.antigravity-gateway.previous`。安装和升级都不会重启任何服务，改完程序后用 `agw gateway restart` 和 `agw env restart <名字>` 生效。
+
+## 用法
+
+```sh
+printf '%s\n' 'socks5h://用户:密码@主机:端口' | agw env create acc1   # 建环境并绑定出口
+agw env login acc1                          # 打印官方登录链接；在浏览器里完成 Google 登录
+agw env status acc1 --auth                  # 是否已登录、守护进程是否可达
+agw gateway key                             # 网关的 API Key（只在该文件里，不要贴进工单或聊天）
+```
+
+直连网关时，四种协议都指向 `http://127.0.0.1:8791`：`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1beta/models/<模型>:generateContent|streamGenerateContent`，鉴权用 `Authorization: Bearer <Key>`（也接受 `x-api-key`、`x-goog-api-key`）。模型名用 CLI 自己的名字，例如 `gemini-4-neon`、`claude-sonnet-5-5`，可以带档位后缀 `gemini-4-neon-high`；`gateway.json` 的 `models` 里可以配别名。
+
+| 命令 | 作用 |
+|---|---|
+| `agw env list` / `status <名字> [--auth]` / `probe <名字>` | 环境，登录状态，环境里能看到的网络 |
+| `agw env models <名字>` / `run <名字> --text …` | CLI 提供的模型与档位；发一条提示词做诊断 |
+| `agw env proxy <名字>` | 换出口代理（从标准输入或隐藏提示读入），保留登录 |
+| `agw env enable` / `disable` / `restart` / `remove <名字>` | 启停、重启、删除（删除即清除登录与代理绑定） |
+| `agw runtime info` / `verify [--full]` / `install [--version X]` | 官方 CLI 的版本、校验、安装 |
+| `agw gateway status` / `start` / `stop` / `restart` / `key` | 网关服务 |
+
+## 接入 vm2api（推荐）
+
+vm2api 不直接管 Gemini 环境，而是通过本机套接字向一个“宿主端”下命令。让网关来当这个宿主端，vm2api 的面板就能像管它自带的 Gemini 环境一样管网关的环境：列出、创建、在面板里完成 Google 登录、绑定 vm2api 代理页里的代理、启停、并发与权重、用量日志和调度。客户端只需要 vm2api 的一把 Key，`/v1/messages`、`/v1/chat/completions`、`/v1/responses`、`/v1beta` 四种入站都能用。
+
+1. 按上面装好网关（环境可以之后在面板里建）。
+2. 在 vm2api 安装目录的 `.env` 里加两行，再重建控制面容器：
+
+   ```sh
+   VM2API_GEMINI_HOST=gateway
+   VM2API_GEMINI_SOCKET_DIR=/var/lib/antigravity-gateway/vm2api
+   ```
+
+   `docker-compose.yml` 把这个目录只读挂载到容器里控制面找套接字的位置。vm2api 的安装器看到 `VM2API_GEMINI_HOST=gateway`，会停用并掩蔽自带的 `vm2api-gemini.service`、`vm2api-gemini-maintenance.service`（它们管理的是另一套需要付费席位的运行时，数据留在 `/var/lib/vm2api-gemini/`）。要切回去：删掉 `.env` 里这两行，重建控制面容器，执行 `install.sh prepare-gemini`。
+3. 在 vm2api 的代理页登记环境的出口代理，再认领已经建好的环境：`agw vm2api adopt <名字> --proxy-id <vm2api 里的代理编号>`。以后新建的环境直接在面板里建，不需要这一步。
+
+模型名在面板里按 vm2api 的约定显示：Google 的保持原名（`gemini-4-neon`），其余加 `ag-` 前缀（`ag-claude-sonnet-5-5`）。
+
+两点如实说明：
+
+- vm2api 创建环境时会生成一套机器身份并要求宿主端回执，没有开关。网关收下并回执，但**不应用**；环境用的是自己生成的主机名和 machine-id。面板“机器身份”页显示的因此与实际不符。
+- 面板的“Gemini 维护”页管的是自带的那套运行时，这里显示不可用是正常的。
+
+| 命令 | 作用 |
+|---|---|
+| `agw vm2api status` | 此刻告诉了 vm2api 哪些环境、什么状态 |
+| `agw vm2api adopt <名字> --proxy-id <编号> [--as 面板里的名字]` | 让 vm2api 列出并调度一个 `agw env create` 建的环境 |
+| `agw vm2api forget <名字>` | 不再列给 vm2api；环境本身照常可用 |
+| `agw vm2api check [--source <vm2api 检出处>] [--dump]` | 核对网关和**已安装的** vm2api 还按同一套约定对话 |
+
+**每次升级 vm2api 之后都要执行 `agw vm2api check`。** 这套宿主端命令是 vm2api 的内部约定，没有文档；它逐项核对命令格式、错误码和五种内部线路的流，对不上会列出差异并以非零退出。控制面容器改名过的话，要把容器名写进 `.env` 的 `VM2API_CONTAINER_NAME`，安装器才找得到它。
+
+## 升级网关自己的程序
+
+`antigravity-gateway/deploy.sh <目标>`，然后 `agw gateway restart`，再对每个环境 `agw env restart <名字>`。官方 CLI 的升级用 `agw runtime install --version X.Y.Z`；升级后重跑下面的检查——CLI 的提示词上限、模型清单都可能变。
+
+## 测试
+
+不需要 root、systemd 或账号，在 Linux 上：
+
+```sh
+antigravity-gateway/tests/run_all.sh                 # 四套测试
+antigravity-gateway/tests/run_all.sh ../vm2api       # 再加端到端契约，需要 Node 18+ 和已 npm ci 的 vm2api 检出处
+```
+
+每个测试逐项打印 `ok` / `FAIL`，有失败则以非零退出。给定 vm2api 检出处时，会用 **vm2api 自己的客户端代码和流读取器**对着测试里的网关跑五种内部线路 × 纯文本 / 工具调用 / 中途失败，结果与 `src/agw/vmcheck.py` 里冻结的期望表比对；vm2api 改了约定，这里会先红。
+
+真机上的检查在 `selftest/`，都以 root 运行，会产生真实的模型调用：
+
+| 脚本 | 内容 |
+|---|---|
+| `real_check.py` | 经网关的真实代答（多协议、多档位） |
+| `stream_check.py` | 四种协议的流式输出，以及调用方中途挂断 |
+| `restart_check.py <名字>` | 环境守护进程重启后下一条请求不受影响 |
+| `iso_check.sh <环境A> <环境B>` | 两个环境之间、环境与宿主之间的隔离矩阵 |
+| `egress_chain_test.sh <一次性环境>` | 出口链路：环境 → 出口进程 → 上游代理，含错误凭据、SOCKS5、非代理目标 |
+| `env_probe.py <名字> one\|two\|hangup` | 直接驱动环境守护进程，给工作进程计时 |
+| `login_url_check.sh` | 在无网络的临时账号里看一次官方登录链接的形状 |
+| `vm2api_explain.py <模型> <Key编号\|-> <协议>` / `vm2api_usage.py [条数]` | 问 vm2api 为什么选或不选某个环境；它记录了哪些请求 |
+| `secrets_scan.py [行数]` | 网关、特权助手和各环境的日志里有没有出现 Key、代理地址或密码（只打印标签和次数） |
+
+## 已知限制
+
+- 官方 CLI 不报告逐项的 token 用量，只在回答结束时说上下文窗口有多满（含它自己约 9,000 token 的开场内容）。用量里的提示 token 是这个总数减去回答的估算值，回答 token 按文本估算，只能当参考。
+- CLI 的提示词上限是 191,588 字节，超过会被悄悄截尾；网关在上限之上直接拒绝。升级 CLI 后要重测这个数。
+- 多账号池化（多个环境同时被调度）在真实账号上尚未验证过。
+- 一次提示的取消约需 1 秒生效。

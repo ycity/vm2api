@@ -1,0 +1,148 @@
+"""A stand-in for the Antigravity ACP agent: JSON-RPC over stdio, driven by words in the prompt.
+
+HANG     never answer the prompt until session/cancel arrives
+CRASH    exit with code 3
+ASK      send a permission request and echo the client's answer back as a text chunk
+SLOW     stream text for several seconds from a thread; stop at once when session/cancel arrives,
+         unless the prompt also says STUBBORN, in which case the cancel is ignored
+
+With FAKE_REPLY_FILE set, the file's content is the answer. A file starting with HANG, AUTH_FAIL, QUOTA_FAIL,
+PARTIAL_AUTH, PARTIAL_FAIL (text first, then an error) or TOOLUSE stands for an environment that does not
+simply answer: HANG waits for the turn to be cancelled.
+With FAKE_SILENT_ONCE set to a path, the first process asked for a session removes that file and never
+answers, like a worker that has gone quiet for good; with FAKE_SILENT_ALWAYS set to a path, every one does.
+"""
+import json
+import os
+import sys
+import threading
+import time
+
+lock = threading.Lock()
+streaming = {}
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + '\n')
+        sys.stdout.flush()
+
+
+def update(session_id, payload):
+    send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': session_id, 'update': payload}})
+
+
+def stream(session_id, rid, stop):
+    """A long answer, a chunk at a time, until it is done or cancelled."""
+    for index in range(400):
+        if stop[0].is_set():
+            break
+        update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'slow%d ' % index}})
+        time.sleep(0.05)
+    send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'cancelled' if stop[0].is_set() else 'end_turn'}})
+
+
+pending = {}
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get('method')
+    rid = message.get('id')
+    params = message.get('params') or {}
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'protocolVersion': 2, 'agentInfo': {'name': 'Antigravity ACP Server', 'version': '0.0.0-fake'},
+            'agentCapabilities': {'loadSession': False, 'systemPrompt': {'append': True}},
+            'authMethods': [{'id': 'oauth-personal', 'name': 'Google'}]}})
+    elif method == 'authenticate':
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required. No browser is available here. secret=' + 'A' * 80}})
+    elif method == 'session/new':
+        if params.get('_meta') and os.environ.get('FAKE_REJECT_META'):
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unknown _meta key'}})
+            continue
+        silent = os.environ.get('FAKE_SILENT_ALWAYS') or os.environ.get('FAKE_SILENT_ONCE')
+        if silent and os.path.exists(silent):
+            if not os.environ.get('FAKE_SILENT_ALWAYS'):
+                os.unlink(silent)
+            sys.stderr.write('fake agent: staying silent\n')
+            continue
+        sys.stderr.write('fake agent: session opened\n')
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {
+            'sessionId': 's1', 'configOptions': [
+                {'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'm1', 'options': [{'value': 'm1', 'name': 'M1'}]},
+                {'id': 'thought_level', 'category': 'thought_level', 'type': 'select', 'currentValue': 'medium', 'options': [{'value': 'low', 'name': 'low'}, {'value': 'high', 'name': 'high'}]}],
+            'models': [{'modelId': 'm1', 'name': 'M1'}]}})
+    elif method == 'session/prompt':
+        session_id = params['sessionId']
+        text = ''.join(block.get('text', '') for block in params['prompt'])
+        sys.stdout.write('this line is not json\n')
+        sys.stdout.flush()
+        if 'CRASH' in text:
+            sys.exit(3)
+        if 'SLOW' in text:
+            stop = [threading.Event()]
+            streaming[session_id] = stop if 'STUBBORN' not in text else None
+            threading.Thread(target=stream, args=(session_id, rid, stop), daemon=True).start()
+            continue
+        scripted = os.environ.get('FAKE_REPLY_FILE')
+        if scripted:
+            # The file is read for every turn, so a test can change the answer between requests.
+            reply = open(scripted).read()
+            if reply.startswith('HANG'):
+                # As the word in a prompt: nothing until the turn is cancelled.
+                pending[session_id] = rid
+                continue
+            if reply.startswith('AUTH_FAIL'):
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Authentication required'}})
+                continue
+            if reply.startswith('QUOTA_FAIL'):
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'Resource has been exhausted (quota exceeded). Check your plan and billing details.'}})
+                continue
+            if reply.startswith(('PARTIAL_AUTH', 'PARTIAL_FAIL')):
+                # Some of an answer first, then the environment gives out: sign-in missing, or otherwise.
+                reason = 'Authentication required' if reply.startswith('PARTIAL_AUTH') else 'worker connection lost'
+                update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Partial answer. '}})
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': reason}})
+                continue
+            if reply.startswith('TOOLUSE'):
+                # Behave like an agent that reaches for a tool of its own and then waits.
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': session_id, 'update': {
+                    'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'Reading file', 'kind': 'read', 'status': 'pending'}}})
+                pending[session_id] = rid
+                continue
+            for index in range(0, len(reply), 9):
+                update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply[index:index + 9]}})
+            update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 120, 'outputTokens': 34}})
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+            continue
+        if 'HANG' in text:
+            pending[session_id] = rid
+            continue
+        if 'ASK' in text:
+            send({'jsonrpc': '2.0', 'id': 100, 'method': 'session/request_permission', 'params': {
+                'sessionId': session_id, 'toolCall': {'toolCallId': 't1', 'title': 'run something'},
+                'options': [{'optionId': 'allow', 'name': 'Allow', 'kind': 'allow_once'},
+                            {'optionId': 'reject', 'name': 'Reject', 'kind': 'reject_once'}]}})
+            answer = json.loads(sys.stdin.readline())
+            update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ANSWER=' + json.dumps(answer.get('result'))}})
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+            continue
+        for index in range(3):
+            update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'thinking %d' % index}})
+            update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'chunk%d ' % index}})
+        update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 10, 'outputTokens': 3}})
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+    elif method == 'session/cancel':
+        session_id = params['sessionId']
+        if session_id in pending:
+            update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'cancelled '}})
+            send({'jsonrpc': '2.0', 'id': pending.pop(session_id), 'result': {'stopReason': 'cancelled'}})
+        stop = streaming.get(session_id)
+        if stop is not None:
+            stop[0].set()
+    elif method == 'session/close':
+        sys.stderr.write('fake agent: session closed\n')
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
+    elif method in ('session/set_config_option', 'session/set_model'):
+        send({'jsonrpc': '2.0', 'id': rid, 'result': {}})
+    elif rid is not None:
+        send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'unknown method %s' % method}})

@@ -1,0 +1,398 @@
+"""Local checks that need neither root nor systemd: run with `python -I -B tests/test_local.py`."""
+import asyncio
+import os
+import pathlib
+import socket
+import ssl
+import subprocess
+import sys
+import types
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, os.environ.get('AGW_SRC') or str(HERE.parent / 'src'))
+
+from agw import acp, streams  # noqa: E402
+
+failures = []
+
+
+def check(label, condition, detail=''):
+    print('%-4s %s %s' % ('ok' if condition else 'FAIL', label, detail if not condition else ''))
+    if not condition:
+        failures.append(label)
+
+
+async def client():
+    return acp.AcpClient([sys.executable, '-I', '-B', str(HERE / 'fake_agent.py')], dict(os.environ), str(HERE))
+
+
+async def test_plain():
+    agent = await client()
+    await agent.start(timeout=20)
+    check('start: agent name', agent.agent_info.get('name') == acp.AGENT_NAME, agent.agent_info)
+    check('start: system prompt append advertised', agent.supports_system_prompt_append())
+    shaped = acp.AcpClient.__new__(acp.AcpClient)
+    shaped.agent_capabilities = {'_meta': {'antigravity': {'systemPrompt': {'append': True}}}}
+    check('start: append advertised under the official CLI key', shaped.supports_system_prompt_append())
+    shaped.agent_capabilities = {'_meta': {'antigravity': {'autoReview': True}}}
+    check('start: no advertisement, no appendix', not shaped.supports_system_prompt_append())
+    session = acp.Session(agent)
+    await session.new(str(HERE), 'APPENDIX')
+    check('new: session id', session.session_id == 's1')
+    check('new: appendix accepted', session.system_append_accepted)
+    check('new: thought option found', session.option_values('thought_level')['id'] == 'thought_level')
+    await session.set_model('m1')
+    check('new: set thought', await session.set_thought('high') is True)
+    seen = []
+    result = await session.run([{'type': 'text', 'text': 'hello'}], seen.append, timeout=20)
+    kinds = [(item.get('sessionUpdate'), item.get('content', {}).get('text') or item.get('usage')) for item in seen]
+    check('run: stop reason', result == {'stopReason': 'end_turn'}, result)
+    check('run: updates in order, usage last', kinds[-1] == ('usage_update', {'inputTokens': 10, 'outputTokens': 3}), kinds)
+    check('run: six chunks before usage', len(kinds) == 7 and kinds[0][1] == 'thinking 0' and kinds[5][1] == 'chunk2 ', kinds)
+    seen = []
+    await session.run([{'type': 'text', 'text': 'ASK please'}], seen.append, timeout=20)
+    answers = [item['content']['text'] for item in seen if item['content'].get('text', '').startswith('ANSWER=')]
+    check('permission request answered with rejection', answers == ['ANSWER={"outcome": {"outcome": "selected", "optionId": "reject"}}'], answers)
+    try:
+        await agent.request('authenticate', {'methodId': 'oauth-personal'}, timeout=20)
+        check('error: authenticate raises', False)
+    except acp.AcpError as problem:
+        check('error: code kept, token scrubbed', problem.code == -32000 and 'AAAA' not in str(problem) and '<redacted>' in str(problem), str(problem))
+    await session.close()
+    await agent.close()
+    check('close: process ended', agent.process.returncode == 0, agent.process.returncode)
+
+
+async def test_appendix_refused():
+    os.environ['FAKE_REJECT_META'] = '1'
+    try:
+        agent = await client()
+        await agent.start(timeout=20)
+        session = acp.Session(agent)
+        await session.new(str(HERE), 'APPENDIX')
+        check('new: appendix refused by agent is survived', session.session_id == 's1' and not session.system_append_accepted)
+        await agent.close()
+    finally:
+        del os.environ['FAKE_REJECT_META']
+
+
+async def test_cancel():
+    agent = await client()
+    await agent.start(timeout=20)
+    session = acp.Session(agent)
+    await session.new(str(HERE))
+    seen = []
+    task = asyncio.ensure_future(session.run([{'type': 'text', 'text': 'HANG around'}], seen.append, timeout=60))
+    await asyncio.sleep(0.5)
+    task.cancel()
+    try:
+        await task
+        check('cancel: run raises CancelledError', False)
+    except asyncio.CancelledError:
+        pass
+    await asyncio.sleep(0.3)
+    check('cancel: marked interrupted', session.interrupted is True)
+    await session.close()
+    await agent.close()
+
+
+async def test_timeout():
+    agent = await client()
+    await agent.start(timeout=20)
+    session = acp.Session(agent)
+    await session.new(str(HERE))
+    try:
+        await session.run([{'type': 'text', 'text': 'HANG around'}], lambda item: None, timeout=0.5)
+        check('timeout: run raises TimeoutError', False)
+    except asyncio.TimeoutError:
+        check('timeout: run raises TimeoutError', True)
+    check('timeout: marked interrupted', session.interrupted is True)
+    await session.close()
+    await agent.close()
+
+
+async def test_crash():
+    agent = await client()
+    await agent.start(timeout=20)
+    session = acp.Session(agent)
+    await session.new(str(HERE))
+    try:
+        await session.run([{'type': 'text', 'text': 'CRASH now'}], lambda item: None, timeout=20)
+        check('crash: run raises AcpError', False)
+    except acp.AcpError as problem:
+        check('crash: run raises AcpError', problem.code == 'agent-exited', str(problem))
+    check('crash: client no longer alive', not agent.alive)
+    await agent.close()
+
+
+async def test_bridge():
+    async def echo(reader, writer):
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+            if writer.can_write_eof():
+                writer.write_eof()
+        finally:
+            writer.close()
+
+    async def relay(reader, writer):
+        upstream_reader, upstream = await asyncio.open_connection('127.0.0.1', echo_port)
+        await streams.bridge((upstream_reader, upstream), (reader, writer))
+
+    echo_server = await asyncio.start_server(echo, '127.0.0.1', 0)
+    echo_port = echo_server.sockets[0].getsockname()[1]
+    relay_server = await asyncio.start_server(relay, '127.0.0.1', 0)
+    reader, writer = await asyncio.open_connection('127.0.0.1', relay_server.sockets[0].getsockname()[1])
+    payload = bytes(range(256)) * 4000
+    writer.write(payload)
+    await writer.drain()
+    writer.write_eof()
+    echoed = await asyncio.wait_for(reader.read(), 20)
+    check('bridge: carries a megabyte through a relay and ends at EOF', echoed == payload, len(echoed))
+    writer.close()
+    relay_server.close()
+    echo_server.close()
+    prefixed = streams.PrefixedReader(None, b'abc')
+    check('prefixed reader: serves its buffer before the stream', await prefixed.read(2) == b'ab' and await prefixed.read(10) == b'c')
+
+
+def test_parsing():
+    for name in ('pwd', 'grp'):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    from agw import egress, relay
+    proxy = egress.parse_proxy('socks5h://user%40x:p%3Ass@Proxy.Example.COM:1080/')
+    check('proxy: socks5h with encoded credentials', proxy == {'scheme': 'socks5', 'host': 'proxy.example.com', 'port': 1080, 'username': 'user@x', 'password': 'p:ss'}, proxy)
+    proxy = egress.parse_proxy('http://10.0.0.1:8080')
+    check('proxy: http without credentials', proxy['username'] is None and proxy['port'] == 8080 and proxy['scheme'] == 'http', proxy)
+    for bad in ('socks4://h:1', 'http://', 'http://h:0', 'http://h:99999', 'http://h/path', 'http://u:h@h:1#frag', 'file:///x', ''):
+        try:
+            egress.parse_proxy(bad)
+            check('proxy: rejects %r' % bad, False)
+        except ValueError:
+            check('proxy: rejects %r' % bad, True)
+    check('target: host and port', egress.split_target('www.google.com:443') == ('www.google.com', 443))
+    check('target: ipv6 literal', egress.split_target('[2606:4700::1111]:443') == ('2606:4700::1111', 443))
+    for bad in ('www.google.com', 'a b:443', 'host:0', 'host:70000', 'host:abc', '[::1]443', 'x' * 300 + ':443', '$(id):443', 'host:443\r\nX: y'):
+        try:
+            egress.split_target(bad)
+            check('target: rejects %r' % bad, False)
+        except egress.DialError:
+            check('target: rejects %r' % bad, True)
+    check('relay target: host and port', relay._target('example.com:8443') == ('example.com', 8443))
+    check('relay target: bracketed ipv6', relay._target('[::1]:443') == ('::1', 443))
+    try:
+        relay._target('example.com:443/../../x')
+        check('relay target: rejects a path', False)
+    except relay.DialError:
+        check('relay target: rejects a path', True)
+
+
+async def test_rpc():
+    """Control channel over a Unix socket; only runs where Unix sockets exist (the host)."""
+    import tempfile
+    from agw import rpc
+    path = os.path.join(tempfile.mkdtemp(prefix='agw-test-'), 'env.sock')
+
+    async def dispatch(connection, request, send):
+        op = request.get('op')
+        params = request.get('params') or {}
+        if op == 'echo':
+            return params
+        if op == 'stream':
+            for index in range(int(params['count'])):
+                send({'index': index})
+                await asyncio.sleep(0)
+            return {'done': True}
+        if op == 'fail':
+            raise rpc.RpcError('nope', 'not allowed')
+        if op == 'slow':
+            await asyncio.sleep(30)
+            return {}
+        if op == 'login':
+            first = await connection.recv()
+            second = await connection.recv()
+            send({'got': [first.get('input'), second.get('input')]})
+            return {'exit': 0}
+        raise rpc.RpcError('unknown-op', op)
+
+    events = []
+    for allowed, expect_open in (({os.getuid()}, True), (set(), False)):
+        server = rpc.Server(path, dispatch, allowed_uids=allowed, mode=0o600)
+        await server.start()
+        client = await rpc.Client.connect(path)
+        try:
+            opened = await client.call('echo', {'a': [1, 2]}, timeout=20) == {'a': [1, 2]}
+        except (rpc.RpcError, OSError):
+            opened = False
+        except asyncio.TimeoutError:
+            opened = None
+        check('rpc: %s the peer' % ('serves' if expect_open else 'closes the connection for'), opened == expect_open,
+              'hung: the connection was left open' if opened is None else '')
+        client.close()
+        server.server.close()
+        await server.server.wait_closed()
+    server = rpc.Server(path, dispatch, allowed_uids={os.getuid()}, mode=0o600)
+    await server.start()
+    client = await rpc.Client.connect(path)
+    result = await client.call('stream', {'count': 5000}, on_event=events.append)
+    check('rpc: 5000 events arrive in order before the result', result == {'done': True} and [e['index'] for e in events] == list(range(5000)), len(events))
+    slow = asyncio.ensure_future(client.call('slow', {}, timeout=300))
+    await asyncio.sleep(0.1)
+    check('rpc: a second request shares the connection while one is running', await client.call('echo', {'x': 1}) == {'x': 1})
+    try:
+        await client.call('fail')
+        check('rpc: errors come back as RpcError', False)
+    except rpc.RpcError as problem:
+        check('rpc: errors come back as RpcError', problem.code == 'nope' and str(problem) == 'not allowed', str(problem))
+    try:
+        await client.call('bogus')
+        check('rpc: unknown op is refused', False)
+    except rpc.RpcError as problem:
+        check('rpc: unknown op is refused', problem.code == 'unknown-op', str(problem))
+    inputs = asyncio.Queue()
+    await inputs.put('first line\n')
+    await inputs.put(None)
+    got = []
+    result = await client.call('login', {}, on_event=lambda event: got.extend(event.get('got', [])), inputs=inputs, exclusive=True)
+    check('rpc: exclusive op reads its input lines from the connection', got == ['first line\n', None] and result == {'exit': 0}, got)
+    slow.cancel()
+    await asyncio.gather(slow, return_exceptions=True)
+    await asyncio.sleep(0.2)
+    client.close()
+    server.server.close()
+    await server.server.wait_closed()
+    os.unlink(path)
+    os.rmdir(os.path.dirname(path))
+
+
+async def test_relay():
+    """The in-environment relay against a fake egress process: HTTP CONNECT and SOCKS5, allowed and refused."""
+    import tempfile
+    for name in ('pwd', 'grp'):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    from agw import relay, streams
+    root = tempfile.mkdtemp(prefix='agw-test-')
+
+    async def echo(reader, writer):
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def fake_egress(reader, writer):
+        line = await reader.readline()
+        fields = line.decode().split()
+        if len(fields) != 2 or fields[1].startswith('refused.test:'):
+            writer.write(b'ERR proxy-auth-failed\n')
+            await writer.drain()
+            writer.close()
+            return
+        host, port = fields[1].rsplit(':', 1)
+        upstream_reader, upstream = await asyncio.open_connection('127.0.0.1', int(port))
+        writer.write(b'OK\n')
+        await writer.drain()
+        await streams.bridge((upstream_reader, upstream), (reader, writer))
+
+    egress_path = os.path.join(root, 'egress.sock')
+    fake = await asyncio.start_unix_server(fake_egress, path=egress_path)
+    echo_server = await asyncio.start_server(echo, '127.0.0.1', 0)
+    echo_port = echo_server.sockets[0].getsockname()[1]
+    http_server = await asyncio.start_server(lambda reader, writer: relay._http(reader, writer, egress_path), '127.0.0.1', 0)
+    socks_server = await asyncio.start_server(lambda reader, writer: relay._socks(reader, writer, egress_path), '127.0.0.1', 0)
+    http_port = http_server.sockets[0].getsockname()[1]
+    socks_port = socks_server.sockets[0].getsockname()[1]
+    payload = b'x' * 100000
+
+    async def connect_http(target):
+        reader, writer = await asyncio.open_connection('127.0.0.1', http_port)
+        writer.write(('CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n' % (target, target)).encode())
+        await writer.drain()
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = await asyncio.wait_for(reader.read(4096), 10)
+            if not chunk:
+                break
+            head += chunk
+        return reader, writer, head
+
+    reader, writer, head = await connect_http('127.0.0.1:%d' % echo_port)
+    check('relay http: tunnel opened through the egress', head.startswith(b'HTTP/1.1 200'), head[:60])
+    writer.write(payload)
+    await writer.drain()
+    writer.write_eof()
+    check('relay http: payload carried both ways', await asyncio.wait_for(reader.read(), 20) == payload)
+    writer.close()
+    reader, writer, head = await connect_http('refused.test:443')
+    check('relay http: egress refusal becomes 502 with the reason',
+          head.startswith(b'HTTP/1.1 502') and b'X-Agw-Reason: proxy-auth-failed' in head, head[:120])
+    writer.close()
+    reader, writer = await asyncio.open_connection('127.0.0.1', http_port)
+    writer.write(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+    await writer.drain()
+    check('relay http: anything but CONNECT is a 405', (await asyncio.wait_for(reader.readline(), 10)).startswith(b'HTTP/1.1 405'))
+    writer.close()
+    reader, writer, head = await connect_http('bad host:443')
+    check('relay http: a malformed target is refused before anyone is asked',
+          head.startswith(b'HTTP/1.1 405') or (head.startswith(b'HTTP/1.1 502') and b'bad-target' in head), head[:120])
+    writer.close()
+
+    async def connect_socks(methods, host, port):
+        reader, writer = await asyncio.open_connection('127.0.0.1', socks_port)
+        writer.write(b'\x05' + bytes([len(methods)]) + bytes(methods))
+        await writer.drain()
+        greeting = await asyncio.wait_for(reader.readexactly(2), 10)
+        if greeting[1] != 0:
+            return reader, writer, greeting, None
+        name = host.encode('idna')
+        writer.write(b'\x05\x01\x00\x03' + bytes([len(name)]) + name + struct.pack('!H', port))
+        await writer.drain()
+        reply = await asyncio.wait_for(reader.readexactly(10), 20)
+        return reader, writer, greeting, reply
+
+    import struct
+    reader, writer, greeting, reply = await connect_socks([0], 'echo.test', echo_port)
+    check('relay socks: CONNECT by domain name is tunneled', greeting == b'\x05\x00' and reply[:2] == b'\x05\x00', (greeting, reply))
+    writer.write(payload)
+    await writer.drain()
+    writer.write_eof()
+    check('relay socks: payload carried both ways', await asyncio.wait_for(reader.read(), 20) == payload)
+    writer.close()
+    reader, writer, greeting, reply = await connect_socks([0], 'refused.test', 443)
+    check('relay socks: egress refusal becomes a SOCKS failure reply', reply[:2] == b'\x05\x01', reply[:4])
+    writer.close()
+    reader, writer, greeting, reply = await connect_socks([2], 'echo.test', echo_port)
+    check('relay socks: an authenticating client is turned away at the greeting', greeting == b'\x05\xFF', greeting)
+    writer.close()
+    for server in (fake, echo_server, http_server, socks_server):
+        server.close()
+        await server.wait_closed()
+    os.unlink(egress_path)
+    os.rmdir(root)
+
+
+async def main():
+    await test_plain()
+    await test_appendix_refused()
+    await test_cancel()
+    await test_timeout()
+    await test_crash()
+    await test_bridge()
+    if hasattr(socket, 'AF_UNIX'):
+        await test_rpc()
+        await test_relay()
+    test_parsing()
+
+
+subprocess.run([sys.executable, '-I', '-B', '-c', 'import ssl; print(ssl.OPENSSL_VERSION)'], check=True)
+asyncio.run(main())
+print('\n%s' % ('ALL PASSED' if not failures else 'FAILED: %s' % failures))
+sys.exit(1 if failures else 0)
