@@ -109,19 +109,21 @@ def _sha512_b64_file(path):
     return 'sha512-' + base64.b64encode(h.digest()).decode('ascii')
 
 
-def _extract_codex_binary(archive_path, dest_bin):
-    """Locate and extract the single unpatched ELF `codex` binary from the npm tarball."""
+def _extract_elf_binary(archive_path, dest_bin, binary_name, required=True):
+    """Locate and extract one unpatched ELF binary from the official npm tarball."""
     candidates = []
     with tarfile.open(archive_path, 'r:gz') as tf:
         for member in tf.getmembers():
             if not member.isfile():
                 continue
             base = os.path.basename(member.name)
-            if base == 'codex':
+            if base == binary_name:
                 candidates.append(member)
         if not candidates:
-            raise RuntimeError('no codex binary found in official tarball')
-        # Prefer vendor/.../codex/codex if multiple matches exist.
+            if required:
+                raise RuntimeError('no %s binary found in official tarball' % binary_name)
+            return None
+        # Prefer vendor/.../bin/<name> if multiple matches exist.
         chosen = sorted(candidates, key=lambda m: (0 if '/vendor/' in m.name else 1, len(m.name)))[0]
         src = tf.extractfile(chosen)
         if src is None:
@@ -136,6 +138,11 @@ def _extract_codex_binary(archive_path, dest_bin):
         os.chmod(tmp, 0o555)
         os.replace(tmp, dest_bin)
         return chosen.name
+
+
+def _extract_codex_binary(archive_path, dest_bin):
+    """Locate and extract the single unpatched ELF `codex` binary from the npm tarball."""
+    return _extract_elf_binary(archive_path, dest_bin, 'codex', required=True)
 
 
 def install(version=None):
@@ -160,6 +167,8 @@ def install(version=None):
                 release['integrity'][:24], got_integrity[:24]))
         binary_path = stage / 'codex'
         member_name = _extract_codex_binary(archive, binary_path)
+        cm_path = stage / 'codex-code-mode-host'
+        cm_member = _extract_elf_binary(archive, cm_path, 'codex-code-mode-host', required=False)
         proc = subprocess.run([str(binary_path), '--version'], capture_output=True, text=True, timeout=15,
                               env={'PATH': '/usr/bin:/bin', 'NO_COLOR': '1'})
         if proc.returncode != 0:
@@ -176,11 +185,17 @@ def install(version=None):
             'archive_file': archive.name,
             'binary_sha256': bin_sha256,
         }
+        owned_items = [stage, archive, binary_path, stage / 'manifest.json']
+        if cm_member:
+            manifest['code_mode_host_member'] = cm_member
+            manifest['code_mode_host_sha256'] = _sha256_file(cm_path)
+            os.chmod(cm_path, 0o555)
+            owned_items.append(cm_path)
         atomic_write(stage / 'manifest.json', json.dumps(manifest, indent=2, sort_keys=True) + '\n', mode=0o644)
         os.chmod(archive, 0o444)
         os.chmod(binary_path, 0o555)
         os.chmod(stage, 0o755)
-        for item in (stage, archive, binary_path, stage / 'manifest.json'):
+        for item in owned_items:
             os.chown(item, 0, 0)
         if target.exists():
             shutil.rmtree(target)
@@ -222,6 +237,21 @@ def verify(full=False):
     if got_sha != manifest.get('binary_sha256'):
         raise RuntimeError('codex binary SHA-256 mismatch (expected %s, got %s)' % (
             manifest.get('binary_sha256'), got_sha))
+    cm_expected = manifest.get('code_mode_host_sha256')
+    cm_got = None
+    if cm_expected:
+        cm_path = resolved / 'codex-code-mode-host'
+        if not cm_path.is_file():
+            raise RuntimeError('codex-code-mode-host binary missing: %s' % cm_path)
+        cm_st = cm_path.lstat()
+        if not stat.S_ISREG(cm_st.st_mode) or (cm_st.st_mode & 0o022):
+            raise RuntimeError('codex-code-mode-host has unsafe permissions: %o' % cm_st.st_mode)
+        if os.geteuid() == 0 or cm_st.st_uid == 0:
+            if cm_st.st_uid != 0:
+                raise RuntimeError('codex-code-mode-host is not root-owned (uid=%d)' % cm_st.st_uid)
+        cm_got = _sha256_file(cm_path)
+        if cm_got != cm_expected:
+            raise RuntimeError('codex-code-mode-host SHA-256 mismatch (expected %s, got %s)' % (cm_expected, cm_got))
     if full:
         archive = resolved / str(manifest.get('archive_file') or '')
         if not archive.is_file():
@@ -229,7 +259,7 @@ def verify(full=False):
         got_int = _sha512_b64_file(archive)
         if got_int != manifest.get('integrity'):
             raise RuntimeError('runtime archive SHA-512 integrity mismatch')
-    return {
+    out = {
         'version': manifest.get('version'),
         'banner': manifest.get('banner'),
         'platform': manifest.get('platform'),
@@ -237,6 +267,9 @@ def verify(full=False):
         'binary_sha256': got_sha,
         'verified': True,
     }
+    if cm_got:
+        out['code_mode_host_sha256'] = cm_got
+    return out
 
 
 def binary():

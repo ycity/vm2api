@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Pure unit tests for codex-gateway (proxy rules, protocols, rate-limit & catalog translation)."""
+import io
 import json
 import os
+import shutil
 import sys
+import tarfile
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.environ.get('CGW_SRC') or str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cgw import egress, vmhost
+from cgw import egress, envd, runtime, vmhost
 from cgw.protocols import anthropic, openai_chat, openai_responses
 
 passed = 0
@@ -125,6 +129,30 @@ cat = vmhost.translate_models_to_catalog({'data': [{'id': 'gpt-5.4', 'model': 'g
                                                     'supportedReasoningEfforts': [{'reasoningEffort': 'high', 'description': 'H'}]}]})
 check(cat['models'][0]['slug'] == 'gpt-5.4' and cat['models'][0]['supported_reasoning_levels'][0]['effort'] == 'high',
       'model/list -> vm2api catalog shape')
+
+# 7. Turn error classification & runtime helper extraction (codex-code-mode-host)
+err_mnf = envd._classify_turn_error({'message': "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.", 'codexErrorInfo': 'modelNotFound'})
+check(err_mnf['status'] == 400 and err_mnf['code'] == 'model_not_found', 'modelNotFound classifies as HTTP 400 model_not_found')
+check(envd.DISABLED_BUILTIN_FEATURES.get('multi_agent') is False and envd.DISABLED_BUILTIN_FEATURES.get('plugins') is False,
+      'multi_agent and plugins disabled in built-in features')
+
+tmp_rt = Path(tempfile.mkdtemp(prefix='cgw-rt-test-'))
+try:
+    tgz = tmp_rt / 'fake.tgz'
+    with tarfile.open(tgz, 'w:gz') as tf:
+        for rel, payload in [
+            ('package/vendor/x86_64-unknown-linux-musl/bin/codex', b'\x7fELFcodex-bin'),
+            ('package/vendor/x86_64-unknown-linux-musl/bin/codex-code-mode-host', b'\x7fELFcm-host-bin'),
+        ]:
+            ti = tarfile.TarInfo(rel)
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+    m_codex = runtime._extract_elf_binary(tgz, tmp_rt / 'codex', 'codex', required=True)
+    m_cm = runtime._extract_elf_binary(tgz, tmp_rt / 'codex-code-mode-host', 'codex-code-mode-host', required=False)
+    check(bool(m_codex) and (tmp_rt / 'codex').read_bytes() == b'\x7fELFcodex-bin', 'extract official codex ELF binary')
+    check(bool(m_cm) and (tmp_rt / 'codex-code-mode-host').read_bytes() == b'\x7fELFcm-host-bin', 'extract sibling codex-code-mode-host ELF binary')
+finally:
+    shutil.rmtree(tmp_rt, ignore_errors=True)
 
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)
