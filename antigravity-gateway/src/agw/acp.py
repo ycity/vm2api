@@ -8,10 +8,10 @@ import json
 import re
 import time
 
-from . import VERSION
-
 PROTOCOL_VERSION = 2
-CLIENT_INFO = {'name': 'antigravity-gateway', 'title': 'Antigravity Gateway', 'version': VERSION}
+# What `initialize` says the client is: T3 Code, down to the release version. The version is the
+# newest stable T3 Code release as of 2026-12-12 and moves forward only by hand.
+CLIENT_INFO = {'name': 't3-code', 'title': 'T3 Code', 'version': '0.1.15'}
 CLIENT_CAPABILITIES = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}
 AGENT_NAME = 'Antigravity ACP Server'
 LINE_LIMIT = 256 * 1024 * 1024
