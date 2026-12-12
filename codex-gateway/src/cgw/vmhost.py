@@ -361,12 +361,23 @@ class VmHost:
                     else:
                         raise
         self.gateway.sync_pool()
+        cred_path = str(body.get('credential_path') or '').strip()
+        seeded_meta = {}
+        if managed and cred_path:
+            try:
+                seeded_meta = self._call_admin('seed_auth_from_file', name=env_name, credential_path=cred_path) or {}
+            except Exception:
+                seeded_meta = {}
+        cred_gen = existing.get('credential_generation') if existing else None
+        if cred_gen is None and seeded_meta.get('present'):
+            cred_gen = 1
         return {
             'ref': ref,
             'env_name': env_name,
             'managed': managed,
             'env_generation': int(body.get('env_generation') or 1),
-            'credential_generation': existing.get('credential_generation') if existing else None,
+            'credential_generation': cred_gen,
+            'credential_path': cred_path,
             'enabled': enabled,
             'proxy_required': proxy_required,
             'proxy_ok': bool(eff_proxy),
@@ -374,8 +385,8 @@ class VmHost:
             'max_request_bytes': int(body.get('max_request_bytes') or 0),
             'device_id': str(body.get('device_id') or ''),
             'reauth_required': existing.get('reauth_required', False) if existing else False,
-            'email': existing.get('email') if existing else None,
-            'plan_type': existing.get('plan_type') if existing else None,
+            'email': (existing.get('email') if existing else None) or seeded_meta.get('email'),
+            'plan_type': (existing.get('plan_type') if existing else None) or seeded_meta.get('plan_type'),
         }
 
     def _run_coro(self, coro, timeout=60):
@@ -624,7 +635,12 @@ class VmHost:
             if exp_cgen is not None and int(exp_cgen) != cur_cgen:
                 raise ApiError(409, 'expected_credential_generation mismatch', 'generation_conflict',
                                headers={'x-kin-upstream-sent': '0'})
-            meta = self._call_admin('write_auth', name=entry['env_name'], credential=body['credential'])
+            meta = self._call_admin(
+                'write_auth',
+                name=entry['env_name'],
+                credential=body['credential'],
+                credential_path=entry.get('credential_path') or None,
+            )
             next_cgen = cur_cgen + 1
             self.accounts[ref]['credential_generation'] = next_cgen
             self.accounts[ref]['reauth_required'] = False
@@ -682,6 +698,11 @@ class VmHost:
                 a['plan_type'] = acct['planType']
             self._save_state()
             cgen = a['credential_generation']
+        if entry.get('credential_path'):
+            try:
+                self._call_admin('sync_auth_to_file', name=entry['env_name'], credential_path=entry['credential_path'])
+            except Exception:
+                pass
         return 200, {
             'ok': True,
             'ref': ref,
