@@ -27,15 +27,32 @@ class CodexRpcError(Exception):
         self.data = data
 
 
+DEFAULT_CLIENT_NAME = 'codex_cli_rs'
+DEFAULT_CLIENT_TITLE = 'Codex CLI'
+DEFAULT_CLIENT_VERSION = '0.177.3'
+
+
+def default_client_info(runtime_version=None):
+    ver = str(runtime_version or '').strip()
+    if not ver or ver == 'override':
+        ver = DEFAULT_CLIENT_VERSION
+    return {
+        'name': DEFAULT_CLIENT_NAME,
+        'title': DEFAULT_CLIENT_TITLE,
+        'version': ver,
+    }
+
+
 class CodexClient:
     """One resident `codex app-server` subprocess."""
 
-    def __init__(self, cmd, env, cwd, on_notification=None, on_request=None):
+    def __init__(self, cmd, env, cwd, on_notification=None, on_request=None, client_info=None):
         self.cmd = list(cmd)
         self.env = dict(env)
         self.cwd = str(cwd)
         self.on_notification = on_notification
         self.on_request = on_request
+        self.client_info = dict(client_info) if isinstance(client_info, dict) else default_client_info()
         self.process = None
         self._reader_task = None
         self._stderr_task = None
@@ -70,7 +87,7 @@ class CodexClient:
         self._stderr_task = asyncio.create_task(self._read_stderr())
         try:
             init = await self.call('initialize', {
-                'clientInfo': {'name': 'codex-gateway', 'version': VERSION},
+                'clientInfo': dict(self.client_info),
                 'capabilities': {'experimentalApi': True},
             }, timeout=timeout)
             self.server_info = init if isinstance(init, dict) else {}

@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.environ.get('CGW_SRC') or str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cgw import egress, envd, runtime, vmhost
+from cgw import codex_rpc, egress, envd, runtime, vmhost
 from cgw.protocols import anthropic, openai_chat, openai_responses
 
 passed = 0
@@ -153,6 +153,34 @@ try:
     check(bool(m_cm) and (tmp_rt / 'codex-code-mode-host').read_bytes() == b'\x7fELFcm-host-bin', 'extract sibling codex-code-mode-host ELF binary')
 finally:
     shutil.rmtree(tmp_rt, ignore_errors=True)
+
+# 8. Official clientInfo handshake identity & canonical item_hashes cache stability
+ci = codex_rpc.default_client_info('0.177.3')
+check(ci['name'] == 'codex_cli_rs' and ci['version'] == '0.177.3' and 'gateway' not in ci['name'],
+      'default clientInfo uses official codex_cli_rs identity')
+ci_ov = codex_rpc.default_client_info('override')
+check(ci_ov['name'] == 'codex_cli_rs' and ci_ov['version'] == codex_rpc.DEFAULT_CLIENT_VERSION,
+      'override runtime version falls back to official default version')
+
+p_str = openai_responses.parse({
+    'model': 'gpt-6.2-astra',
+    'input': [
+        {'role': 'user', 'content': 'Hello'},
+        {'type': 'message', 'id': 'msg_1', 'status': 'completed', 'role': 'assistant',
+         'content': [{'type': 'output_text', 'text': 'Hi', 'annotations': []}]},
+        {'type': 'function_call', 'id': 'fc_1', 'status': 'completed', 'call_id': 'c1', 'name': 'f', 'arguments': '{"b":2, "a":1}'},
+    ],
+})
+p_arr = openai_responses.parse({
+    'model': 'gpt-6.2-astra',
+    'input': [
+        {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Hello'}]},
+        {'role': 'assistant', 'content': 'Hi'},
+        {'type': 'function_call', 'call_id': 'c1', 'name': 'f', 'arguments': '{"a":1,"b":2}'},
+    ],
+})
+check(p_str['item_hashes'] == p_arr['item_hashes'],
+      'canonical item_hashes match across content shapes, volatile ids/status, and JSON key order')
 
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)
