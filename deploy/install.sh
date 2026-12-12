@@ -1607,6 +1607,50 @@ gateway_gemini_host() (
   return 0
 )
 
+# The Codex gateway of this repository (codex-gateway/) answers as the Codex ABI 2 shared-kernel
+# host instead of the in-container kin-codex-kernel when .env says VM2API_CODEX_HOST=gateway, with
+# its socket directory in VM2API_CODEX_SOCKET_DIR (mounted at /opt/vm2api/vms/run).
+codex_host_is_gateway() {
+  local setting="${VM2API_CODEX_HOST-$(env_get VM2API_CODEX_HOST)}"
+  [ "$setting" = gateway ]
+}
+
+gateway_codex_host() (
+  local directory="${VM2API_CODEX_SOCKET_DIR-$(env_get VM2API_CODEX_SOCKET_DIR)}"
+  directory="${directory:-/var/lib/codex-gateway/vm2api}"
+  # Remove any stale kin-codex-kernel binary digest stamp so vm2api adopts the gateway cleanly
+  # without attempting to recycle it across image upgrades.
+  rm -f "${directory}/codex-shared-kernel.bin" 2>/dev/null || true
+  if [ ! -S "${directory}/codex-shared-kernel.sock" ]; then
+    warn "Codex 网关未在 ${directory}/codex-shared-kernel.sock 应答；控制面继续，请修复网关后执行 cgw vm2api check"
+    return 1
+  fi
+  if [ ! -f "${directory}/codex-shared-kernel.token" ]; then
+    warn "Codex 网关缺少内部令牌文件 ${directory}/codex-shared-kernel.token；请重启 codex-gateway 后执行 cgw vm2api check"
+    return 1
+  fi
+  ok "Codex 宿主为 Codex 网关（${directory}/codex-shared-kernel.sock）"
+  if command -v cgw >/dev/null 2>&1; then
+    cgw vm2api check || warn "vm2api 与 Codex 网关的 ABI 2 约定有变化，见上方；详见 codex-gateway/README.md"
+  else
+    warn "未找到 cgw；升级后请执行 cgw vm2api check 复核"
+  fi
+  return 0
+)
+
+prepare_codex_host() (
+  local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  if [ "$NO_START" = 1 ]; then
+    info "--no-start：已跳过 Codex 网关宿主检查"
+    return 0
+  fi
+  if ! codex_host_is_gateway; then
+    return 0
+  fi
+  gateway_codex_host
+  return $?
+)
+
 prepare_gemini_host() (
   local PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   local tag="$1" mode="$2"
@@ -3271,6 +3315,7 @@ cmd_install() {
   start_stack
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
+    prepare_codex_host || warn "Codex 网关宿主未就绪；控制面继续安装，请修复后单独执行 prepare-codex"
   fi
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，安装未完成"; exit 1; }
@@ -3427,6 +3472,7 @@ cmd_upgrade() {
     source_upgrade_commit
     cmd_db_migrate "${margs[@]}"
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
+    prepare_codex_host || warn "Codex 网关宿主未就绪；控制面继续升级，请修复后单独执行 prepare-codex"
     if [ "$SYNC_WRAP" = 1 ]; then
       update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
       sync_wrap_cli || { err "槽内 wrap CLI / kernel 同步失败，升级未完成"; exit 1; }
@@ -3467,6 +3513,7 @@ cmd_upgrade() {
   start_stack
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
+    prepare_codex_host || warn "Codex 网关宿主未就绪；控制面继续升级，请修复后单独执行 prepare-codex"
   fi
   if [ "$NO_START" = 0 ] && [ "$SYNC_WRAP" = 1 ]; then
     update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
@@ -3662,7 +3709,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-codex|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -3901,6 +3948,10 @@ case "$COMMAND" in
       exit 1
     fi
     prepare_gemini_host "$(normalize_tag "$(local_version)")" "$(install_mode)" required
+    ;;
+  prepare-codex)
+    need_root
+    prepare_codex_host
     ;;
   prepare-deps) need_root; require_cmds; ok "全部宿主基础、Docker 与 PostgreSQL 客户端依赖已就绪" ;;
   check) cmd_check ;;

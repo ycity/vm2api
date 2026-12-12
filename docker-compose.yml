@@ -208,6 +208,8 @@ services:
         bind:
           create_host_path: false
       - ./vms:/opt/vm2api/vms
+      # Codex 宿主端共享内核运行目录；用本仓库的 Codex 网关作宿主时（VM2API_CODEX_HOST=gateway）指向它的目录
+      - ${VM2API_CODEX_SOCKET_DIR:-./vms/run}:/opt/vm2api/vms/run
       - ./data:/opt/vm2api/data
       - ./bin:/opt/vm2api/bin
       - ./share:/opt/vm2api/share

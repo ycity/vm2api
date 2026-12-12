@@ -534,3 +534,24 @@ jobs:
         run: antigravity-gateway/tests/run_all.sh .
       - name: installer unit tests
         run: python3 -m unittest discover -s test/deploy -p 'test_gemini_gateway_host.py' -v
+
+  codex-gateway:
+    # The Codex gateway (codex-gateway/) against this checkout's own Codex ABI 2 host client.
+    # Its tests need neither root nor a ChatGPT account.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci --ignore-scripts
+      - name: codex gateway tests, with the vm2api ABI 2 contract
+        run: codex-gateway/tests/run_all.sh .
+      - name: installer unit tests
+        run: python3 -m unittest discover -s test/deploy -p 'test_codex_gateway_host.py' -v
