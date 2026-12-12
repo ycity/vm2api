@@ -12,7 +12,11 @@ PROTOCOL_VERSION = 2
 # What `initialize` says the client is: T3 Code, down to the release version. The version is the
 # newest stable T3 Code release as of 2026-12-12 and moves forward only by hand.
 CLIENT_INFO = {'name': 't3-code', 'title': 'T3 Code', 'version': '0.1.15'}
-CLIENT_CAPABILITIES = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False}
+# As T3 Code declares them. `session.notices` and `session.compaction` say that updates of those kinds
+# are taken: the agent may then send notices and compaction updates, which are recorded and otherwise
+# left alone.
+CLIENT_CAPABILITIES = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False,
+                       'session': {'notices': {}, 'compaction': {}}}
 AGENT_NAME = 'Antigravity ACP Server'
 LINE_LIMIT = 256 * 1024 * 1024
 # A healthy agent opens a session in well under a second. One that says nothing here has been seen to

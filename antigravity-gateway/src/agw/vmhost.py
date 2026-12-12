@@ -45,9 +45,11 @@ from .common import (ADMIN_SOCK, IDENTITY_DIR, PANEL_TITLE_RE, REMOTE_SOCK, VM2A
 DEFAULTS = {'socket': str(VM2API_SOCK), 'admin': str(ADMIN_SOCK), 'remote': REMOTE_SOCK, 'identity_dir': str(IDENTITY_DIR),
             'probe_seconds': 1800,      # how often an idle environment is asked whether it is still signed in
             'usage_seconds': 1800,      # how often the official CLI may be asked for the account's usage
+            'usage_spacing': 300,       # least time between two automatic usage queries of one environment; 0: only on request
             'ttl_ms': 110000, 'busy_seconds': 20}
 TOKEN_SECONDS = 130            # the control plane keeps a target for ttl_ms and reuses its token
 BUSY_RETRY_SECONDS = 60       # a quota query refused because a turn was running is asked again after this
+USAGE_TIMEOUT = 30            # as long as `agy usage` is given, which is what T3 Code gives it
 OPERATION = re.compile(r'^[a-z][a-z-]{0,40}$')
 MODEL = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
 PROXY_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
@@ -177,13 +179,23 @@ class Host:
     def __init__(self, gateway):
         self.gateway = gateway
         self.settings = dict(DEFAULTS)
-        self.settings.update({key: value for key, value in (gateway.config.get('vm2api') or {}).items() if value})
+        self.settings.update({key: value for key, value in (gateway.config.get('vm2api') or {}).items()
+                              # An empty value leaves the default, except a spacing of 0, which is a choice.
+                              if value or (key == 'usage_spacing' and isinstance(value, (int, float))
+                                           and not isinstance(value, bool) and value == 0)})
+        spacing = self.settings['usage_spacing']
+        if not isinstance(spacing, (int, float)) or isinstance(spacing, bool) or spacing < 0:
+            self.settings['usage_spacing'] = DEFAULTS['usage_spacing']
         self.loop = asyncio.get_running_loop()
         self.lock = threading.Lock()
         self.auth = {}        # name -> {'signed_in': True | False | None, 'at': when that was learned, 'eligibility', 'reason'}
         self.reach = {}       # name -> [the daemon answers, when that was last checked]
         self.emails = {}      # name -> account name the CLI printed when it signed in
-        self.quotas = {}      # name -> {'at': when asked, 'ok': ..., 'groups': [...]} from the last usage query
+        self.quotas = {}      # name -> the official CLI's last answer about the account's usage, and when it was last asked
+        self.turns = {}       # name -> how many turns have ended on the environment
+        self.reading = {}     # name -> the future an automatic usage query completes when it is done
+        self.urge = set()     # environments whose quota is read at once: a turn there has just run out of it
+        self.refreshed = {}   # name -> when the panel last asked about the environment
         self.last = {}        # name -> the environment's last turn, as the panel shows it
         self.next_check = {}  # name -> when the background check may run again
         self.logins = {}      # attempt id -> Login
@@ -366,9 +378,11 @@ class Host:
 
     def forget(self, name):
         with self.lock:
-            for table in (self.auth, self.reach, self.emails, self.quotas, self.last, self.next_check, self.wanted):
+            for table in (self.auth, self.reach, self.emails, self.quotas, self.turns, self.last, self.next_check,
+                          self.wanted, self.refreshed):
                 table.pop(name, None)
-            self.force.discard(name)
+            for group in (self.force, self.urge):
+                group.discard(name)
             self.logins_done.pop(name, None)
             for token, (owner, _) in list(self.tokens.items()):
                 if owner == name:
@@ -593,6 +607,11 @@ class Host:
         # the control plane allows half a minute for this call.
         name = self.env(body)
         self.note(name, body)
+        if not body.get('periodic'):
+            # Asked from the panel rather than on the control plane's rounds: as after a check T3 Code
+            # makes, the account's quota is read next, unless it was read a moment ago.
+            with self.lock:
+                self.refreshed[name] = time.time()
         return self.view(name)
 
     async def op_models(self, body):
@@ -682,6 +701,10 @@ class Host:
             with self.lock:
                 self.emails[name] = login.email
         self.prove(name)
+        with self.lock:
+            # Signed in again, whether to the same account or another: what was read of the quota before
+            # says nothing about it now. T3 Code forgets it on a sign-in, and so is it read anew here.
+            self.quotas.pop(name, None)
         log('vmhost', 'environment %s: signed in' % name)
         return self.view(name)
 
@@ -724,31 +747,135 @@ class Host:
         self.gateway.refresh()
         return self.view(name)
 
+    def usage_state(self, name):
+        """What is kept about the environment's quota, and how many turns have ended on it."""
+        with self.lock:
+            return self.quotas.get(name), self.turns.get(name, 0)
+
+    @staticmethod
+    def usage_record(answer, asked, turns):
+        """One answer of the official CLI's quota command as it is kept: `at` is when what it says was
+        true, `tried` when the CLI was last asked, and `turns` how many turns had ended by then."""
+        return {'at': asked, 'tried': asked, 'turns': turns, 'ok': bool(answer.get('ok')),
+                'groups': answer.get('quota_groups') or [],
+                'message': str(answer.get('message') or 'the official CLI did not report usage')[:240]}
+
+    async def ask_usage(self, name, limit):
+        """One run of the official CLI's quota command in this environment, as its daemon answers it. The
+        daemon runs it beside no turn: with one under way it answers `busy` at once."""
+        env = self.daemon(name)
+        try:
+            answer = await self.gateway._call(env, 'usage', {}, timeout=limit)
+        except (rpc.RpcError, OSError, asyncio.TimeoutError) as failure:
+            answer = {'ok': False, 'message': str(failure)[:240]}
+        return answer if isinstance(answer, dict) else {'ok': False, 'message': 'the environment daemon gave no answer'}
+
     async def op_usage_probe(self, body):
         name = self.env(body)
         self.note(name, body)
         allowed = int(body.get('timeout_ms') or 20000) / 1000 - 3
         with self.lock:
-            quota = self.quotas.get(name)
-        if not (quota and time.time() - quota['at'] < self.settings['usage_seconds']):
+            quota, running = self.quotas.get(name), self.reading.get(name)
+        if running is not None:
+            # The background loop is asking the CLI at this very moment: that answer is this call's.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(running), max(3, allowed))
+            quota, _ = self.usage_state(name)
+        elif not (quota and time.time() - quota['tried'] < self.settings['usage_seconds']):
+            _, turns = self.usage_state(name)
             with self.lock:
-                self.quotas[name] = {'at': time.time(), 'ok': False, 'groups': [], 'message': 'the usage query is still running'}
-            try:
-                answer = await self.gateway._call(self.daemon(name), 'usage', {}, timeout=max(3, min(90, allowed)))
-            except (rpc.RpcError, OSError, asyncio.TimeoutError) as failure:
-                answer = {'ok': False, 'message': str(failure)[:240]}
-            quota = {'at': time.time(), 'ok': bool(answer.get('ok')), 'groups': answer.get('quota_groups') or [],
-                     'message': str(answer.get('message') or 'the official CLI did not report usage')[:240]}
+                self.quotas[name] = dict(self.usage_record({}, time.time(), turns), message='the usage query is still running')
+            answer = await self.ask_usage(name, max(3, min(90, allowed)))
+            quota = self.usage_record(answer, time.time(), turns)
             if answer.get('code') == 'busy':
                 # A turn was running; the next call in a minute asks again rather than in half an hour.
-                quota['at'] -= max(0, self.settings['usage_seconds'] - BUSY_RETRY_SECONDS)
+                quota['tried'] -= max(0, self.settings['usage_seconds'] - BUSY_RETRY_SECONDS)
             with self.lock:
                 self.quotas[name] = quota
         # A query that is not due is not run: the last answer stands, with its true time.
-        if not quota['ok']:
-            raise Problem(502, 'gemini_usage_probe_failed', quota['message'])
+        if not quota or not quota['ok']:
+            raise Problem(502, 'gemini_usage_probe_failed', (quota or {}).get('message') or 'the official CLI did not report usage')
         return {'ok': True, 'id': body.get('id'), 'source': 'agy_usage', 'usage_probed_at': stamp(quota['at']),
                 'quota_groups': quota['groups'], 'environment': self.view(name)}
+
+    def usage_due(self, name):
+        """Whether the background loop reads this environment's quota now. As in T3 Code the quota
+        follows use rather than the clock: it is read once when nothing is known about it, then at most
+        every `usage_spacing` seconds while turns end on the environment or after the panel asked about
+        it, and at once after a turn there ran out of it. An environment at rest is left alone, and so
+        is one known to be signed out."""
+        spacing = self.settings['usage_spacing']
+        if spacing <= 0:
+            return False
+        with self.lock:
+            quota, turns = self.quotas.get(name), self.turns.get(name, 0)
+            urged = name in self.urge
+            asked = self.refreshed.get(name, 0) > ((quota or {}).get('tried') or 0)
+            # A sign-in has ended since the CLI was last asked: what it said then was about the sign-in before.
+            signed = bool(quota) and self.logins_done.get(name, 0) > quota['tried']
+            refused = (self.auth.get(name) or {}).get('signed_in') is False
+            reached = self.reach.get(name, [False, 0])[0]
+            settled = name in self.reading or name in self.busy
+        now = time.time()
+        if (settled or refused or not reached
+                or self.gateway.pool.envs.get(name) is None or not self.idle(name)):
+            return False
+        if urged or signed:
+            return True
+        # Nothing known, or the panel has asked since the CLI was last asked.
+        if quota is None or asked:
+            return quota is None or now - quota['tried'] >= spacing
+        # A turn has ended since the CLI was last asked: what it said then no longer describes the quota.
+        return turns > quota['turns'] and now - quota['tried'] >= spacing
+
+    async def read_usage(self, name):
+        """One automatic usage query, which no call waits for. A query that fails leaves the last good
+        answer where it is, with its own time, as T3 Code keeps a published reading over a failed one."""
+        with self.lock:
+            if name in self.reading:
+                return
+            done = self.reading[name] = self.loop.create_future()
+            before = dict(self.quotas.get(name) or {})
+            urged = name in self.urge
+        started = time.time()
+        try:
+            try:
+                # One at a time with the background checks, so that no two CLI processes are started together.
+                async with self.checks:
+                    answer = await self.ask_usage(name, USAGE_TIMEOUT)
+            except Problem as failure:
+                answer = {'ok': False, 'message': str(failure)[:240]}
+            _, turns = self.usage_state(name)
+            asked = time.time()
+            if answer.get('ok'):
+                quota = self.usage_record(answer, asked, turns)
+            else:
+                quota = dict(before, tried=asked, turns=turns)
+                if not before.get('ok'):
+                    quota.update(self.usage_record(answer, asked, turns))
+            if answer.get('code') == 'busy':
+                # A turn was still open; the last answer stands and this comes round again in a minute.
+                quota['tried'] -= max(0, self.settings['usage_spacing'] - BUSY_RETRY_SECONDS)
+            kept = bool(self.entries().get(name))
+            with self.lock:
+                self.reading.pop(name, None)
+                self.urge.discard(name)
+                # A sign-in that ended while the CLI was asked makes the answer one of the sign-in before it,
+                # and an environment removed meanwhile is kept nothing of.
+                if kept and self.logins_done.get(name, 0) <= started:
+                    self.quotas[name] = quota
+                done.set_result(quota)
+            if answer.get('ok'):
+                log('vmhost', 'usage of %s read by the background loop%s: %d group(s)' % (
+                    name, ' after a turn ran out of quota' if urged else '', len(quota['groups'])))
+            else:
+                log('vmhost', 'usage of %s: the background loop was not told (%s)' % (name, quota['message'][:120]))
+        except BaseException:
+            with self.lock:
+                self.reading.pop(name, None)
+                if not done.done():
+                    done.set_result(None)
+            raise
 
     async def op_daemon_status(self, body):
         return {'available': True, 'runtime': 'antigravity-gateway', 'version': VERSION,
@@ -833,6 +960,7 @@ class Host:
         with self.lock:
             self.runs.pop(next((key for key, run in self.runs.items() if run is future), ''), None)
             last = dict(self.last.get(name) or {})
+            self.turns[name] = self.turns.get(name, 0) + 1
         try:
             future.result()
         except futures.CancelledError:
@@ -840,6 +968,11 @@ class Host:
         except ApiError as problem:
             state, code = 'failed', told(problem)[1]
             self.blame(name, problem)
+            if problem.kind == 'quota_exhausted':
+                # The account ran out of its quota in this turn: T3 Code reads the quota again right
+                # after that, whatever was read before.
+                with self.lock:
+                    self.urge.add(name)
         except Exception as failure:
             state, code = 'failed', 'gemini_inference_failed'
             log('vmhost', 'a turn on %s: %s: %s' % (name, type(failure).__name__, failure))
@@ -925,6 +1058,10 @@ class Host:
                     self.busy.add(name)
                     self.force.discard(name)
                     asyncio.create_task(examine(name, env, forced))
+                # The quota of an environment is read when its use calls for it, never on a round of its own.
+                for name in names:
+                    if self.usage_due(name):
+                        asyncio.create_task(self.read_usage(name))
                 for attempt, login in list(self.logins.items()):
                     if login.task.done():
                         self.logins.pop(attempt, None)

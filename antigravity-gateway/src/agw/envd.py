@@ -31,8 +31,9 @@ LOGIN_URL = re.compile(r'https://accounts\.google\.com/\S+')
 LOGGED_IN = re.compile(r'Logged in as (\S+)')
 AUTH_TIMEOUT = 45
 USAGE_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$')
-# The CLI's quota command (print mode) keeps what it writes under these names of the profile's data
-# directory: one conversation of its own per run. The agent processes write conversations there too.
+USAGE_MIN_VERSION = (1, 5, 22)    # the first release with `agy usage`, the command T3 Code runs
+# The CLI's quota command keeps what it writes under these names of the profile's data directory: one
+# conversation of its own per run. The agent processes write conversations there too.
 USAGE_LITTER = ('conversations', 'brain', 'implicit', 'log')
 # A run that has been asked to stop normally frees its worker within a second or two. A request that
 # arrives meanwhile waits that long for the worker instead of starting another agent process, because
@@ -61,6 +62,13 @@ EXIT_PROBE = ("import http.client, re\n"
 def _why(problem):
     """A short reason for any exception that reaches a probe result."""
     return getattr(problem, 'strerror', None) or type(problem).__name__
+
+
+def _at_least(version, wanted):
+    """Whether a version such as `1.5.28` is `wanted` or newer. One that does not read as three
+    numbers is taken to be old, so that a command it may not have is not tried."""
+    found = re.match(r'(\d+)\.(\d+)\.(\d+)', str(version or ''))
+    return bool(found) and tuple(int(part) for part in found.groups()) >= wanted
 
 
 def _json_object(text):
@@ -258,9 +266,12 @@ class Daemon:
         return [self.runtime['path'], 'acp', '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp', *extra]
 
     def usage_argv(self):
-        """The CLI's own `/usage`, as its print mode answers it in JSON. It takes no flag for the profile:
-        it always keeps its state in `antigravity-cli`, which `_link_profile` made the same as the
-        `antigravity-acp` the agent processes were signed in under."""
+        """`agy usage --json`: the CLI's own quota command since 1.5.22, and what T3 Code runs. It takes
+        no flag for the profile: it always keeps its state in `antigravity-cli`, which `_link_profile`
+        made the same as the `antigravity-acp` the agent processes were signed in under. A runtime older
+        than that has no such command and is asked in print mode, which answers the same JSON."""
+        if _at_least((self.runtime or {}).get('version'), USAGE_MIN_VERSION):
+            return [self.runtime['path'], 'usage', '--json']
         return [self.runtime['path'], '-p', '/usage', '--output-format', 'json', '--print-timeout', '12s']
 
     def _link_profile(self):
@@ -722,7 +733,7 @@ class Daemon:
         session, workspace, entry = None, None, None
         blocks = params['blocks']
         recycle, kept, outcome, clock, stages = False, False, 'answered', time.monotonic(), []
-        seen = []
+        seen, noticed = [], []
 
         def stage(name):
             stages.append('%s %.1fs' % (name, time.monotonic() - clock))
@@ -736,6 +747,14 @@ class Daemon:
             if not seen:
                 seen.append(True)
                 stage('first update')
+            if isinstance(update, dict) and update.get('sessionUpdate') == 'notice':
+                # The client says it takes notices, so the agent sends them: its own word on the state of
+                # the session, never part of the answer. The heading is kept for the run's line in the
+                # journal, shortened and scrubbed; compaction updates need no record.
+                heading = update.get('title') or update.get('content') or ''
+                if isinstance(heading, str) and heading.strip():
+                    noticed.append('%s: %s' % (update.get('severity') or update.get('subtype') or 'notice',
+                                               acp.scrub(heading, 120)))
             send({'type': 'update', 'update': update})
 
         try:
@@ -838,9 +857,11 @@ class Daemon:
             if not recycle and worker.usable:
                 await self._drain_pending_closes(worker)
             self.release(worker, recycle=recycle)
-            # One line per run: where its time went, never what was said.
-            log('envd', 'run %s on worker %d: %s%s (%s)' % (
-                run_id, worker.number, outcome, ', worker replaced' if recycle else '', ', '.join(stages) or 'nothing staged'))
+            # One line per run: where its time went and what the agent noted about the session, never
+            # what was said.
+            log('envd', 'run %s on worker %d: %s%s (%s)%s' % (
+                run_id, worker.number, outcome, ', worker replaced' if recycle else '',
+                ', '.join(stages) or 'nothing staged', '; notices: ' + ' | '.join(noticed[:6]) if noticed else ''))
 
     async def op_cancel(self, params, send):
         entry = self.runs.get(params.get('run_id'))

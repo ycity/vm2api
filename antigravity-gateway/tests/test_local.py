@@ -32,14 +32,18 @@ async def test_plain():
     agent = await client(heard.append)
     await agent.start(timeout=20)
     check('start: agent name', agent.agent_info.get('name') == acp.AGENT_NAME, agent.agent_info)
-    # The reply can be read before the stderr line that echoes what the handshake carried.
+    # The reply can be read before the stderr lines that echo what the handshake carried.
     for _ in range(100):
-        if any(line.startswith('fake agent: initialize client ') for line in heard):
+        if any(line.startswith('fake agent: initialize capabilities ') for line in heard):
             break
         await asyncio.sleep(0.02)
     said = [json.loads(line.split('initialize client ', 1)[1]) for line in heard if line.startswith('fake agent: initialize client ')]
     check('start: client identity on the wire', said == [acp.CLIENT_INFO] == [
         {'name': 't3-code', 'title': 'T3 Code', 'version': '0.1.15'}], heard)
+    offered = [json.loads(line.split('initialize capabilities ', 1)[1]) for line in heard
+               if line.startswith('fake agent: initialize capabilities ')]
+    check('start: capabilities on the wire, as T3 Code declares them', offered == [acp.CLIENT_CAPABILITIES] == [
+        {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False, 'session': {'notices': {}, 'compaction': {}}}], heard)
     check('start: system prompt append advertised', agent.supports_system_prompt_append())
     shaped = acp.AcpClient.__new__(acp.AcpClient)
     shaped.agent_capabilities = {'_meta': {'antigravity': {'systemPrompt': {'append': True}}}}

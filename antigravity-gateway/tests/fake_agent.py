@@ -6,6 +6,8 @@ ASK      send a permission request and echo the client's answer back as a text c
 SLOW     stream text for several seconds from a thread; stop at once when session/cancel arrives,
          unless the prompt also says STUBBORN, in which case the cancel is ignored
 COUNTED  state the turn's token counts with the result of the turn
+NOTICE   send a session notice and compaction updates first, as an agent does to a client that said
+         it takes them, then answer
 
 With FAKE_REPLY_FILE set, the file's content is the answer. A file starting with HANG, AUTH_FAIL, QUOTA_FAIL,
 PARTIAL_AUTH, PARTIAL_FAIL (text first, then an error) or TOOLUSE stands for an environment that does not
@@ -40,6 +42,16 @@ def stated_usage(text):
     return {'usage': {'inputTokens': 321, 'outputTokens': 12, 'thoughtTokens': 5, 'cachedReadTokens': 7, 'totalTokens': 333}}
 
 
+def noted(session_id):
+    """What an agent sends a client that said it takes notices and compaction updates."""
+    update(session_id, {'sessionUpdate': 'notice', 'severity': 'warning', 'title': 'Context low',
+                       'description': 'The remaining context window is below 10%.'})
+    update(session_id, {'sessionUpdate': 'compaction_update', 'compactionId': 'c1', 'status': 'in_progress'})
+    update(session_id, {'sessionUpdate': 'compaction_summary_chunk', 'compactionId': 'c1',
+                        'content': {'type': 'text', 'text': 'Earlier in this session:'}})
+    update(session_id, {'sessionUpdate': 'compaction_update', 'compactionId': 'c1', 'status': 'complete'})
+
+
 def stream(session_id, rid, stop):
     """A long answer, a chunk at a time, until it is done or cancelled."""
     for index in range(400):
@@ -60,6 +72,7 @@ for line in sys.stdin:
     params = message.get('params') or {}
     if method == 'initialize':
         sys.stderr.write('fake agent: initialize client ' + json.dumps(params.get('clientInfo'), sort_keys=True) + '\n')
+        sys.stderr.write('fake agent: initialize capabilities ' + json.dumps(params.get('clientCapabilities'), sort_keys=True) + '\n')
         sys.stderr.flush()
         send({'jsonrpc': '2.0', 'id': rid, 'result': {
             'protocolVersion': 2, 'agentInfo': {'name': 'Antigravity ACP Server', 'version': '0.0.0-fake'},
@@ -132,6 +145,9 @@ for line in sys.stdin:
                     'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'Reading file', 'kind': 'read', 'status': 'pending'}}})
                 pending[session_id] = rid
                 continue
+            if reply.startswith('NOTICE'):
+                noted(session_id)
+                reply = reply[len('NOTICE'):].lstrip('\n')
             for index in range(0, len(reply), 9):
                 update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply[index:index + 9]}})
             update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 120, 'outputTokens': 34}})
@@ -149,6 +165,8 @@ for line in sys.stdin:
             update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ANSWER=' + json.dumps(answer.get('result'))}})
             send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
             continue
+        if 'NOTICE' in text:
+            noted(session_id)
         for index in range(3):
             update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'thinking %d' % index}})
             update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'chunk%d ' % index}})
