@@ -411,10 +411,10 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 3})
     check('concurrency-set: kept and shown', status == 200 and body['max_concurrency'] == 3
           and helper.calls[-1]['max_workers'] == 3 and read_registry()['envs']['alpha']['max_workers'] == 3, body)
-    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 20})
-    check('concurrency-set: up to 32 is accepted', status == 200 and body['max_concurrency'] == 20
-          and helper.calls[-1]['max_workers'] == 20 and read_registry()['envs']['alpha']['max_workers'] == 20, body)
-    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 33})
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 128})
+    check('concurrency-set: up to 128 is accepted', status == 200 and body['max_concurrency'] == 128
+          and helper.calls[-1]['max_workers'] == 128 and read_registry()['envs']['alpha']['max_workers'] == 128, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 129})
     check('concurrency-set: above what an environment takes here is refused', status == 400 and body['code'] == 'gemini_invalid_request', body)
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 2})
     check('concurrency-set: back to two', status == 200 and body['max_concurrency'] == 2)
@@ -903,7 +903,7 @@ def helper_tests(root):
     check('helper: an environment that does not exist is refused', answer['ok'] is False, answer)
     answer = hostadmin.handle({'op': 'workers', 'name': 'alpha', 'max_workers': 4, 'restart': True}, envs)
     check('helper: the number of workers is passed on', answer['ok'] and envs.calls[-1] == ('workers', 'alpha', 4, True), answer)
-    answer = hostadmin.handle({'op': 'workers', 'name': 'alpha', 'max_workers': 99}, envs)
+    answer = hostadmin.handle({'op': 'workers', 'name': 'alpha', 'max_workers': 129}, envs)
     check('helper: ... within what an environment takes', answer['ok'] is False and envs.calls[-1][2] == 4, answer)
     answer = hostadmin.handle({'op': 'record', 'name': 'alpha', 'proxy_id': 'px-9', 'email': 'someone@example.com', 'telemetry': False,
                                'signed_in_at': '2026-12-11T00:00:00Z', 'identity': {'computer_profile': {'a': 1}}}, envs)
