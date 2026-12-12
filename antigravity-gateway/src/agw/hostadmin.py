@@ -83,8 +83,8 @@ def run(op, request, env):
         return {'name': name}
     if op == 'workers':
         limit = request.get('max_workers')
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 8:
-            raise ValueError('max_workers must be a whole number from 1 to 8')
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 32:
+            raise ValueError('max_workers must be a whole number from 1 to 32')
         env.set_workers(name, limit, restart=bool(request.get('restart')))
         return {'name': name, 'max_workers': limit}
     if op == 'record':
