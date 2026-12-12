@@ -349,8 +349,18 @@ async def test_stateful_sessions():
         finally:
             envd.MAX_CACHED_SESSIONS = old_max
 
-        # 6) Timeout on reused session discards it and replaces the worker.
-        keep_id = next(iter(state.workers[0].sessions))
+        # 6) _reap() closes expired sessions and removes their workspaces while keeping fresh ones.
+        sids = list(state.workers[0].sessions)
+        expired_id, fresh_id = sids[0], sids[1]
+        expired_ws = state.workers[0].sessions[expired_id].workspace
+        state.workers[0].sessions[expired_id].last_used -= envd.SESSION_IDLE_SECONDS + 10
+        await state._reap()
+        check('session: _reap closes expired session and keeps fresh one',
+              expired_id not in state.workers[0].sessions and not expired_ws.exists()
+              and fresh_id in state.workers[0].sessions, list(state.workers[0].sessions))
+
+        # 7) Timeout on reused session discards it and replaces the worker.
+        keep_id = fresh_id
         keep_ws = state.workers[0].sessions[keep_id].workspace
         try:
             await state.op_run({'blocks': [{'type': 'text', 'text': 'HANG'}], 'run_id': 's_hang',

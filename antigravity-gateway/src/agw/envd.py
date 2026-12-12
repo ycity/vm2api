@@ -41,8 +41,9 @@ WIND_DOWN_WAIT = 15
 # How long an agent that was asked to stop gets before its worker is taken away, so that one that
 # ignores the cancel cannot hold a worker until the request's own deadline.
 CANCEL_GRACE = 20
-SESSION_IDLE_SECONDS = 600
+SESSION_IDLE_SECONDS = 24 * 3600
 MAX_CACHED_SESSIONS = 16
+MEI_STALE_SECONDS = 1200
 PROBE_HOST = 'www.google.com'
 HTTPS_PROBE = ("import http.client\n"
                "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=30)\n"
@@ -217,6 +218,8 @@ class Daemon:
         self.tmp = env_tmp(name)
         self.work = env_work(name)
         self.max_workers = max(1, min(16, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
+        self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
+        self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
         self.workers = []
         self.next_number = 0
         self.changed = asyncio.Event()
@@ -472,15 +475,17 @@ class Daemon:
 
     async def _reap(self):
         now_mono = time.monotonic()
+        worker_idle = getattr(self, 'worker_idle_seconds', WORKER_IDLE_SECONDS)
+        session_idle = getattr(self, 'session_idle_seconds', SESSION_IDLE_SECONDS)
         for worker in list(self.workers):
             if not (worker.usable and not (worker.busy or worker.starting)):
                 continue
-            if now_mono - worker.idle_since > WORKER_IDLE_SECONDS:
-                log('envd', 'worker %d has been idle for %d minutes, stopping it' % (worker.number, WORKER_IDLE_SECONDS // 60))
+            if now_mono - worker.idle_since > worker_idle:
+                log('envd', 'worker %d has been idle for %d minutes, stopping it' % (worker.number, worker_idle // 60))
                 await self._retire(worker)
                 continue
             expired = [sid for sid, entry in worker.sessions.items()
-                       if sid in worker.pending_close or now_mono - entry.last_used > SESSION_IDLE_SECONDS]
+                       if sid in worker.pending_close or now_mono - entry.last_used > session_idle]
             if expired:
                 worker.busy = True
                 try:
@@ -492,10 +497,12 @@ class Daemon:
                 finally:
                     worker.busy = False
                     self.changed.set()
-        cutoff = time.time() - 2 * WORKER_IDLE_SECONDS
-        for path in self.tmp.iterdir():
-            if path.is_dir() and path.name.startswith('_MEI') and path.stat().st_mtime < cutoff:
-                shutil.rmtree(path, ignore_errors=True)
+        cutoff = time.time() - MEI_STALE_SECONDS
+        tmp = getattr(self, 'tmp', None)
+        if tmp is not None and tmp.is_dir():
+            for path in tmp.iterdir():
+                if path.is_dir() and path.name.startswith('_MEI') and path.stat().st_mtime < cutoff:
+                    shutil.rmtree(path, ignore_errors=True)
 
     async def _auth_state(self):
         worker = await self.acquire()

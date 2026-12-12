@@ -31,7 +31,7 @@ CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
 # reusing an open ACP session keeps per-turn prompts to only the newly appended messages.
 PROMPT_LIMIT = 191588
 CONTEXT_LIMIT = 4 * 1024 * 1024
-SESSION_TTL = 600
+SESSION_TTL = 24 * 3600
 MAX_GW_SESSIONS = 32
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
