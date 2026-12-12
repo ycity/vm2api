@@ -32,9 +32,10 @@ ZERO_CAPS = '0000000000000000'
 CAP_FIELDS = ('CapEff:', 'CapPrm:', 'CapAmb:', 'CapInh:')
 
 REAP_INTERVAL = 30
-THREAD_IDLE_SECONDS = 600
-MAX_CACHED_THREADS = 16
+THREAD_IDLE_SECONDS = 3600
+MAX_CACHED_THREADS = 64
 TOOL_BATCH_MS = max(10, int(os.environ.get('CGW_TOOL_BATCH_MS', '60')))
+TOOL_USAGE_GRACE_MS = max(0, int(os.environ.get('CGW_TOOL_USAGE_GRACE_MS', '250')))
 LOGIN_TIMEOUT = 15 * 60
 
 DISABLED_BUILTIN_FEATURES = {
@@ -225,6 +226,7 @@ class ActiveTurn:
         self.tool_calls = []
         self.parked = {}
         self._tool_timer = None
+        self._awaiting_tool_usage = False
         self.usage = None
         self.text_parts = []
         self.reasoning_parts = []
@@ -236,10 +238,34 @@ class ActiveTurn:
     def schedule_tool_flush(self):
         if self._tool_timer is not None:
             self._tool_timer.cancel()
-        self._tool_timer = self.loop.call_later(TOOL_BATCH_MS / 1000.0, self._flush_tools)
+        self._awaiting_tool_usage = False
+        self._tool_timer = self.loop.call_later(TOOL_BATCH_MS / 1000.0, self._on_tool_batch_timer)
+
+    def _on_tool_batch_timer(self):
+        self._tool_timer = None
+        if self.done.done() or not self.tool_calls:
+            return
+        if self.usage is None and TOOL_USAGE_GRACE_MS > 0:
+            self._awaiting_tool_usage = True
+            self._tool_timer = self.loop.call_later(TOOL_USAGE_GRACE_MS / 1000.0, self._flush_tools)
+            return
+        self._flush_tools()
+
+    def note_usage(self, usage):
+        if not usage:
+            return
+        self.usage = usage
+        self.emit({'type': 'usage', 'usage': usage})
+        if self._awaiting_tool_usage and self.tool_calls and not self.done.done():
+            self._awaiting_tool_usage = False
+            if self._tool_timer is not None:
+                self._tool_timer.cancel()
+                self._tool_timer = None
+            self._flush_tools()
 
     def _flush_tools(self):
         self._tool_timer = None
+        self._awaiting_tool_usage = False
         if not self.done.done() and self.tool_calls:
             self.done.set_result({
                 'stop_reason': 'tool_use',
@@ -304,12 +330,14 @@ class Worker:
         self.starting = True
         try:
             cmd = codex_rpc.build_command(runtime.binary())
+            client_info = codex_rpc.default_client_info((self.daemon.runtime_info or {}).get('version'))
             client = codex_rpc.CodexClient(
                 cmd,
                 self.daemon.child_env(),
                 self.daemon.work,
                 on_notification=self._on_notification,
                 on_request=self._on_request,
+                client_info=client_info,
             )
             await client.start(timeout=WORKER_START_TIMEOUT)
             self.client = client
@@ -373,8 +401,11 @@ class Worker:
         elif method == 'thread/tokenUsage/updated':
             usage = _extract_usage(params.get('tokenUsage'))
             if usage:
-                turn.usage = usage
-                turn.emit({'type': 'usage', 'usage': usage})
+                turn.note_usage(usage)
+        elif method == 'rawResponse/completed':
+            usage = _extract_usage(params.get('usage'))
+            if usage:
+                turn.note_usage(usage)
         elif method == 'error':
             will_retry = bool(params.get('willRetry'))
             err_info = _classify_turn_error(params.get('error'))
@@ -518,6 +549,7 @@ class Daemon:
             'no_proxy': '127.0.0.1,localhost',
             'NO_COLOR': '1',
             'TERM': 'xterm-256color',
+            'TERM_PROGRAM': 'xterm-256color',
             'PYTHONUNBUFFERED': '1',
         }
 
@@ -620,11 +652,15 @@ class Daemon:
         item_hashes = params.get('item_hashes') or []
         timeout = max(10, int(params.get('timeout') or 600))
 
+        canon_tools = sorted(
+            dynamic_tools,
+            key=lambda t: (str(t.get('name') or ''), str(t.get('type') or '')) if isinstance(t, dict) else ('', ''),
+        )
         cfg_hash = hashlib.sha256(json.dumps({
             'model': model,
             'base_instructions': base_instructions,
             'developer_instructions': developer_instructions,
-            'dynamic_tools': dynamic_tools,
+            'dynamic_tools': canon_tools,
             'web_search': web_search_mode,
         }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
 

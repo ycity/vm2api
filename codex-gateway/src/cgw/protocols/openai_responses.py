@@ -181,7 +181,24 @@ def _output_to_dynamic_content(output):
     return [{'type': 'inputText', 'text': json.dumps(output if output is not None else '', ensure_ascii=False)}]
 
 
+def _canonical_json_str(raw):
+    if isinstance(raw, str):
+        s = raw.strip()
+        try:
+            return json.dumps(json.loads(s), sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+        except ValueError:
+            return s
+    return json.dumps(raw if raw is not None else {}, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
 def _item_hash(item):
+    """Hash a conversation item canonically so volatile transport fields (id/status/annotations,
+    string vs content-part list, or JSON key order in tool arguments) do not break warm prefix reuse."""
+    sanitized = _sanitize_history_item(item) if isinstance(item, dict) else None
+    if sanitized is not None:
+        if sanitized.get('type') == 'function_call':
+            sanitized = dict(sanitized, arguments=_canonical_json_str(sanitized.get('arguments')))
+        return hashlib.blake2b(json.dumps(sanitized, sort_keys=True, ensure_ascii=False).encode('utf-8'), digest_size=12).hexdigest()
     return hashlib.blake2b(json.dumps(item, sort_keys=True, ensure_ascii=False).encode('utf-8'), digest_size=12).hexdigest()
 
 
