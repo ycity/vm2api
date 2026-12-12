@@ -36,7 +36,36 @@ THREAD_IDLE_SECONDS = 3600
 MAX_CACHED_THREADS = 64
 TOOL_BATCH_MS = max(10, int(os.environ.get('CGW_TOOL_BATCH_MS', '60')))
 TOOL_USAGE_GRACE_MS = max(0, int(os.environ.get('CGW_TOOL_USAGE_GRACE_MS', '250')))
+PRESERVE_OFFICIAL_BASE = os.environ.get('CGW_PRESERVE_OFFICIAL_BASE', '1').strip().lower() not in ('0', 'false', 'no', 'off')
 LOGIN_TIMEOUT = 15 * 60
+
+
+def _looks_like_official_codex_base(text):
+    head = str(text or '').strip()[:600].lower()
+    if not head:
+        return False
+    return (
+        'you are codex' in head
+        or 'running in the codex cli' in head
+        or 'codex cli, a terminal-based coding' in head
+    )
+
+
+def resolve_thread_instructions(base_instructions, developer_instructions, preserve_official=None):
+    """Preserve official Codex built-in `model.base_instructions` for non-Codex clients.
+
+    If a client already supplies official Codex base instructions, pass them through as
+    `baseInstructions` to avoid duplicating ~5K tokens. Otherwise omit `baseInstructions` so the
+    official CLI emits its authentic built-in prompt and place the client's system prompt in
+    `developerInstructions` (the standard Codex role for project/user instructions)."""
+    base = str(base_instructions or '').strip() or None
+    dev = str(developer_instructions or '').strip() or None
+    if preserve_official is None:
+        preserve_official = PRESERVE_OFFICIAL_BASE
+    if not base or not preserve_official or _looks_like_official_codex_base(base):
+        return base, dev
+    combined_dev = (base + '\n\n' + dev) if dev else base
+    return None, combined_dev
 
 DISABLED_BUILTIN_FEATURES = {
     'shell_tool': False,
@@ -204,9 +233,10 @@ def _transcript_fallback(history_items):
 
 
 class CachedThread:
-    def __init__(self, thread_id, config_hash):
+    def __init__(self, thread_id, config_hash, developer_instructions=None):
         self.thread_id = thread_id
         self.config_hash = config_hash
+        self.developer_instructions = developer_instructions or ''
         self.committed_hashes = []
         self.parked_calls = {}   # call_id -> {'req_id': ..., 'tool': ..., 'namespace': ..., 'turn_id': ...}
         self.active_turn_id = None
@@ -509,10 +539,10 @@ class Daemon:
                  http_port=RELAY_HTTP_PORT, socks_port=RELAY_SOCKS_PORT, test_mode=False):
         self.name = name
         self.test_mode = bool(test_mode or os.environ.get('CGW_TEST_MODE') == '1')
-        self.home = Path(home_dir) if home_dir else env_home(name)
+        self.home = Path(home_dir) if home_dir else Path(os.environ.get('CGW_HOME_DIR') or env_home(name))
         self.codex_dir = self.home / '.codex'
         self.tmp = Path(tmp_dir) if tmp_dir else env_tmp(name)
-        self.work = Path(work_dir) if work_dir else env_work(name)
+        self.work = Path(work_dir) if work_dir else Path(os.environ.get('CGW_WORKSPACE_DIR') or env_work(name))
         self.sock_path = Path(sock_path) if sock_path else env_sock(name)
         self.egress_path = Path(egress_path) if egress_path else egress_sock(name)
         self.http_port = int(http_port)
@@ -534,7 +564,7 @@ class Daemon:
     def child_env(self):
         proxy_http = 'http://127.0.0.1:%d' % self.http_port
         proxy_socks = 'socks5h://127.0.0.1:%d' % self.socks_port
-        return {
+        env = {
             'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             'HOME': str(self.home),
             'CODEX_HOME': str(self.codex_dir),
@@ -552,6 +582,10 @@ class Daemon:
             'TERM_PROGRAM': 'xterm-256color',
             'PYTHONUNBUFFERED': '1',
         }
+        tz = str(os.environ.get('TZ') or '').strip()
+        if tz:
+            env['TZ'] = tz
+        return env
 
     async def _acquire_worker(self, session_key=None, timeout=120):
         deadline = time.monotonic() + max(5, timeout)
@@ -638,8 +672,10 @@ class Daemon:
         run_id = str(params.get('run_id') or ('run_' + uuid.uuid4().hex[:12]))
         session_key = params.get('session_key')
         model = params.get('model') or None
-        base_instructions = params.get('base_instructions') or None
-        developer_instructions = params.get('developer_instructions') or None
+        base_instructions, developer_instructions = resolve_thread_instructions(
+            params.get('base_instructions'),
+            params.get('developer_instructions'),
+        )
         dynamic_tools = params.get('dynamic_tools') or []
         web_search_mode = params.get('web_search') or 'disabled'
         effort = params.get('effort') or None
@@ -656,13 +692,16 @@ class Daemon:
             dynamic_tools,
             key=lambda t: (str(t.get('name') or ''), str(t.get('type') or '')) if isinstance(t, dict) else ('', ''),
         )
+        # Keep structural thread config in cfg_hash; track developer_instructions separately so
+        # minor per-turn updates (e.g. dynamic timestamps or appended reminders) can be injected
+        # onto the live warm thread without busting prompt cache!
         cfg_hash = hashlib.sha256(json.dumps({
             'model': model,
             'base_instructions': base_instructions,
-            'developer_instructions': developer_instructions,
             'dynamic_tools': canon_tools,
             'web_search': web_search_mode,
         }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+        eff_dev = developer_instructions or ''
 
         worker = await self._acquire_worker(session_key=session_key, timeout=min(120, timeout))
         self.stats['runs'] += 1
@@ -706,35 +745,68 @@ class Daemon:
             # Path B: Warm stateful follow-up turn on an existing thread!
             if mode == 'cold' and cached is not None and not cached.parked_calls and cached.config_hash == cfg_hash:
                 prev_len = len(cached.committed_hashes)
+                dev_changed = (eff_dev != cached.developer_instructions)
+                dev_injectable = (
+                    not dev_changed
+                    or (eff_dev and cached.developer_instructions and eff_dev.startswith(cached.developer_instructions))
+                    or (eff_dev and len(eff_dev) <= 4096)
+                )
                 if (prev_len > 0 and len(item_hashes) > prev_len
                         and item_hashes[:prev_len] == cached.committed_hashes
-                        and user_inputs and not params.get('force_cold')):
-                    mode = 'warm_followup'
-                    turn = ActiveTurn(run_id, cached.thread_id, emit, loop)
-                    worker.active_turn = turn
-                    self.active_runs[run_id] = (worker, turn)
-                    emit({'type': 'started', 'mode': mode, 'worker': worker.number,
-                          'thread_id': cached.thread_id, 'model': model})
-                    turn_params = {
-                        'threadId': cached.thread_id,
-                        'input': user_inputs,
-                        'approvalPolicy': 'never',
-                    }
-                    if model:
-                        turn_params['model'] = model
-                    if effort:
-                        turn_params['effort'] = effort
-                    if summary:
-                        turn_params['summary'] = summary
-                    if service_tier:
-                        turn_params['serviceTier'] = service_tier
-                    if output_schema is not None:
-                        turn_params['outputSchema'] = output_schema
-                    started = await client.turn_start(turn_params, timeout=30)
-                    if isinstance(started, dict) and isinstance(started.get('turn'), dict):
-                        turn.turn_id = started['turn'].get('id')
-                    turn.upstream_sent = True
-                    result = await asyncio.wait_for(turn.done, timeout)
+                        and user_inputs and dev_injectable and not params.get('force_cold')):
+                    # Collect any incremental developer updates or mid-conversation developer items
+                    # (e.g. <system-reminder>) that appeared after the last committed prefix.
+                    warm_inject = []
+                    if dev_changed and eff_dev:
+                        if cached.developer_instructions and eff_dev.startswith(cached.developer_instructions):
+                            delta_dev = eff_dev[len(cached.developer_instructions):].strip()
+                        else:
+                            delta_dev = eff_dev
+                        if delta_dev:
+                            warm_inject.append({
+                                'type': 'message',
+                                'role': 'developer',
+                                'content': [{'type': 'input_text', 'text': delta_dev}],
+                            })
+                    for it in history_items[prev_len:]:
+                        if isinstance(it, dict) and it.get('type') == 'message' and it.get('role') == 'developer':
+                            warm_inject.append(it)
+                    inject_ok = True
+                    if warm_inject:
+                        try:
+                            await client.thread_inject_items(cached.thread_id, warm_inject, timeout=30)
+                        except codex_rpc.CodexRpcError as err:
+                            log('envd', 'warm thread/inject_items failed (%s), falling back to cold thread' % err.message[:120])
+                            inject_ok = False
+                    if inject_ok:
+                        if dev_changed:
+                            cached.developer_instructions = eff_dev
+                        mode = 'warm_followup'
+                        turn = ActiveTurn(run_id, cached.thread_id, emit, loop)
+                        worker.active_turn = turn
+                        self.active_runs[run_id] = (worker, turn)
+                        emit({'type': 'started', 'mode': mode, 'worker': worker.number,
+                              'thread_id': cached.thread_id, 'model': model})
+                        turn_params = {
+                            'threadId': cached.thread_id,
+                            'input': user_inputs,
+                            'approvalPolicy': 'never',
+                        }
+                        if model:
+                            turn_params['model'] = model
+                        if effort:
+                            turn_params['effort'] = effort
+                        if summary:
+                            turn_params['summary'] = summary
+                        if service_tier:
+                            turn_params['serviceTier'] = service_tier
+                        if output_schema is not None:
+                            turn_params['outputSchema'] = output_schema
+                        started = await client.turn_start(turn_params, timeout=30)
+                        if isinstance(started, dict) and isinstance(started.get('turn'), dict):
+                            turn.turn_id = started['turn'].get('id')
+                        turn.upstream_sent = True
+                        result = await asyncio.wait_for(turn.done, timeout)
 
             # Path C: Cold ephemeral thread (with thread/inject_items + transcript fallback for prior history).
             if mode == 'cold':
@@ -778,7 +850,7 @@ class Daemon:
                         if not thread_id:
                             raise rpc.RpcError('codex_protocol_error', 'thread/start fallback returned no thread id')
 
-                cached = CachedThread(thread_id, cfg_hash)
+                cached = CachedThread(thread_id, cfg_hash, developer_instructions=eff_dev)
                 turn = ActiveTurn(run_id, thread_id, emit, loop)
                 worker.active_turn = turn
                 self.active_runs[run_id] = (worker, turn)
@@ -915,7 +987,7 @@ class Daemon:
             "import http.client\n"
             "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=25)\n"
             "c.set_tunnel('chatgpt.com', 443)\n"
-            "c.request('HEAD', '/', headers={'User-Agent': 'codex-gateway-probe'})\n"
+            "c.request('HEAD', '/', headers={'User-Agent': 'curl/8.5.0'})\n"
             "r = c.getresponse()\n"
             "print(r.status)\n" % self.http_port
         )
@@ -964,6 +1036,8 @@ class Daemon:
             out = {
                 'name': self.name,
                 'hostname': self.hostname,
+                'workspace': str(self.work),
+                'timezone': os.environ.get('TZ') or 'Etc/UTC',
                 'pid': os.getpid(),
                 'uptime': int(time.time() - self.started),
                 'runtime': self.runtime_info,

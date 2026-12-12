@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.environ.get('CGW_SRC') or str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cgw import codex_rpc, egress, envd, runtime, vmhost
+from cgw import codex_rpc, egress, envd, envs, runtime, vmhost
 from cgw.protocols import anthropic, openai_chat, openai_responses
 
 passed = 0
@@ -181,6 +181,38 @@ p_arr = openai_responses.parse({
 })
 check(p_str['item_hashes'] == p_arr['item_hashes'],
       'canonical item_hashes match across content shapes, volatile ids/status, and JSON key order')
+
+# 9. Layer-3 hardening: official baseInstructions preservation & timezone validation
+b_ext, d_ext = envd.resolve_thread_instructions('You are a helpful travel assistant.', 'Be brief.', preserve_official=True)
+check(b_ext is None and d_ext == 'You are a helpful travel assistant.\n\nBe brief.',
+      'non-Codex system prompt routes to developerInstructions so official base_instructions stays intact')
+codex_sys = 'You are Codex, an agent based on GPT-6. You and the user share a workspace.'
+b_off, d_off = envd.resolve_thread_instructions(codex_sys, 'Project rule', preserve_official=True)
+check(b_off == codex_sys and d_off == 'Project rule',
+      'official Codex baseInstructions passes through without duplication')
+check(envs.validate_timezone('America/Los_Angeles') == 'America/Los_Angeles', 'accept valid IANA timezone')
+check(envs.validate_timezone('Asia/Taipei') == 'Asia/Taipei', 'accept Asia/Taipei timezone')
+check(envs.validate_timezone('../etc/passwd') == '' and envs.validate_timezone('Not/A_Real_Zone') == '',
+      'reject invalid or traversal timezone values')
+
+# 10. Stable m0 session_key across dynamic system prompt timestamps & chat prompt_cache_key passthrough
+p_ts1 = openai_responses.parse({
+    'model': 'gpt-6.2-astra',
+    'instructions': 'Time is 17:05',
+    'input': [{'role': 'user', 'content': 'First question'}],
+})
+p_ts2 = openai_responses.parse({
+    'model': 'gpt-6.2-astra',
+    'instructions': 'Time is 17:06',
+    'input': [
+        {'role': 'user', 'content': 'First question'},
+        {'role': 'assistant', 'content': 'First answer'},
+        {'role': 'user', 'content': 'Second question'},
+    ],
+})
+check(p_ts1['session_key'] == p_ts2['session_key'], 'm0 fallback session_key stays stable across dynamic system prompt changes')
+chat_pk = openai_chat.parse({'model': 'gpt-6.2-astra', 'prompt_cache_key': 'chat-sess-1', 'messages': [{'role': 'user', 'content': 'Hi'}]})
+check((chat_pk.get('session_key') or '').startswith('pk:'), 'openai_chat forwards prompt_cache_key to session_key')
 
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

@@ -45,6 +45,8 @@ def handle(req):
             cpu_quota=req.get('cpu_quota'),
             allow_direct=bool(req.get('allow_direct', False)),
             enabled=req.get('enabled', True),
+            timezone=req.get('timezone'),
+            credential_path=req.get('credential_path'),
         )
     if op == 'update':
         return envs.update(
@@ -53,6 +55,9 @@ def handle(req):
             allow_direct=bool(req.get('allow_direct', False)),
             max_workers=req.get('max_workers'),
             enabled=req.get('enabled'),
+            timezone=req.get('timezone'),
+            credential_path=req.get('credential_path'),
+            force_units=bool(req.get('force_units', False)),
         )
     if op == 'remove':
         envs.remove(req['name'])

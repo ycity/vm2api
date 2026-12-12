@@ -334,6 +334,8 @@ class VmHost:
             eff_proxy, allow_direct = '', False
         enabled = bool(body.get('enabled', True))
         max_conc = max(1, min(32, int(body.get('max_concurrency') or 2)))
+        cred_path = str(body.get('credential_path') or '').strip()
+        tz = str(body.get('timezone') or '').strip() or None
 
         existing = self.accounts.get(ref)
         if existing and existing.get('env_name'):
@@ -341,7 +343,7 @@ class VmHost:
             managed = bool(existing.get('managed', True))
             if managed:
                 self._call_admin('update', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                 max_workers=max_conc, enabled=enabled)
+                                 max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
         else:
             used_names = {a.get('env_name') for a in self.accounts.values() if a.get('env_name')}
             # If gateway already has a pre-configured env matching ref (e.g. unit tests or standalone), reuse it.
@@ -353,15 +355,14 @@ class VmHost:
                 managed = True
                 try:
                     self._call_admin('create', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                     max_workers=max_conc, enabled=enabled)
+                                     max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
                 except ApiError as err:
                     if 'already exists' in err.message:
                         self._call_admin('update', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                         max_workers=max_conc, enabled=enabled)
+                                         max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
                     else:
                         raise
         self.gateway.sync_pool()
-        cred_path = str(body.get('credential_path') or '').strip()
         seeded_meta = {}
         if managed and cred_path:
             try:

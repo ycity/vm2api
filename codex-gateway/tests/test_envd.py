@@ -109,6 +109,30 @@ async def run_tests():
             check('turn=2' in (res2.get('text') or '') and (res2.get('usage') or {}).get('cached_tokens') == 80,
                   'warm follow-up hits native prompt cache')
 
+            # 3b. Warm follow-up survives dynamic developer_instructions update & mid-turn developer item!
+            res_dev1 = await client.call('run', {
+                'session_key': 'sess_warm_dev',
+                'model': 'gpt-5.4',
+                'base_instructions': 'You are a helpful assistant. Time: 17:05.',
+                'user_inputs': [{'type': 'text', 'text': 'Turn 1'}],
+                'item_hashes': ['d1'],
+            })
+            res_dev2 = await client.call('run', {
+                'session_key': 'sess_warm_dev',
+                'model': 'gpt-5.4',
+                'base_instructions': 'You are a helpful assistant. Time: 17:06.',
+                'history_items': [
+                    {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Turn 1'}]},
+                    {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Reply 1'}]},
+                    {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': '<system-reminder>Keep brief</system-reminder>'}]},
+                ],
+                'user_inputs': [{'type': 'text', 'text': 'Turn 2'}],
+                'item_hashes': ['d1', 'd2', 'd3', 'd4'],
+            })
+            check(res_dev2.get('mode') == 'warm_followup' and res_dev2.get('thread_id') == res_dev1.get('thread_id')
+                  and 'injected=2' in (res_dev2.get('text') or ''),
+                  'warm follow-up injects dynamic developer update + mid-turn reminder without losing thread', res_dev2)
+
             # 4. Single dynamic tool call -> parked -> resumed natively!
             t_ev = []
             res_t1 = await client.call('run', {
