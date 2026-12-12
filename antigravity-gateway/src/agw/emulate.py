@@ -22,12 +22,12 @@ How to answer
 - Answer the LAST message of the conversation; the earlier messages are context.
 - Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
-- Never invoke any built-in or native agent tool of your own (such as reading files, running shell commands, searching the web, or asking for permission yourself).
-- The <tools> section lists functions the application can run for the user (which may include shell, file, or web search tools). Whenever the last message needs an action or lookup covered by a listed tool, request it via <tool_calls>; never run it yourself and never invent its results.
+- NEVER invoke any native/built-in agent tool (such as search_web, run_command, read_file, write_file, edit_file, invoke_subagent, etc.) — calling any built-in tool immediately aborts and fails this request.
+- The <tools> section lists the ONLY functions available for this conversation (such as web.run, exec_command, apply_patch, or MCP tools). Whenever the last message needs an action or web lookup covered by a listed tool, output a plain-text <tool_calls> XML block; never invoke a built-in tool and never invent tool results.
 
 When to call a tool
 - Ask for a tool when the last message needs something a listed tool does and the information is not already in the conversation.
-- Then reply with exactly one block and nothing else:
+- Then reply with exactly one plain-text block and nothing else (do NOT make a native tool call):
 <tool_calls>[{"name": "<tool name>", "arguments": {<arguments matching the tool's schema>}}]</tool_calls>
 - Use several entries for several calls, in the order they should run.
 - Never ask for a tool when <tool_choice> is none.
