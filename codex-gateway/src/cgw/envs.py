@@ -1,0 +1,595 @@
+"""Host provisioning for codex-gateway: system accounts, isolated environment dirs, systemd units,
+proxy bindings, and official `$CODEX_HOME/auth.json` management.
+
+All mutations require root (invoked either by `cgw` CLI or by the root-only socket-activated
+`codex-hostadmin` helper)."""
+import base64
+import datetime
+import grp
+import json
+import os
+import pwd
+import secrets
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from . import egress
+from .common import (ADMIN_SOCK, BIN_LINK, ENV_UID_FIRST, ENV_UID_LAST, ETC, GATEWAY_PORT, GW_GROUP,
+                     GW_UID, GW_USER, HOSTNAME_PREFIX, INSTALL, PYTHON, RUN, SYSTEMD, VAR,
+                     VM2API_DIR, VM2API_TOKEN, atomic_write, check_name, codex_home, egress_user,
+                     env_dir, env_home, env_identity_dir, env_run_dir, env_sock, env_tmp, env_user,
+                     env_work, gid_of, load_json, load_registry, log, need_root, proxy_file,
+                     save_registry, uid_of)
+
+DEFAULTS = {'max_workers': 2, 'memory_max': '2G', 'cpu_quota': '200%'}
+GATEWAY_UNIT = 'codex-gateway.service'
+HOSTADMIN_SOCKET = 'codex-hostadmin.socket'
+HOSTADMIN_SERVICE = 'codex-hostadmin@.service'
+
+
+def env_unit(name):
+    return 'codex-env-%s.service' % name
+
+
+def egress_unit(name):
+    return 'codex-egress-%s.service' % name
+
+
+def _run(*args, check=True):
+    proc = subprocess.run(list(args), capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError('%s failed (%d): %s' % (' '.join(args), proc.returncode, (proc.stderr or proc.stdout).strip()[:300]))
+    return proc
+
+
+def unit_state(unit):
+    proc = _run('systemctl', 'is-active', unit, check=False)
+    return (proc.stdout or proc.stderr or 'unknown').strip()
+
+
+def _ensure_group(name, gid=None):
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        cmd = ['groupadd', '--system']
+        if gid is not None:
+            cmd += ['--gid', str(gid)]
+        cmd.append(name)
+        _run(*cmd)
+        return grp.getgrnam(name).gr_gid
+
+
+def _ensure_user(name, uid, gid, home='/nonexistent'):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        _run('useradd', '--system', '--uid', str(uid), '--gid', str(gid),
+             '--home-dir', str(home), '--no-create-home', '--shell', '/usr/sbin/nologin', name)
+        return pwd.getpwnam(name).pw_uid
+
+
+def _alloc_uid_pair():
+    used_uids = {entry.pw_uid for entry in pwd.getpwall()}
+    used_gids = {entry.gr_gid for entry in grp.getgrall()}
+    for uid in range(ENV_UID_FIRST, ENV_UID_LAST, 2):
+        if uid not in used_uids and (uid + 1) not in used_uids and uid not in used_gids and (uid + 1) not in used_gids:
+            return uid, uid + 1
+    raise RuntimeError('no free UID pair in %d..%d' % (ENV_UID_FIRST, ENV_UID_LAST))
+
+
+def _ensure_dir(path, mode=0o755, uid=0, gid=0):
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    os.chmod(p, mode)
+    os.chown(p, uid, gid)
+    return p
+
+
+def _write_gateway_unit():
+    unit = """[Unit]
+Description=Codex Gateway (official codex CLI pool and vm2api ABI 2 host)
+After=network-online.target codex-hostadmin.socket
+Wants=network-online.target codex-hostadmin.socket
+
+[Service]
+Type=simple
+User={user}
+Group={group}
+ExecStart={python} -I -B {install}/run.py _gateway
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths={vm2api_dir} {run_dir}
+ReadOnlyPaths={etc_dir} {install}
+RuntimeDirectory=codex-gateway
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target
+""".format(user=GW_USER, group=GW_GROUP, python=PYTHON, install=INSTALL,
+           vm2api_dir=VM2API_DIR, run_dir=RUN, etc_dir=ETC)
+    atomic_write(SYSTEMD / GATEWAY_UNIT, unit, mode=0o644)
+
+
+def _write_hostadmin_units():
+    sock_unit = """[Unit]
+Description=Codex Gateway Host Admin Socket
+
+[Socket]
+ListenStream={sock}
+SocketUser=root
+SocketGroup={group}
+SocketMode=0660
+Accept=yes
+
+[Install]
+WantedBy=sockets.target
+""".format(sock=ADMIN_SOCK, group=GW_GROUP)
+    svc_unit = """[Unit]
+Description=Codex Gateway Host Admin Worker
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart={python} -I -B {install}/run.py _hostadmin
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+""".format(python=PYTHON, install=INSTALL)
+    atomic_write(SYSTEMD / HOSTADMIN_SOCKET, sock_unit, mode=0o644)
+    atomic_write(SYSTEMD / HOSTADMIN_SERVICE, svc_unit, mode=0o644)
+
+
+def _write_env_units(name, max_workers, memory_max, cpu_quota):
+    e_user = env_user(name)
+    x_user = egress_user(name)
+    edir = env_dir(name)
+    rdir = env_run_dir(name)
+    ident = env_identity_dir(name)
+    pfile = proxy_file(name)
+
+    egress_text = """[Unit]
+Description=Codex Gateway Egress Proxy for {name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={x_user}
+Group={x_user}
+SupplementaryGroups={e_user}
+ExecStart={python} -I -B {install}/run.py _egress {name}
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths={pfile} {install}
+ReadWritePaths={rdir}
+
+[Install]
+WantedBy=multi-user.target
+""".format(name=name, x_user=x_user, e_user=e_user, python=PYTHON, install=INSTALL, pfile=pfile, rdir=rdir)
+
+    env_text = """[Unit]
+Description=Codex Gateway Isolated Environment {name}
+After={egress_unit}
+Requires={egress_unit}
+
+[Service]
+Type=simple
+User={e_user}
+Group={e_user}
+SupplementaryGroups={gw_group}
+Environment=CGW_MAX_WORKERS={max_workers}
+ExecStart={python} -I -B {install}/run.py _envd {name}
+Restart=on-failure
+RestartSec=2
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax={memory_max}
+CPUQuota={cpu_quota}
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=CAP_SYS_ADMIN
+BindReadOnlyPaths={ident}/hostname:/etc/hostname {ident}/machine-id:/etc/machine-id
+ReadOnlyPaths={install}
+ReadWritePaths={edir}/home {edir}/tmp {edir}/work {rdir}
+
+[Install]
+WantedBy=multi-user.target
+""".format(name=name, egress_unit=egress_unit(name), e_user=e_user, gw_group=GW_GROUP,
+           max_workers=int(max_workers), python=PYTHON, install=INSTALL, memory_max=memory_max,
+           cpu_quota=cpu_quota, ident=ident, edir=edir, rdir=rdir)
+
+    atomic_write(SYSTEMD / egress_unit(name), egress_text, mode=0o644)
+    atomic_write(SYSTEMD / env_unit(name), env_text, mode=0o644)
+
+
+def install_base():
+    """Create base directories, codex-gw user, CLI symlink, and base systemd units."""
+    need_root()
+    gid = _ensure_group(GW_GROUP, GW_UID)
+    uid = _ensure_user(GW_USER, GW_UID, gid)
+    _ensure_dir(ETC, 0o755, 0, 0)
+    _ensure_dir(ETC / 'proxies', 0o711, 0, 0)
+    _ensure_dir(VAR, 0o755, 0, 0)
+    _ensure_dir(VAR / 'envs', 0o711, 0, 0)
+    _ensure_dir(VM2API_DIR, 0o750, uid, gid)
+    _ensure_dir(RUN, 0o755, uid, gid)
+    _ensure_dir(RUN / 'envs', 0o755, 0, 0)
+    if not VM2API_TOKEN.is_file():
+        atomic_write(VM2API_TOKEN, secrets.token_hex(24) + '\n', mode=0o600, uid=uid, gid=gid)
+    else:
+        os.chmod(VM2API_TOKEN, 0o600)
+        os.chown(VM2API_TOKEN, uid, gid)
+    if not (ETC / 'registry.json').is_file():
+        save_registry({'envs': {}})
+    launcher = '#!/usr/bin/env bash\nexec %s -I -B %s/run.py "$@"\n' % (PYTHON, INSTALL)
+    atomic_write(BIN_LINK, launcher, mode=0o755)
+    _write_hostadmin_units()
+    _write_gateway_unit()
+    _run('systemctl', 'daemon-reload')
+    _run('systemctl', 'enable', '--now', HOSTADMIN_SOCKET)
+    log('install', 'base directories, %s user, %s, and hostadmin socket are ready' % (GW_USER, BIN_LINK))
+
+
+def _ensure_codex_config(name, euid, egid):
+    """Ensure `$CODEX_HOME/config.toml` keeps auth in file storage and disables auto-updates."""
+    chome = codex_home(name)
+    _ensure_dir(chome, 0o700, euid, egid)
+    cfg = chome / 'config.toml'
+    if not cfg.is_file():
+        content = (
+            'cli_auth_credentials_store = "file"\n'
+            'check_for_update_on_startup = false\n'
+            '\n'
+            '[analytics]\n'
+            'enabled = false\n'
+        )
+        atomic_write(cfg, content, mode=0o600, uid=euid, gid=egid)
+
+
+def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, allow_direct=False, enabled=True):
+    """Create a fully isolated Linux environment for one ChatGPT/Codex account."""
+    need_root()
+    check_name(name)
+    raw_proxy = str(proxy_url or '').strip()
+    if raw_proxy:
+        egress.parse_proxy(raw_proxy, allow_direct=allow_direct)
+    elif not allow_direct:
+        # Allowed to store empty proxy only when caller explicitly requests fail-closed unbound slot
+        pass
+    reg = load_registry()
+    if name in reg['envs']:
+        raise ValueError('environment %s already exists' % name)
+
+    e_user = env_user(name)
+    x_user = egress_user(name)
+    euid, xuid = _alloc_uid_pair()
+    egid = _ensure_group(e_user, euid)
+    _ensure_user(e_user, euid, egid, home=env_home(name))
+    xgid = _ensure_group(x_user, xuid)
+    _ensure_user(x_user, xuid, xgid)
+    gw_gid = gid_of(GW_GROUP)
+
+    edir = _ensure_dir(env_dir(name), 0o711, 0, 0)
+    _ensure_dir(env_home(name), 0o700, euid, egid)
+    _ensure_dir(env_tmp(name), 0o700, euid, egid)
+    _ensure_dir(env_work(name), 0o700, euid, egid)
+    ident = _ensure_dir(env_identity_dir(name), 0o755, 0, 0)
+    _ensure_codex_config(name, euid, egid)
+
+    hostname = HOSTNAME_PREFIX + secrets.token_hex(4)
+    machine_id = secrets.token_hex(16)
+    atomic_write(ident / 'hostname', hostname + '\n', mode=0o644)
+    atomic_write(ident / 'machine-id', machine_id + '\n', mode=0o644)
+
+    rdir = _ensure_dir(env_run_dir(name), 0o770, euid, gw_gid)
+    os.chown(rdir, euid, gw_gid)
+    # Give egress user group traverse/write via e_user group on run dir by creating subdir/ACL-free:
+    # Actually egress unit has SupplementaryGroups=e_user and env unit has Group=e_user + SupplementaryGroups=gw_group.
+    # So make rdir owned by e_user:gw_group mode 0770? Wait: egress needs to create egress.sock inside rdir!
+    # If rdir is owned by x_user:e_user mode 0770 and GW_USER is in... wait: gw_user needs to connect to env.sock!
+    # Make RUN/envs/<name> mode 0775 (0771) owned by e_user:e_user so both e_user (owner) and x_user (SupplementaryGroups=e_user)
+    # can create sockets there, while env.sock is 0660 e_user:codex-gw and egress.sock is 0660 x_user:e_user!
+    os.chown(rdir, euid, egid)
+    os.chmod(rdir, 0o771)
+
+    pfile = proxy_file(name)
+    atomic_write(pfile, (raw_proxy + '\n') if raw_proxy else '', mode=0o600, uid=xuid, gid=xgid)
+
+    mw = max(1, min(32, int(max_workers or DEFAULTS['max_workers'])))
+    mm = str(memory_max or DEFAULTS['memory_max'])
+    cq = str(cpu_quota or DEFAULTS['cpu_quota'])
+    _write_env_units(name, mw, mm, cq)
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    reg['envs'][name] = {
+        'name': name,
+        'uid': euid,
+        'egress_uid': xuid,
+        'hostname': hostname,
+        'max_workers': mw,
+        'memory_max': mm,
+        'cpu_quota': cq,
+        'enabled': bool(enabled),
+        'created': now_iso,
+        'changed': now_iso,
+    }
+    save_registry(reg)
+    _run('systemctl', 'daemon-reload')
+    if enabled:
+        _run('systemctl', 'enable', '--now', egress_unit(name), env_unit(name))
+        sock = env_sock(name)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not sock.exists():
+            time.sleep(0.1)
+    return reg['envs'][name]
+
+
+def set_proxy(name, proxy_url, allow_direct=False):
+    need_root()
+    check_name(name)
+    reg = load_registry()
+    if name not in reg['envs']:
+        raise ValueError('no environment named %s' % name)
+    raw = str(proxy_url or '').strip()
+    if raw:
+        egress.parse_proxy(raw, allow_direct=allow_direct)
+    pfile = proxy_file(name)
+    previous = pfile.read_text(encoding='utf-8').strip() if pfile.is_file() else None
+    xuid = uid_of(egress_user(name))
+    xgid = gid_of(egress_user(name))
+    atomic_write(pfile, (raw + '\n') if raw else '', mode=0o600, uid=xuid, gid=xgid)
+    if unit_state(egress_unit(name)) == 'active':
+        _run('systemctl', 'restart', egress_unit(name))
+    return previous
+
+
+def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=None):
+    need_root()
+    check_name(name)
+    reg = load_registry()
+    entry = reg['envs'].get(name)
+    if entry is None:
+        raise ValueError('no environment named %s' % name)
+    changed = False
+    units_changed = False
+    if proxy_url is not None:
+        raw = str(proxy_url).strip()
+        if raw:
+            egress.parse_proxy(raw, allow_direct=allow_direct)
+        pfile = proxy_file(name)
+        cur = pfile.read_text(encoding='utf-8').strip() if pfile.is_file() else ''
+        if cur != raw:
+            xuid = uid_of(egress_user(name))
+            xgid = gid_of(egress_user(name))
+            atomic_write(pfile, (raw + '\n') if raw else '', mode=0o600, uid=xuid, gid=xgid)
+            changed = True
+            if unit_state(egress_unit(name)) == 'active':
+                _run('systemctl', 'restart', egress_unit(name))
+    if max_workers is not None:
+        mw = max(1, min(32, int(max_workers)))
+        if entry.get('max_workers') != mw:
+            entry['max_workers'] = mw
+            units_changed = True
+            changed = True
+    if enabled is not None and bool(enabled) != bool(entry.get('enabled', True)):
+        entry['enabled'] = bool(enabled)
+        changed = True
+    if units_changed:
+        _write_env_units(name, entry['max_workers'], entry.get('memory_max', DEFAULTS['memory_max']),
+                         entry.get('cpu_quota', DEFAULTS['cpu_quota']))
+        _run('systemctl', 'daemon-reload')
+        if entry.get('enabled', True):
+            _run('systemctl', 'restart', env_unit(name))
+    if enabled is not None:
+        if entry['enabled']:
+            _run('systemctl', 'enable', '--now', egress_unit(name), env_unit(name))
+        else:
+            _run('systemctl', 'disable', '--now', env_unit(name), egress_unit(name), check=False)
+    if changed:
+        entry['changed'] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        save_registry(reg)
+    return entry
+
+
+def remove(name):
+    need_root()
+    check_name(name)
+    _run('systemctl', 'disable', '--now', env_unit(name), egress_unit(name), check=False)
+    for u in (SYSTEMD / env_unit(name), SYSTEMD / egress_unit(name)):
+        if u.exists():
+            u.unlink()
+    _run('systemctl', 'daemon-reload', check=False)
+    pfile = proxy_file(name)
+    if pfile.exists():
+        pfile.unlink()
+    shutil.rmtree(env_dir(name), ignore_errors=True)
+    shutil.rmtree(env_run_dir(name), ignore_errors=True)
+    for user in (env_user(name), egress_user(name)):
+        _run('userdel', user, check=False)
+        _run('groupdel', user, check=False)
+    reg = load_registry()
+    reg['envs'].pop(name, None)
+    save_registry(reg)
+
+
+def _decode_jwt_claims(token):
+    if not isinstance(token, str) or token.count('.') < 2:
+        return {}
+    try:
+        payload = token.split('.')[1]
+        payload += '=' * ((4 - len(payload) % 4) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload.encode('ascii')).decode('utf-8'))
+    except Exception:
+        return {}
+
+
+def write_auth(name, credential):
+    """Write official `$CODEX_HOME/auth.json` inside the isolated environment (0600, env UID)."""
+    need_root()
+    check_name(name)
+    reg = load_registry()
+    if name not in reg['envs']:
+        raise ValueError('no environment named %s' % name)
+    if not isinstance(credential, dict):
+        raise ValueError('credential must be a JSON object')
+    access = str(credential.get('access_token') or '').strip()
+    refresh = str(credential.get('refresh_token') or '').strip()
+    id_token = str(credential.get('id_token') or '').strip()
+    account_id = str(credential.get('chatgpt_account_id') or credential.get('account_id') or '').strip()
+    if not access and not refresh:
+        raise ValueError('credential must include access_token or refresh_token')
+    if not account_id:
+        for tok in (access, id_token):
+            claims = _decode_jwt_claims(tok)
+            auth_ns = claims.get('https://api.openai.com/auth') or {}
+            if isinstance(auth_ns, dict) and auth_ns.get('chatgpt_account_id'):
+                account_id = str(auth_ns['chatgpt_account_id'])
+                break
+    euid = uid_of(env_user(name))
+    egid = gid_of(env_user(name))
+    _ensure_codex_config(name, euid, egid)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    auth_doc = {
+        'auth_mode': 'chatgpt',
+        'OPENAI_API_KEY': None,
+        'tokens': {
+            'id_token': id_token,
+            'access_token': access,
+            'refresh_token': refresh,
+            'account_id': account_id or None,
+        },
+        'last_refresh': now_iso,
+    }
+    atomic_write(codex_home(name) / 'auth.json', json.dumps(auth_doc, indent=2) + '\n',
+                 mode=0o600, uid=euid, gid=egid)
+    return read_auth_meta(name)
+
+
+def read_auth_meta(name):
+    """Return ONLY non-secret metadata about `$CODEX_HOME/auth.json` (never tokens)."""
+    need_root()
+    check_name(name)
+    path = codex_home(name) / 'auth.json'
+    if not path.is_file():
+        return {'present': False, 'auth_mode': None, 'email': None, 'plan_type': None,
+                'account_id': None, 'expires_at': None, 'has_refresh': False}
+    doc = load_json(path, {})
+    tokens = doc.get('tokens') if isinstance(doc.get('tokens'), dict) else {}
+    access = str(tokens.get('access_token') or '')
+    id_tok = str(tokens.get('id_token') or '')
+    refresh = str(tokens.get('refresh_token') or '')
+    email = None
+    plan_type = None
+    account_id = tokens.get('account_id') or None
+    expires_at = None
+    for tok in (id_tok, access):
+        claims = _decode_jwt_claims(tok)
+        if not claims:
+            continue
+        if not email and isinstance(claims.get('email'), str):
+            email = claims['email']
+        auth_ns = claims.get('https://api.openai.com/auth') or {}
+        if isinstance(auth_ns, dict):
+            if not plan_type and auth_ns.get('chatgpt_plan_type'):
+                plan_type = str(auth_ns['chatgpt_plan_type'])
+            if not account_id and auth_ns.get('chatgpt_account_id'):
+                account_id = str(auth_ns['chatgpt_account_id'])
+        if tok == access and isinstance(claims.get('exp'), (int, float)):
+            expires_at = int(claims['exp']) * 1000
+    return {
+        'present': bool(access or refresh),
+        'auth_mode': doc.get('auth_mode') or ('chatgpt' if (access or refresh) else None),
+        'email': email,
+        'plan_type': plan_type,
+        'account_id': account_id,
+        'expires_at': expires_at,
+        'has_refresh': bool(refresh),
+        'last_refresh': doc.get('last_refresh'),
+    }
+
+
+def remove_auth(name):
+    need_root()
+    check_name(name)
+    path = codex_home(name) / 'auth.json'
+    if path.exists():
+        path.unlink()
+    return {'removed': True}
+
+
+def control(name, action):
+    need_root()
+    check_name(name)
+    if action == 'restart':
+        _run('systemctl', 'restart', egress_unit(name))
+        _run('systemctl', 'restart', env_unit(name))
+    elif action == 'enable':
+        _run('systemctl', 'enable', '--now', egress_unit(name), env_unit(name))
+    elif action == 'disable':
+        _run('systemctl', 'disable', '--now', env_unit(name), egress_unit(name), check=False)
+    else:
+        raise ValueError('unknown action: %s' % action)
+
+
+def listing():
+    reg = load_registry()
+    rows = []
+    for name in sorted(reg['envs']):
+        entry = reg['envs'][name]
+        rows.append({
+            'name': name,
+            'uid': entry.get('uid'),
+            'hostname': entry.get('hostname'),
+            'max_workers': entry.get('max_workers', DEFAULTS['max_workers']),
+            'enabled': entry.get('enabled', True),
+            'egress': unit_state(egress_unit(name)),
+            'env': unit_state(env_unit(name)),
+            'socket': env_sock(name).exists(),
+        })
+    return rows
+
+
+def gateway(action):
+    need_root()
+    cfg_path = ETC / 'gateway.json'
+    if action == 'init':
+        if not cfg_path.is_file():
+            key = 'cgw_' + secrets.token_hex(24)
+            cfg = {
+                'listen': '127.0.0.1:%d' % GATEWAY_PORT,
+                'api_keys': [key],
+                'strategy': 'sticky',
+                'vm2api': {'enabled': True},
+            }
+            gw_uid = uid_of(GW_USER)
+            gw_gid = gid_of(GW_GROUP)
+            atomic_write(cfg_path, json.dumps(cfg, indent=2) + '\n', mode=0o640, uid=0, gid=gw_gid)
+            os.chown(VM2API_DIR, gw_uid, gw_gid)
+            log('gateway', 'wrote %s with a new API key' % cfg_path)
+        _run('systemctl', 'enable', '--now', GATEWAY_UNIT)
+    elif action == 'key':
+        cfg = load_json(cfg_path, {})
+        keys = cfg.get('api_keys') or []
+        if not keys:
+            raise SystemExit('no API keys in %s' % cfg_path)
+        print(keys[0])
+    elif action in ('start', 'stop', 'restart'):
+        _run('systemctl', action, GATEWAY_UNIT)
+    else:
+        raise ValueError('unknown gateway action: %s' % action)

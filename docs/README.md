@@ -49,6 +49,7 @@
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控
 - [Antigravity 网关](antigravity-gateway.md) — 另一种 Gemini 宿主端：官方 CLI 原版、一账号一环境，环境与调度在面板里统一管理
+- [Codex 网关](codex-gateway.md) — 官方 `@openai/codex` CLI 驱动的 GPT/Codex 宿主端：一账号一隔离环境，以 ABI 2 共享内核接管 vm2api GPT 槽位
 
 ## 开发、CI 与历史记录
 
