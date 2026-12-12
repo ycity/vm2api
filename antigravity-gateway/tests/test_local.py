@@ -1,5 +1,6 @@
 """Local checks that need neither root nor systemd: run with `python -I -B tests/test_local.py`."""
 import asyncio
+import json
 import os
 import pathlib
 import socket
@@ -22,14 +23,23 @@ def check(label, condition, detail=''):
         failures.append(label)
 
 
-async def client():
-    return acp.AcpClient([sys.executable, '-I', '-B', str(HERE / 'fake_agent.py')], dict(os.environ), str(HERE))
+async def client(on_stderr=None):
+    return acp.AcpClient([sys.executable, '-I', '-B', str(HERE / 'fake_agent.py')], dict(os.environ), str(HERE), on_stderr)
 
 
 async def test_plain():
-    agent = await client()
+    heard = []
+    agent = await client(heard.append)
     await agent.start(timeout=20)
     check('start: agent name', agent.agent_info.get('name') == acp.AGENT_NAME, agent.agent_info)
+    # The reply can be read before the stderr line that echoes what the handshake carried.
+    for _ in range(100):
+        if any(line.startswith('fake agent: initialize client ') for line in heard):
+            break
+        await asyncio.sleep(0.02)
+    said = [json.loads(line.split('initialize client ', 1)[1]) for line in heard if line.startswith('fake agent: initialize client ')]
+    check('start: client identity on the wire', said == [acp.CLIENT_INFO] == [
+        {'name': 't3-code', 'title': 'T3 Code', 'version': '0.1.15'}], heard)
     check('start: system prompt append advertised', agent.supports_system_prompt_append())
     shaped = acp.AcpClient.__new__(acp.AcpClient)
     shaped.agent_capabilities = {'_meta': {'antigravity': {'systemPrompt': {'append': True}}}}

@@ -59,6 +59,8 @@ for line in sys.stdin:
     rid = message.get('id')
     params = message.get('params') or {}
     if method == 'initialize':
+        sys.stderr.write('fake agent: initialize client ' + json.dumps(params.get('clientInfo'), sort_keys=True) + '\n')
+        sys.stderr.flush()
         send({'jsonrpc': '2.0', 'id': rid, 'result': {
             'protocolVersion': 2, 'agentInfo': {'name': 'Antigravity ACP Server', 'version': '0.0.0-fake'},
             'agentCapabilities': {'loadSession': False, 'systemPrompt': {'append': True}},
