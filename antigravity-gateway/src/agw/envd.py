@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import ctypes
 import json
+import math
 import os
 import pwd
 import re
@@ -45,6 +46,15 @@ CANCEL_GRACE = 20
 SESSION_IDLE_SECONDS = 24 * 3600
 MAX_CACHED_SESSIONS = 16
 MEI_STALE_SECONDS = 1200
+# Each ACP session writes per-session artifacts under conversations/, brain/ and annotations/, plus
+# worker logs under log/ and occasional crash logs under crashes/. Because envd only reuses open
+# in-memory sessions (idle up to 24h) and never reloads older ones from disk, expired artifacts can be
+# pruned periodically without touching credentials or global indexes.
+PROFILE_RETENTION_SECONDS = 48 * 3600
+PROFILE_SWEEP_INTERVAL = 600
+PROFILE_SESSION_DIRS = ('conversations', 'brain', 'annotations')
+PROFILE_AUX_DIRS = ('crashes',)
+LOG_PID_RE = re.compile(r'-(\d+)\.log$')
 PROBE_HOST = 'www.google.com'
 HTTPS_PROBE = ("import http.client\n"
                "c = http.client.HTTPSConnection('127.0.0.1', %d, timeout=30)\n"
@@ -62,6 +72,77 @@ EXIT_PROBE = ("import http.client, re\n"
 def _why(problem):
     """A short reason for any exception that reaches a probe result."""
     return getattr(problem, 'strerror', None) or type(problem).__name__
+
+
+def _retention_seconds(raw):
+    """Parse AGW_PROFILE_RETENTION_HOURS into seconds (0 disables; positive values >= 1h)."""
+    if raw is None or not str(raw).strip():
+        return PROFILE_RETENTION_SECONDS
+    try:
+        hours = float(str(raw).strip())
+    except ValueError:
+        return PROFILE_RETENTION_SECONDS
+    if not math.isfinite(hours):
+        return PROFILE_RETENTION_SECONDS
+    if hours <= 0:
+        return 0
+    return max(3600, int(hours * 3600))
+
+
+def _is_older_than(path, cutoff):
+    """Whether `path` and every non-symlink entry nested inside it is older than `cutoff`."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if info.st_mtime >= cutoff:
+        return False
+    if not path.is_dir() or path.is_symlink():
+        return True
+    unreadable = False
+
+    def on_error(_err):
+        nonlocal unreadable
+        unreadable = True
+
+    for root, dirs, files in os.walk(path, onerror=on_error, followlinks=False):
+        if unreadable:
+            return False
+        for name in (*dirs, *files):
+            try:
+                if os.lstat(os.path.join(root, name)).st_mtime >= cutoff:
+                    return False
+            except OSError:
+                return False
+    return not unreadable
+
+
+def _entry_bytes(path):
+    """Best-effort byte size of a file or directory without following symlinks."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return 0
+    if not path.is_dir() or path.is_symlink():
+        return info.st_size
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root, name)).st_size
+    return total
+
+
+def _remove_entry(path):
+    size = _entry_bytes(path)
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+        return True, size
+    except OSError:
+        return False, 0
 
 
 def _at_least(version, wanted):
@@ -228,6 +309,8 @@ class Daemon:
         self.max_workers = max(1, min(128, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
         self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
+        self.profile_retention_seconds = _retention_seconds(os.environ.get('AGW_PROFILE_RETENTION_HOURS'))
+        self._last_profile_sweep = None
         self.workers = []
         self.next_number = 0
         self.changed = asyncio.Event()
@@ -320,6 +403,91 @@ class Daemon:
             removed += 1
         if removed:
             log('envd', 'removed %d item(s) the quota command left in the profile' % removed)
+
+    def _profile_data_dir(self):
+        home = getattr(self, 'home', None)
+        return home / '.gemini' / 'antigravity-acp' if home is not None else None
+
+    def _prune_profile(self, now_wall=None):
+        """Remove expired per-session files, crash logs and closed worker logs from the profile
+        without touching credentials, global indexes or active sessions."""
+        retention = getattr(self, 'profile_retention_seconds', PROFILE_RETENTION_SECONDS)
+        if retention <= 0 or getattr(self, 'usage_running', False) or getattr(self, 'login_running', False):
+            return 0, 0
+        data = self._profile_data_dir()
+        if data is None or not data.is_dir():
+            return 0, 0
+        cutoff = (time.time() if now_wall is None else now_wall) - retention
+        active_sessions = set()
+        active_pids = set()
+        for worker in self.workers:
+            active_sessions.update(worker.sessions)
+            active_sessions.update(worker.pending_close)
+            proc = worker.client.process if worker.client is not None else None
+            if proc is not None and getattr(proc, 'pid', None):
+                active_pids.add(str(proc.pid))
+
+        removed = 0
+        freed = 0
+        for part in PROFILE_SESSION_DIRS:
+            folder = data / part
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            try:
+                entries = list(folder.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                sid = entry.name if entry.is_dir() else entry.name.split('.', 1)[0]
+                if sid in active_sessions:
+                    continue
+                if _is_older_than(entry, cutoff):
+                    ok, size = _remove_entry(entry)
+                    if ok:
+                        removed += 1
+                        freed += size
+
+        for part in PROFILE_AUX_DIRS:
+            folder = data / part
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            try:
+                entries = list(folder.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_symlink():
+                    continue
+                if _is_older_than(entry, cutoff):
+                    ok, size = _remove_entry(entry)
+                    if ok:
+                        removed += 1
+                        freed += size
+
+        logs = data / 'log'
+        if logs.is_dir() and not logs.is_symlink():
+            try:
+                entries = list(logs.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                match = LOG_PID_RE.search(entry.name)
+                if match and match.group(1) in active_pids:
+                    continue
+                if _is_older_than(entry, cutoff):
+                    ok, size = _remove_entry(entry)
+                    if ok:
+                        removed += 1
+                        freed += size
+
+        if removed:
+            log('envd', 'pruned %d expired profile item(s) older than %.1fh (freed %.1f MB)' % (
+                removed, retention / 3600.0, freed / (1024.0 * 1024.0)))
+        return removed, freed
 
     async def main(self):
         self.hostname = _take_private_hostname()
@@ -514,6 +682,15 @@ class Daemon:
             for path in tmp.iterdir():
                 if path.is_dir() and path.name.startswith('_MEI') and path.stat().st_mtime < cutoff:
                     shutil.rmtree(path, ignore_errors=True)
+        last_sweep = getattr(self, '_last_profile_sweep', None)
+        if ((last_sweep is None or now_mono - last_sweep >= PROFILE_SWEEP_INTERVAL)
+                and not getattr(self, 'usage_running', False)
+                and not getattr(self, 'login_running', False)):
+            self._last_profile_sweep = now_mono
+            try:
+                self._prune_profile()
+            except Exception as problem:
+                log('envd', 'profile prune failed: %s' % _why(problem))
 
     async def _auth_state(self):
         worker = await self.acquire()
