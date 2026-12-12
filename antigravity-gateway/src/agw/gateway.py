@@ -127,6 +127,7 @@ class Pool:
     def __init__(self):
         self.envs = {}
         self.round = 0
+        self.turned = None         # the vm2api host adapter sets it: turned(environment name, failure kind or None)
 
     def sync(self, config, registry):
         """Reconcile with the registry; the configuration may override a socket, a limit or the enabled flag."""
@@ -211,6 +212,9 @@ class Pool:
         env.in_flight -= 1
         env.limit.release()
         env._reseat()
+        # Every turn has used the account, whoever sent it: the host adapter reads the quota by it.
+        if self.turned is not None:
+            self.turned(env.name, problem.kind if problem is not None else None)
         if problem is None:
             env.streak = 0
         elif problem.kind == 'quota_exhausted':

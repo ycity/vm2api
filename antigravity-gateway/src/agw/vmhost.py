@@ -209,6 +209,8 @@ class Host:
         self.stop = asyncio.Event()
         self.checks = asyncio.Semaphore(1)
         self.complained = set()
+        # Told of every turn, also one sent to the gateway's own API rather than through vm2api.
+        gateway.pool.turned = self.turned
 
     # ---- what vm2api is told -------------------------------------------------------------------------------
 
@@ -956,11 +958,18 @@ class Host:
             self.last[name] = {'state': 'running', 'model': shown(model) if model else '', 'started_at': stamp(time.time())}
         future.add_done_callback(functools.partial(self.finished, name, model))
 
+    def turned(self, name, kind):
+        """A turn has ended on the environment, whoever sent it. One that ran out of the account's quota
+        is followed by a read of it at once, as it is in T3 Code; any other only makes a read due."""
+        with self.lock:
+            self.turns[name] = self.turns.get(name, 0) + 1
+            if kind == 'quota_exhausted':
+                self.urge.add(name)
+
     def finished(self, name, model, future):
         with self.lock:
             self.runs.pop(next((key for key, run in self.runs.items() if run is future), ''), None)
             last = dict(self.last.get(name) or {})
-            self.turns[name] = self.turns.get(name, 0) + 1
         try:
             future.result()
         except futures.CancelledError:
@@ -968,11 +977,6 @@ class Host:
         except ApiError as problem:
             state, code = 'failed', told(problem)[1]
             self.blame(name, problem)
-            if problem.kind == 'quota_exhausted':
-                # The account ran out of its quota in this turn: T3 Code reads the quota again right
-                # after that, whatever was read before.
-                with self.lock:
-                    self.urge.add(name)
         except Exception as failure:
             state, code = 'failed', 'gemini_inference_failed'
             log('vmhost', 'a turn on %s: %s: %s' % (name, type(failure).__name__, failure))

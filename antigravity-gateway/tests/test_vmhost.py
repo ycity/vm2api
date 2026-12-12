@@ -364,6 +364,17 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
         answer = op('get', {'id': identifier})
         return answer[1].get('account') or {} if isinstance(answer[1], dict) else {}
 
+    def direct(path, body):
+        """A request to the gateway's own API over TCP, as someone holding its key sends it: status and body."""
+        host, _, number = json.loads((root / 'gateway.json').read_text())['listen'].rpartition(':')
+        connection = http.client.HTTPConnection(host or '127.0.0.1', int(number), timeout=60)
+        connection.request('POST', path, body=json.dumps(body).encode(),
+                           headers={'Content-Type': 'application/json', 'Authorization': 'Bearer test-key'})
+        response = connection.getresponse()
+        raw = response.read()
+        connection.close()
+        return response.status, raw
+
     def settled(name, seconds=SPACING + 2.5):
         """How many usage reads the environment has had, once none has come for longer than the spacing and
         a turn of the background loop: none was due, so what comes next is what a test makes due."""
@@ -373,6 +384,18 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
             if len(usage(name)) != stable:
                 stable, since = len(usage(name)), time.time()
         return stable
+
+    def settled_all(seconds=SPACING + 2.5):
+        """How many usage reads each environment has had, once none has come for longer than the spacing
+        and a turn of the background loop: none was due anywhere."""
+        counts = {name: len(usage(name)) for name in names}
+        since = time.time()
+        while time.time() - since < seconds:
+            time.sleep(0.25)
+            current = {name: len(usage(name)) for name in names}
+            if current != counts:
+                counts, since = current, time.time()
+        return counts
 
     def sign_in_by_hand(name):
         """What `agw env login` does: the official sign-in, started from the command line and not through vm2api."""
@@ -656,6 +679,15 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     said('beta', 'Hello from beta.')
     check('quota: the environment serves again once its cooldown is over',
           until(lambda: turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})[0] == 200, 12))
+    # A turn sent to the gateway's own API, not through vm2api, is use of the account all the same.
+    # The gateway chooses the environment for such a turn itself, so no read may be pending on either.
+    before = settled_all()
+    status, raw = direct('/v1/chat/completions', {'model': 'ag-fake-pro', 'stream': False, 'messages': message})
+    content = (json.loads(raw).get('choices') or [{}])[0].get('message', {}).get('content') if status == 200 else ''
+    who = next((name for name in names if 'Hello from %s.' % name == content), None)
+    check('direct api: a turn sent to the gateway itself is answered', status == 200 and who is not None, (status, raw[:200]))
+    check('usage: ... and counts as use of the account, so its quota is read again',
+          who is not None and until(lambda: len(usage(who)) > before[who], SPACING + 8), (who, usage(who or names[0])[-2:]))
 
     # ---- busy, cancel, tools ----------------------------------------------------------------------------------------
 
