@@ -69,6 +69,7 @@ import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import {
   parseCodexImportPayload,
   upsertCodexAccount,
+  syncCodexRuntimeIdentity,
   readCodexAccounts,
   persistCodexCredentialState,
   markCodexGrantDead,
@@ -787,6 +788,7 @@ async function commitImportedCodexVm({
   } else {
     saved = upsertCodexAccount(cfg.paths.project, existing.id, account, { replaceCredentials: true })
   }
+  const hasImportedCredentials = Boolean(saved.access_token || saved.refresh_token)
   existing.platform = 'openai'
   existing.family = 'codex'
   existing.codex_kernel = true
@@ -797,6 +799,11 @@ async function commitImportedCodexVm({
     chatgpt_account_id: saved.chatgpt_account_id || null,
     email: saved.email || null,
     expires_at: saved.expires_at || null,
+  }
+  if (hasImportedCredentials) {
+    delete existing.refresh_error
+    delete existing.codex.refresh_error
+    delete existing.codex.refresh_error_at
   }
   const global = normalizeOpenAIQuotaPolicy(routingConfig.codex?.quota || {})
   const preservePin = (value, override) =>
@@ -824,11 +831,28 @@ async function commitImportedCodexVm({
     vm.codex_kernel = existing.codex_kernel
     vm.codex = existing.codex
     vm.policy = existing.policy
+    if (hasImportedCredentials) {
+      delete vm.refresh_error
+      if (vm.codex && typeof vm.codex === 'object') {
+        delete vm.codex.refresh_error
+        delete vm.codex.refresh_error_at
+      }
+    }
     stampVmKind(vm)
   })
   if (writtenCodex) Object.assign(existing, writtenCodex)
-  // Importing a GPT credential is an operator action: it reopens 不可调度.
-  if (saved.access_token || saved.refresh_token) {
+  // Importing a GPT credential is an operator action: it reopens 不可调度 and clears stale refresh_error.
+  if (hasImportedCredentials) {
+    try {
+      persistCodexCredentialState(cfg.paths.project, existing.id, {
+        error: null,
+        lifecycleTracker,
+        actor,
+      })
+    } catch {}
+    if (shared.available) {
+      syncCodexRuntimeIdentity(cfg.paths.project, existing.id, saved, { replaceCredentials: true })
+    }
     const reopened = clearUnschedulable(cfg.paths.project, existing.id, {
       by: 'credential_import',
       lifecycleTracker,

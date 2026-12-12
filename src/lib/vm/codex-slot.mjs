@@ -316,6 +316,32 @@ export function enrichCodexAccountIdentity(account = {}) {
   return next
 }
 
+export function syncCodexRuntimeIdentity(projectRoot, vmId, account = {}, { replaceCredentials = false } = {}) {
+  const store = getActiveCodexRuntimeStore()
+  if (!store || !projectRoot || !vmId) return null
+  const cur = account && typeof account === 'object' ? account : {}
+  let baseVm = null
+  try {
+    baseVm = readJsonCached(path.join(projectRoot, 'vms', `${vmId}.json`))
+  } catch {}
+  return store.patch(
+    vmId,
+    baseVm,
+    (draft) => {
+      draft.email = cur.email || (replaceCredentials ? null : draft.email)
+      draft.chatgpt_account_id = cur.chatgpt_account_id || (replaceCredentials ? null : draft.chatgpt_account_id)
+      draft.chatgpt_plan_type = cur.chatgpt_plan_type || (replaceCredentials ? null : draft.chatgpt_plan_type)
+      draft.subscription_active_until =
+        cur.chatgpt_subscription_active_until || (replaceCredentials ? null : draft.subscription_active_until)
+      if (replaceCredentials) {
+        draft.refresh_error = null
+        draft.refresh_error_at = null
+      }
+    },
+    { critical: replaceCredentials },
+  )
+}
+
 export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCredentials = false } = {}) {
   const accounts = readCodexAccounts(projectRoot, vmId)
   const previous = { ...(accounts[0] || {}) }
@@ -341,29 +367,7 @@ export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCrede
   if (!accounts.length) accounts.push(cur)
   else accounts[0] = cur
   writeCodexAccounts(projectRoot, vmId, accounts)
-  const store = getActiveCodexRuntimeStore()
-  if (store) {
-    let baseVm = null
-    try {
-      baseVm = readJsonCached(path.join(projectRoot, 'vms', `${vmId}.json`))
-    } catch {}
-    store.patch(
-      vmId,
-      baseVm,
-      (draft) => {
-        draft.email = cur.email || (replaceCredentials ? null : draft.email)
-        draft.chatgpt_account_id = cur.chatgpt_account_id || (replaceCredentials ? null : draft.chatgpt_account_id)
-        draft.chatgpt_plan_type = cur.chatgpt_plan_type || (replaceCredentials ? null : draft.chatgpt_plan_type)
-        draft.subscription_active_until =
-          cur.chatgpt_subscription_active_until || (replaceCredentials ? null : draft.subscription_active_until)
-        if (replaceCredentials) {
-          draft.refresh_error = null
-          draft.refresh_error_at = null
-        }
-      },
-      { critical: replaceCredentials },
-    )
-  }
+  syncCodexRuntimeIdentity(projectRoot, vmId, cur, { replaceCredentials })
   if (cur.email && activeCodexSlotRegistry) {
     try {
       activeCodexSlotRegistry.syncSlotMetadata?.({ rawId: vmId, provider: 'openai', email: cur.email })

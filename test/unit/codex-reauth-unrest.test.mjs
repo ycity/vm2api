@@ -181,3 +181,99 @@ test('panel Codex re-import / re-OAuth commitImportedCodexVm passes current cred
   assert.equal(second.status, 200, JSON.stringify(second.body))
   assert.deepEqual(seenExpected, [1, 2])
 })
+
+test('ABI 2 Codex re-import clears stale codex_slot_runtime refresh_error and updates identity', async (t) => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const { createPanelHandler } = await import('../../src/lib/admin/panel-routes.mjs')
+  const { CodexRuntimeStore, getActiveCodexRuntimeStore, setActiveCodexRuntimeStore } = await import(
+    '../../src/lib/pool/codex-runtime-store.mjs'
+  )
+  const { seedEncryptedPackage } = await import('../fixtures/crag-license.mjs')
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-panel-reoauth-rt-'))
+  const prevStore = getActiveCodexRuntimeStore()
+  const store = new CodexRuntimeStore()
+  setActiveCodexRuntimeStore(store)
+  t.after(() => {
+    setActiveCodexRuntimeStore(prevStore)
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  seedEncryptedPackage(root)
+  const template = path.join(root, 'share/wrap-cli')
+  fs.mkdirSync(template, { recursive: true })
+  for (const name of ['kin-kernel.bin', 'cli-node']) fs.writeFileSync(path.join(template, name), 'fixture')
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const vmId = 'vm-reoauth-rt-1'
+  const vmDoc = {
+    id: vmId,
+    name: 'reoauth-rt',
+    platform: 'openai',
+    family: 'codex',
+    codex_kernel: true,
+    runtime: { type: 'host' },
+    device_id: '22222222-2222-4333-8444-555555555555',
+    codex: {
+      installation_id: '22222222-2222-4333-8444-555555555555',
+      email: 'old@openai.example',
+    },
+    proxy: { id: 'px-1', url: 'socks5://198.51.100.10:1080' },
+  }
+  fs.writeFileSync(path.join(root, 'vms', `${vmId}.json`), JSON.stringify(vmDoc))
+
+  // Simulate a prior oauth_revoked persisted only in codex_slot_runtime (PG/L1 store).
+  store.put(vmId, {
+    vm_id: vmId,
+    email: 'old@openai.example',
+    chatgpt_account_id: 'acct-old',
+    refresh_error: 'oauth_revoked',
+    refresh_error_at: '2026-12-12T08:39:12.449Z',
+  })
+  assert.equal(store.get(vmId)?.refresh_error, 'oauth_revoked')
+
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root } },
+    requireAuth: (req) => {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    proxyPool: { unbindVm() {}, getProxyForVm: () => null },
+    routingConfig: { codex: {} },
+    codexKernelOps: {
+      getCodexKernelMode: () => 'shared',
+      upsertSharedCodexAccount: async (vm) => ({
+        ok: true,
+        mode: 'shared',
+        ref: vm.id,
+        envGeneration: 2,
+        socketPath: '/tmp/unused.sock',
+        tokenPath: '/tmp/unused.token',
+        token: 'tok-rt',
+      }),
+      importCodexAccountCredential: async () => ({ ok: true, credential_generation: 2 }),
+    },
+    readBody: async () => ({
+      vm_id: vmId,
+      access_token: 'at-fresh',
+      refresh_token: 'rt-fresh',
+      email: 'new@openai.example',
+      account_id: 'acct-new',
+    }),
+    json: (_res, status, body) => {
+      response.status = status
+      response.body = body
+    },
+  })
+
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/import'))
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  assert.equal(store.get(vmId)?.refresh_error, null)
+  assert.equal(store.get(vmId)?.refresh_error_at, null)
+  assert.equal(store.get(vmId)?.email, 'new@openai.example')
+  assert.equal(store.get(vmId)?.chatgpt_account_id, 'acct-new')
+  assert.equal(response.body?.data?.vm?.refresh_error ?? null, null)
+})
