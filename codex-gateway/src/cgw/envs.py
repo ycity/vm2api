@@ -9,11 +9,17 @@ import grp
 import json
 import os
 import pwd
+import re
 import secrets
 import shutil
 import subprocess
 import time
 from pathlib import Path
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # Python 3.8 fallback
+    ZoneInfo = None
 
 from . import egress
 from .common import (ADMIN_SOCK, BIN_LINK, ENV_UID_FIRST, ENV_UID_LAST, ETC, GATEWAY_PORT, GW_GROUP,
@@ -146,13 +152,57 @@ StandardError=journal
     atomic_write(SYSTEMD / HOSTADMIN_SERVICE, svc_unit, mode=0o644)
 
 
-def _write_env_units(name, max_workers, memory_max, cpu_quota):
+TZ_RE = re.compile(r'^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$')
+
+
+def validate_timezone(tz):
+    raw = str(tz or '').strip()
+    if not raw or len(raw) > 64 or '..' in raw or not TZ_RE.match(raw):
+        return ''
+    if ZoneInfo is not None:
+        try:
+            ZoneInfo(raw)
+        except Exception:
+            return ''
+    return raw
+
+
+def _read_vm2api_slot_timezone(name, credential_path=None):
+    """Best-effort lookup of vm2api's proxy_geo timezone for a slot from `/opt/vm2api/vms/<id>.json`."""
+    candidates = []
+    if credential_path:
+        cp = _valid_vm2api_cred_path(credential_path)
+        if cp is not None:
+            candidates.append(cp.parent.parent / (cp.parent.name + '.json'))
+    base = Path(os.environ.get('CGW_VM2API_VMS_DIR') or '/opt/vm2api/vms')
+    candidates.append(base / ('%s.json' % name))
+    for path in candidates:
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            doc = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(doc, dict):
+                continue
+            tz = doc.get('timezone')
+            if not tz:
+                tz = (((doc.get('computer_profile') or {}).get('egress') or {}).get('geo') or {}).get('timezone')
+            valid = validate_timezone(tz)
+            if valid:
+                return valid
+        except Exception:
+            continue
+    return ''
+
+
+def _write_env_units(name, max_workers, memory_max, cpu_quota, timezone=''):
     e_user = env_user(name)
     x_user = egress_user(name)
     edir = env_dir(name)
     rdir = env_run_dir(name)
     ident = env_identity_dir(name)
     pfile = proxy_file(name)
+    tz_valid = validate_timezone(timezone)
+    tz_line = ('Environment=TZ=%s\n' % tz_valid) if tz_valid else ''
 
     egress_text = """[Unit]
 Description=Codex Gateway Egress Proxy for {name}
@@ -192,27 +242,30 @@ User={e_user}
 Group={e_user}
 SupplementaryGroups={gw_group}
 Environment=CGW_MAX_WORKERS={max_workers}
-ExecStart={python} -I -B {install}/run.py _envd {name}
+Environment=CGW_HOME_DIR=/home/dev
+Environment=CGW_WORKSPACE_DIR=/home/dev/workspace
+{tz_line}ExecStart={python} -I -B {install}/run.py _envd {name}
 Restart=on-failure
 RestartSec=2
 PrivateNetwork=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=tmpfs
 MemoryMax={memory_max}
 CPUQuota={cpu_quota}
 CapabilityBoundingSet=CAP_SYS_ADMIN
 AmbientCapabilities=CAP_SYS_ADMIN
 BindReadOnlyPaths={ident}/hostname:/etc/hostname {ident}/machine-id:/etc/machine-id
+BindPaths={edir}/home:/home/dev {edir}/work:/home/dev/workspace
 ReadOnlyPaths={install}
 ReadWritePaths={edir}/home {edir}/tmp {edir}/work {rdir}
 
 [Install]
 WantedBy=multi-user.target
 """.format(name=name, egress_unit=egress_unit(name), e_user=e_user, gw_group=GW_GROUP,
-           max_workers=int(max_workers), python=PYTHON, install=INSTALL, memory_max=memory_max,
-           cpu_quota=cpu_quota, ident=ident, edir=edir, rdir=rdir)
+           max_workers=int(max_workers), tz_line=tz_line, python=PYTHON, install=INSTALL,
+           memory_max=memory_max, cpu_quota=cpu_quota, ident=ident, edir=edir, rdir=rdir)
 
     atomic_write(SYSTEMD / egress_unit(name), egress_text, mode=0o644)
     atomic_write(SYSTEMD / env_unit(name), env_text, mode=0o644)
@@ -262,7 +315,8 @@ def _ensure_codex_config(name, euid, egid):
         atomic_write(cfg, content, mode=0o600, uid=euid, gid=egid)
 
 
-def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, allow_direct=False, enabled=True):
+def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, allow_direct=False,
+           enabled=True, timezone=None, credential_path=None):
     """Create a fully isolated Linux environment for one ChatGPT/Codex account."""
     need_root()
     check_name(name)
@@ -287,6 +341,7 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
 
     edir = _ensure_dir(env_dir(name), 0o711, 0, 0)
     _ensure_dir(env_home(name), 0o700, euid, egid)
+    _ensure_dir(env_home(name) / 'workspace', 0o700, euid, egid)
     _ensure_dir(env_tmp(name), 0o700, euid, egid)
     _ensure_dir(env_work(name), 0o700, euid, egid)
     ident = _ensure_dir(env_identity_dir(name), 0o755, 0, 0)
@@ -314,7 +369,8 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
     mw = max(1, min(32, int(max_workers or DEFAULTS['max_workers'])))
     mm = str(memory_max or DEFAULTS['memory_max'])
     cq = str(cpu_quota or DEFAULTS['cpu_quota'])
-    _write_env_units(name, mw, mm, cq)
+    tz = validate_timezone(timezone) or _read_vm2api_slot_timezone(name, credential_path=credential_path)
+    _write_env_units(name, mw, mm, cq, timezone=tz)
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     reg['envs'][name] = {
@@ -325,6 +381,7 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
         'max_workers': mw,
         'memory_max': mm,
         'cpu_quota': cq,
+        'timezone': tz,
         'enabled': bool(enabled),
         'created': now_iso,
         'changed': now_iso,
@@ -359,7 +416,8 @@ def set_proxy(name, proxy_url, allow_direct=False):
     return previous
 
 
-def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=None):
+def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=None,
+           timezone=None, credential_path=None, force_units=False):
     need_root()
     check_name(name)
     reg = load_registry()
@@ -367,7 +425,7 @@ def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=N
     if entry is None:
         raise ValueError('no environment named %s' % name)
     changed = False
-    units_changed = False
+    units_changed = bool(force_units)
     if proxy_url is not None:
         raw = str(proxy_url).strip()
         if raw:
@@ -387,12 +445,22 @@ def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=N
             entry['max_workers'] = mw
             units_changed = True
             changed = True
+    eff_tz = validate_timezone(timezone) if timezone is not None else ''
+    if not eff_tz:
+        eff_tz = _read_vm2api_slot_timezone(name, credential_path=credential_path)
+    if eff_tz and entry.get('timezone') != eff_tz:
+        entry['timezone'] = eff_tz
+        units_changed = True
+        changed = True
     if enabled is not None and bool(enabled) != bool(entry.get('enabled', True)):
         entry['enabled'] = bool(enabled)
         changed = True
     if units_changed:
+        euid = uid_of(env_user(name))
+        egid = gid_of(env_user(name))
+        _ensure_dir(env_home(name) / 'workspace', 0o700, euid, egid)
         _write_env_units(name, entry['max_workers'], entry.get('memory_max', DEFAULTS['memory_max']),
-                         entry.get('cpu_quota', DEFAULTS['cpu_quota']))
+                         entry.get('cpu_quota', DEFAULTS['cpu_quota']), timezone=entry.get('timezone', ''))
         _run('systemctl', 'daemon-reload')
         if entry.get('enabled', True):
             _run('systemctl', 'restart', env_unit(name))

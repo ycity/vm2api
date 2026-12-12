@@ -216,6 +216,8 @@ def _sanitize_history_item(item):
     kind = item.get('type') or ('message' if 'role' in item else None)
     if kind == 'message':
         role = item.get('role')
+        if role == 'system':
+            role = 'developer'
         if role not in ('user', 'assistant', 'developer'):
             return None
         content = item.get('content')
@@ -383,15 +385,24 @@ def parse(body, headers=None, session=None):
     hdrs = {str(k).lower(): v for k, v in (headers or {}).items()} if isinstance(headers, dict) else {}
     raw_cache_key = (
         body.get('prompt_cache_key')
+        or body.get('conversation_id')
+        or body.get('session_id')
         or (session or {}).get('prompt_cache_key')
         or (session or {}).get('session_id')
+        or (session or {}).get('conversation_id')
         or hdrs.get('session-id')
+        or hdrs.get('session_id')
         or hdrs.get('x-session-id')
+        or hdrs.get('conversation-id')
+        or hdrs.get('conversation_id')
+        or hdrs.get('x-conversation-id')
     )
     if isinstance(raw_cache_key, str) and raw_cache_key.strip():
         session_key = 'pk:' + hashlib.blake2b(raw_cache_key.strip().encode('utf-8'), digest_size=16).hexdigest()
     elif item_hashes:
-        seed = (model + '\0' + '\n'.join(base_parts) + '\0' + item_hashes[0]).encode('utf-8')
+        # Derive fallback session key from (model, first user/item hash) so small dynamic changes
+        # in system/developer instructions (e.g. timestamps) still find the warm thread.
+        seed = (model + '\0' + item_hashes[0]).encode('utf-8')
         session_key = 'm0:' + hashlib.blake2b(seed, digest_size=16).hexdigest()
     else:
         session_key = None

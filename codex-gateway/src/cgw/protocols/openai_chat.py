@@ -43,6 +43,9 @@ def parse(body, headers=None):
         'tools': body.get('tools') or [],
         'service_tier': body.get('service_tier'),
     }
+    for k in ('prompt_cache_key', 'conversation_id', 'session_id'):
+        if body.get(k):
+            resp_body[k] = body[k]
     if body.get('reasoning_effort'):
         resp_body['reasoning'] = {'effort': body['reasoning_effort']}
     return openai_responses.parse(resp_body, headers=headers)
