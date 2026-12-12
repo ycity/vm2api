@@ -439,8 +439,52 @@ def _decode_jwt_claims(token):
         return {}
 
 
-def write_auth(name, credential):
-    """Write official `$CODEX_HOME/auth.json` inside the isolated environment (0600, env UID)."""
+def _valid_vm2api_cred_path(credential_path):
+    """Only allow vm2api's per-slot `codex-credentials.json` under `/opt/vm2api/vms/<id>/`."""
+    if not isinstance(credential_path, str) or not credential_path.strip():
+        return None
+    p = Path(credential_path.strip())
+    if not p.is_absolute() or p.name != 'codex-credentials.json' or '..' in p.parts:
+        return None
+    base = Path(os.environ.get('CGW_VM2API_VMS_DIR') or '/opt/vm2api/vms').resolve()
+    try:
+        parent = p.parent.resolve()
+        parent.relative_to(base)
+    except (OSError, ValueError):
+        return None
+    if parent == base or p.is_symlink():
+        return None
+    return p
+
+
+def _write_vm2api_cred_file(credential_path, credential, meta):
+    target = _valid_vm2api_cred_path(credential_path)
+    if target is None:
+        return
+    email = (meta or {}).get('email') or credential.get('email') or None
+    acct_id = (meta or {}).get('account_id') or credential.get('chatgpt_account_id') or credential.get('account_id') or None
+    plan = (meta or {}).get('plan_type') or credential.get('chatgpt_plan_type') or None
+    exp = credential.get('expires_at') or (meta or {}).get('expires_at') or 0
+    row = {
+        'id': email or acct_id or 'codex',
+        'access_token': str(credential.get('access_token') or '').strip(),
+        'refresh_token': str(credential.get('refresh_token') or '').strip(),
+        'id_token': str(credential.get('id_token') or '').strip(),
+        'expires_at': exp,
+        'chatgpt_account_id': acct_id,
+        'email': email,
+    }
+    if plan:
+        row['chatgpt_plan_type'] = plan
+    if credential.get('chatgpt_subscription_active_until'):
+        row['chatgpt_subscription_active_until'] = credential['chatgpt_subscription_active_until']
+    atomic_write(target, json.dumps({'accounts': [row]}, indent=2) + '\n', mode=0o600, uid=0, gid=0)
+
+
+def write_auth(name, credential, credential_path=None):
+    """Write official `$CODEX_HOME/auth.json` inside the isolated environment (0600, env UID),
+    and when vm2api supplies its per-slot `credential_path`, mirror the ABI 2 single-writer file
+    (0600, root:root) so panel quota refresh, catalog sync, and STOP->START stay in sync."""
     need_root()
     check_name(name)
     reg = load_registry()
@@ -478,7 +522,51 @@ def write_auth(name, credential):
     }
     atomic_write(codex_home(name) / 'auth.json', json.dumps(auth_doc, indent=2) + '\n',
                  mode=0o600, uid=euid, gid=egid)
-    return read_auth_meta(name)
+    meta = read_auth_meta(name)
+    if credential_path:
+        _write_vm2api_cred_file(credential_path, credential, meta)
+    return meta
+
+
+def seed_auth_from_file(name, credential_path):
+    """Re-seed `$CODEX_HOME/auth.json` from vm2api's per-slot `codex-credentials.json` if present."""
+    need_root()
+    check_name(name)
+    if (codex_home(name) / 'auth.json').is_file():
+        return read_auth_meta(name)
+    src = _valid_vm2api_cred_path(credential_path)
+    if src is None or not src.is_file():
+        return {'present': False}
+    doc = load_json(src, {})
+    accounts = doc.get('accounts') if isinstance(doc.get('accounts'), list) else []
+    first = accounts[0] if accounts and isinstance(accounts[0], dict) else None
+    if not first or not (first.get('access_token') or first.get('refresh_token')):
+        return {'present': False}
+    return write_auth(name, first, credential_path=None)
+
+
+def sync_auth_to_file(name, credential_path):
+    """Mirror refreshed tokens from `$CODEX_HOME/auth.json` back to vm2api's `codex-credentials.json`."""
+    need_root()
+    check_name(name)
+    auth_path = codex_home(name) / 'auth.json'
+    if not auth_path.is_file():
+        return {'synced': False}
+    doc = load_json(auth_path, {})
+    tokens = doc.get('tokens') if isinstance(doc.get('tokens'), dict) else {}
+    if not (tokens.get('access_token') or tokens.get('refresh_token')):
+        return {'synced': False}
+    meta = read_auth_meta(name)
+    _write_vm2api_cred_file(credential_path, {
+        'access_token': tokens.get('access_token') or '',
+        'refresh_token': tokens.get('refresh_token') or '',
+        'id_token': tokens.get('id_token') or '',
+        'chatgpt_account_id': tokens.get('account_id') or meta.get('account_id') or '',
+        'email': meta.get('email'),
+        'expires_at': meta.get('expires_at') or 0,
+        'chatgpt_plan_type': meta.get('plan_type'),
+    }, meta)
+    return {'synced': True}
 
 
 def read_auth_meta(name):

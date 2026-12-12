@@ -58,7 +58,11 @@ def handle(req):
         envs.remove(req['name'])
         return {'removed': True, 'name': req['name']}
     if op == 'write_auth':
-        return envs.write_auth(req['name'], req.get('credential'))
+        return envs.write_auth(req['name'], req.get('credential'), credential_path=req.get('credential_path'))
+    if op == 'seed_auth_from_file':
+        return envs.seed_auth_from_file(req['name'], req.get('credential_path'))
+    if op == 'sync_auth_to_file':
+        return envs.sync_auth_to_file(req['name'], req.get('credential_path'))
     if op == 'read_auth_meta':
         return envs.read_auth_meta(req['name'])
     if op == 'remove_auth':
