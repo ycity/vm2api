@@ -32,7 +32,7 @@ GATEWAY_UNIT = 'antigravity-gateway.service'
 
 DEFAULTS = {'max_workers': 2, 'memory_max': '5G', 'cpu_quota': '300%'}
 LAUNCHER_TEXT = '#!/bin/sh\nexec %s -I -B %s cli "$@"\n' % (PYTHON, RUNNER)
-LIMITS = {'max_workers': (re.compile(r'^(?:[1-9]|[12]\d|3[0-2])$'), 'a whole number from 1 to 32'),
+LIMITS = {'max_workers': (re.compile(r'^(?:[1-9]|[1-9]\d|1[01]\d|12[0-8])$'), 'a whole number from 1 to 128'),
           'memory_max': (re.compile(r'^[1-9]\d*(K|M|G)$'), 'a size such as 5G'),
           'cpu_quota': (re.compile(r'^([1-9]\d?|1\d\d|200|300|400)%$'), '10% to 400%')}
 
