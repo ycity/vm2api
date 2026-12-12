@@ -137,6 +137,7 @@ antigravity-gateway/tests/run_all.sh ../vm2api       # 再加端到端契约，�
   - 系统提示词、`<tools>` 定义、冷启动历史以及任何超过 `prompt_limit`（默认 191,588 字节）的单条大消息/大工具输出自动经 `_meta.antigravity.systemPrompt.append` 承载，保证单次 `session/prompt` 永远不超过 `prompt_limit`；整段对话总上限改由 `context_limit`（默认 4 MiB）约束（不支持 `systemPrompt.append` 的 agent 仍按 `prompt_limit` 拒绝）。
   - 同一对话的增量多轮追问（按 `prompt_cache_key` 或 `配置 + 首条消息` 识别）直接复用已打开的 ACP 会话，仅发送新增 delta 消息（每 worker 最多保留 16 个空闲会话、空闲 24 小时回收，与 Gemini 隐式前缀缓存最长 24 小时的尽力而为保留窗口对齐），保持同一 `Conversation ID` 从而命中 Google 隐式前缀缓存（实测同档位多轮达 91%–97%）；中途切换思考档位不新建会话，历史编辑/压缩/工具或模型变更/worker 重启会自动关闭旧会话或透明冷启动回退，无脏状态泄漏。
   - `session/new` 默认附带 `_meta.disable_built_in_tools: true`（不支持时自动回退）。升级官方 CLI 后须重测 `session/prompt` 截尾阈值与 `systemPrompt.append` 行为。
+- **环境资料目录留存**：每个新建 ACP 会话都会在环境的 `.gemini/antigravity-acp/` 下留下 `conversations/`、`brain/`、`annotations/` 及 `log/` 记录；环境守护进程每 10 分钟清理一次超过 48 小时且不再活跃的会话记录、崩溃日志和已退出 worker 的日志，不触碰登录凭据、全局索引文件或仍在内存复用的会话。可通过环境单元的 `AGW_PROFILE_RETENTION_HOURS` 调整保留时长（默认 `48`，设为 `0` 关闭清理）。
 - `/v1/responses` 按 Codex 这类客户端的实际用法来读：自定义工具（客户端给出的语法会写进工具说明，这里的模型不像 OpenAI 的那样边写边受语法约束）、命名空间里的工具（含客户端侧独立联网搜索工具如 `web.run`）、内置的本地 shell 等工具，以及工具调用与结果、`agent_message`、`compaction`、中途的 developer 消息等输入项。两点局限：服务端托管的 `web_search`、`image_generation` 工具被忽略（网关本身不代搜，客户端侧声明的工具可正常调用）；思考摘要（`reasoning` 输出项）不返回。
 - 多账号池化（多个环境同时被调度）在真实账号上尚未验证过。
 - 一次提示的取消约需 1 秒生效。

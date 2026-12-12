@@ -420,6 +420,169 @@ async def test_stateful_sessions():
         await close(state)
 
 
+async def test_profile_retention_prune():
+    check('retention: default is 48h', envd._retention_seconds(None) == 48 * 3600, envd._retention_seconds(None))
+    check('retention: custom hours parsed', envd._retention_seconds('24') == 24 * 3600, envd._retention_seconds('24'))
+    check('retention: small positive value clamped to 1h', envd._retention_seconds('0.25') == 3600)
+    check('retention: zero and negative disable pruning',
+          envd._retention_seconds('0') == 0 and envd._retention_seconds('-12') == 0)
+    check('retention: invalid or non-finite falls back to default',
+          envd._retention_seconds('bogus') == 48 * 3600
+          and envd._retention_seconds('nan') == 48 * 3600
+          and envd._retention_seconds('inf') == 48 * 3600)
+
+    def age(path, seconds_ago, now_wall):
+        stamp = now_wall - seconds_ago
+        os.utime(path, (stamp, stamp))
+
+    with tempfile.TemporaryDirectory() as root:
+        now_wall = time.time()
+        old = 50 * 3600
+        ancient = 100 * 3600
+        fresh = 2 * 3600
+
+        state = daemon(root)
+        state.home = pathlib.Path(root) / 'home'
+        data = state.home / '.gemini' / 'antigravity-acp'
+        for sub in ('conversations', 'brain', 'annotations', 'crashes', 'log', 'cache', 'builtin', 'implicit'):
+            (data / sub).mkdir(parents=True, exist_ok=True)
+
+        # Core credentials & global indexes: must stay untouched even when ancient.
+        core_files = [
+            data / 'antigravity-oauth-token',
+            data / 'installation_id',
+            data / 'jetski_state.pbtxt',
+            data / 'conversation_summaries.db',
+            data / 'jetbox_summaries_proto.pb',
+            data / 'cli.log',
+            data / 'cache' / 'cached.bin',
+            data / 'builtin' / 'skill.md',
+            data / 'implicit' / 'item.pb',
+        ]
+        for path in core_files:
+            path.write_bytes(b'core')
+            age(path, ancient, now_wall)
+
+        # Expired session artifacts (should be pruned).
+        old_sid = '11111111-1111-1111-1111-111111111111'
+        old_conv = data / 'conversations' / (old_sid + '.db')
+        old_conv.write_bytes(b'x' * 2048)
+        old_wal = data / 'conversations' / (old_sid + '.db-wal')
+        old_wal.write_bytes(b'w' * 512)
+        old_brain = data / 'brain' / old_sid
+        (old_brain / 'nested').mkdir(parents=True)
+        old_brain_file = old_brain / 'nested' / 'note.txt'
+        old_brain_file.write_bytes(b'b' * 1024)
+        old_annot = data / 'annotations' / (old_sid + '.pbtxt')
+        old_annot.write_bytes(b'a' * 128)
+        old_crash = data / 'crashes' / ('crash_99999_' + old_sid + '.log')
+        old_crash.write_bytes(b'c' * 64)
+        old_log = data / 'log' / 'acp-server-20261210_010203-99999.log'
+        old_log.write_bytes(b'l' * 256)
+        for path in (old_conv, old_wal, old_brain_file, old_brain / 'nested', old_brain, old_annot, old_crash, old_log):
+            age(path, old, now_wall)
+
+        # Fresh session artifacts (should be preserved).
+        fresh_sid = '22222222-2222-2222-2222-222222222222'
+        fresh_conv = data / 'conversations' / (fresh_sid + '.db')
+        fresh_conv.write_bytes(b'fresh')
+        fresh_brain = data / 'brain' / fresh_sid
+        fresh_brain.mkdir()
+        (fresh_brain / 'note.txt').write_bytes(b'fresh')
+        fresh_annot = data / 'annotations' / (fresh_sid + '.pbtxt')
+        fresh_annot.write_bytes(b'fresh')
+        fresh_crash = data / 'crashes' / ('crash_88888_' + fresh_sid + '.log')
+        fresh_crash.write_bytes(b'fresh')
+        fresh_log = data / 'log' / 'acp-server-20261212_010203-88888.log'
+        fresh_log.write_bytes(b'fresh')
+        for path in (fresh_conv, fresh_brain / 'note.txt', fresh_brain, fresh_annot, fresh_crash, fresh_log):
+            age(path, fresh, now_wall)
+
+        # Expired session that is still open or pending close on an active worker (must be preserved).
+        active_sid = '33333333-3333-3333-3333-333333333333'
+        pending_sid = '44444444-4444-4444-4444-444444444444'
+        active_pid = 424242
+        worker = envd.Worker(1)
+        worker.client = type('FakeClient', (), {'alive': True, 'process': type('P', (), {'pid': active_pid})()})()
+        worker_ws = pathlib.Path(root) / 'ws'
+        worker_ws.mkdir()
+        worker.sessions[active_sid] = envd.CachedSession(None, worker_ws, 'm1', None)
+        worker.pending_close.add(pending_sid)
+        state.workers.append(worker)
+
+        active_conv = data / 'conversations' / (active_sid + '.db')
+        active_conv.write_bytes(b'active')
+        active_brain = data / 'brain' / active_sid
+        active_brain.mkdir()
+        active_annot = data / 'annotations' / (pending_sid + '.pbtxt')
+        active_annot.write_bytes(b'pending')
+        active_log = data / 'log' / ('acp-server-20261210_010203-%d.log' % active_pid)
+        active_log.write_bytes(b'active-log')
+        for path in (active_conv, active_brain, active_annot, active_log):
+            age(path, old, now_wall)
+
+        # Directory with old top-level mtime but a recent nested file (must be preserved).
+        mixed_sid = '55555555-5555-5555-5555-555555555555'
+        mixed_brain = data / 'brain' / mixed_sid
+        (mixed_brain / 'sub').mkdir(parents=True)
+        mixed_nested = mixed_brain / 'sub' / 'recent.txt'
+        mixed_nested.write_bytes(b'recent')
+        age(mixed_nested, fresh, now_wall)
+        age(mixed_brain / 'sub', old, now_wall)
+        age(mixed_brain, old, now_wall)
+
+        # Symlink pointing outside the profile (must never be followed or deleted).
+        outside = pathlib.Path(root) / 'outside.txt'
+        outside.write_bytes(b'keep-me')
+        age(outside, ancient, now_wall)
+        symlink_entry = data / 'conversations' / '66666666-6666-6666-6666-666666666666.db'
+        os.symlink(outside, symlink_entry)
+
+        # Disabled retention (0) removes nothing.
+        state.profile_retention_seconds = 0
+        check('prune: retention=0 disables pruning', state._prune_profile(now_wall) == (0, 0) and old_conv.exists())
+
+        # Deferred while usage_running or login_running is True.
+        state.profile_retention_seconds = 48 * 3600
+        state.usage_running = True
+        await state._reap()
+        check('prune: deferred while usage_running is True',
+              old_conv.exists() and getattr(state, '_last_profile_sweep', None) is None)
+        state.usage_running = False
+        state.login_running = True
+        await state._reap()
+        check('prune: deferred while login_running is True',
+              old_conv.exists() and getattr(state, '_last_profile_sweep', None) is None)
+        state.login_running = False
+
+        # Run actual prune through _reap() and verify every keep/delete rule.
+        await state._reap()
+        check('prune: expired session files, crash log and dead worker log removed',
+              not old_conv.exists() and not old_wal.exists() and not old_brain.exists()
+              and not old_annot.exists() and not old_crash.exists() and not old_log.exists())
+        check('prune: fresh session files and logs preserved',
+              fresh_conv.exists() and fresh_brain.exists() and fresh_annot.exists()
+              and fresh_crash.exists() and fresh_log.exists())
+        check('prune: active sessions, pending_close and active worker log preserved',
+              active_conv.exists() and active_brain.exists() and active_annot.exists() and active_log.exists())
+        check('prune: brain dir with recent nested file preserved',
+              mixed_brain.exists() and mixed_nested.exists())
+        check('prune: credentials, global indexes and sibling dirs untouched',
+              all(path.exists() for path in core_files))
+        check('prune: symlink not deleted and outside target intact',
+              symlink_entry.is_symlink() and outside.exists())
+
+        # Interval throttling: another newly aged file is not swept until PROFILE_SWEEP_INTERVAL elapses.
+        extra_old = data / 'conversations' / '77777777-7777-7777-7777-777777777777.db'
+        extra_old.write_bytes(b'extra')
+        age(extra_old, old, now_wall)
+        await state._reap()
+        check('prune: _reap respects sweep interval before sweeping again', extra_old.exists())
+        state._last_profile_sweep -= envd.PROFILE_SWEEP_INTERVAL + 1
+        await state._reap()
+        check('prune: _reap sweeps again once sweep interval elapses', not extra_old.exists())
+
+
 async def main():
     test_usage_answer()
     test_usage_command()
@@ -427,6 +590,7 @@ async def main():
     await test_usage_not_beside_a_turn()
     await test_notices_are_taken()
     await test_stateful_sessions()
+    await test_profile_retention_prune()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()
     await test_silent_worker_is_replaced()
