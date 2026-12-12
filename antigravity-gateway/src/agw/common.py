@@ -29,7 +29,7 @@ ENV_UID_MAX = 31999
 GATEWAY_PORT = 8791
 RELAY_HTTP_PORT = 3128
 RELAY_SOCKS_PORT = 1080
-WORKER_IDLE_SECONDS = 600
+WORKER_IDLE_SECONDS = 24 * 3600
 WORKER_START_TIMEOUT = 300
 
 # vm2api's control plane commands this gateway as its "Gemini host" over VM2API_DIR's socket. The
