@@ -49,6 +49,11 @@ DISABLED_BUILTIN_FEATURES = {
     'goals': False,
     'tool_suggest': False,
     'daemon_auto_start': False,
+    'multi_agent': False,
+    'plugins': False,
+    'image_generation': False,
+    'hooks': False,
+    'pets': False,
 }
 
 APPROVAL_METHODS = {
@@ -156,6 +161,8 @@ def _classify_turn_error(turn_error):
         return {'status': 429, 'code': 'usage_limit_reached', 'message': message}
     if info_key == 'contextWindowExceeded' or 'context length' in lower_msg or 'context window' in lower_msg:
         return {'status': 400, 'code': 'context_length_exceeded', 'message': message}
+    if info_key == 'modelNotFound' or 'not supported when using codex' in lower_msg or 'model_not_found' in lower_msg:
+        return {'status': 400, 'code': 'model_not_found', 'message': message}
     if info_key == 'badRequest' or http_status == 400:
         return {'status': 400, 'code': 'invalid_request', 'message': message}
     if info_key in ('httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected',
