@@ -217,7 +217,7 @@ class Daemon:
         self.home = env_home(name)
         self.tmp = env_tmp(name)
         self.work = env_work(name)
-        self.max_workers = max(1, min(16, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
+        self.max_workers = max(1, min(32, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
         self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
         self.workers = []

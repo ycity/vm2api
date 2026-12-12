@@ -22,8 +22,8 @@ How to answer
 - Answer the LAST message of the conversation; the earlier messages are context.
 - Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
-- You have no tools of your own here. Do not read files, run commands, search, or ask for permission; everything the answer needs is in the request.
-- The <tools> section lists functions the application can run for the user. You may ask for them, never run them yourself, and never invent their results.
+- Never invoke any built-in or native agent tool of your own (such as reading files, running shell commands, searching the web, or asking for permission yourself).
+- The <tools> section lists functions the application can run for the user (which may include shell, file, or web search tools). Whenever the last message needs an action or lookup covered by a listed tool, request it via <tool_calls>; never run it yourself and never invent its results.
 
 When to call a tool
 - Ask for a tool when the last message needs something a listed tool does and the information is not already in the conversation.

@@ -32,7 +32,7 @@ GATEWAY_UNIT = 'antigravity-gateway.service'
 
 DEFAULTS = {'max_workers': 2, 'memory_max': '5G', 'cpu_quota': '300%'}
 LAUNCHER_TEXT = '#!/bin/sh\nexec %s -I -B %s cli "$@"\n' % (PYTHON, RUNNER)
-LIMITS = {'max_workers': (re.compile(r'^[1-8]$'), 'a whole number from 1 to 8'),
+LIMITS = {'max_workers': (re.compile(r'^(?:[1-9]|[12]\d|3[0-2])$'), 'a whole number from 1 to 32'),
           'memory_max': (re.compile(r'^[1-9]\d*(K|M|G)$'), 'a size such as 5G'),
           'cpu_quota': (re.compile(r'^([1-9]\d?|1\d\d|200|300|400)%$'), '10% to 400%')}
 
@@ -120,13 +120,13 @@ BindReadOnlyPaths={root}/identity/hosts:/etc/hosts
 Environment=AGW_MAX_WORKERS={max_workers}
 MemoryMax={memory_max}
 CPUQuota={cpu_quota}
-TasksMax=512
+TasksMax={tasks_max}
 SyslogIdentifier=agw-env-{name}
 
 [Install]
 WantedBy=multi-user.target
 '''.format(name=name, user=env_user(name), group=env_group(name), python=PYTHON, runner=RUNNER,
-           hardening=HARDENING, root=root, **spec)
+           hardening=HARDENING, root=root, tasks_max=max(512, int(spec['max_workers']) * 128), **spec)
 
 
 def gateway_unit():

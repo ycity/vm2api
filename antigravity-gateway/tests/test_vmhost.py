@@ -411,7 +411,10 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 3})
     check('concurrency-set: kept and shown', status == 200 and body['max_concurrency'] == 3
           and helper.calls[-1]['max_workers'] == 3 and read_registry()['envs']['alpha']['max_workers'] == 3, body)
-    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 9})
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 20})
+    check('concurrency-set: up to 32 is accepted', status == 200 and body['max_concurrency'] == 20
+          and helper.calls[-1]['max_workers'] == 20 and read_registry()['envs']['alpha']['max_workers'] == 20, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 33})
     check('concurrency-set: above what an environment takes here is refused', status == 400 and body['code'] == 'gemini_invalid_request', body)
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 2})
     check('concurrency-set: back to two', status == 200 and body['max_concurrency'] == 2)

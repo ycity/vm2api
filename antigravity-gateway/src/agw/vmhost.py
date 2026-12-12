@@ -536,7 +536,7 @@ class Host:
             raise Problem(400, 'gemini_invalid_environment',
                           'a name, a proxy and an id of the form gemini-<24 hex> are needed')
         limit = body.get('max_concurrency')
-        limit = max(1, min(8, limit)) if isinstance(limit, int) and not isinstance(limit, bool) else 2
+        limit = max(1, min(32, limit)) if isinstance(limit, int) and not isinstance(limit, bool) else 2
         identity = {key: body[key] for key in ('computer_profile', 'system_files') if isinstance(body.get(key), dict)} or None
         name = panel_name(identifier)
         if name in (load_registry().get('envs') or {}):
@@ -707,8 +707,8 @@ class Host:
         limit = body.get('max_concurrency')
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 64:
             raise Problem(400, 'gemini_invalid_request', 'max_concurrency must be a whole number from 1 to 64')
-        if limit > 8:
-            raise Problem(400, 'gemini_invalid_request', 'an environment here takes at most 8 turns at once')
+        if limit > 32:
+            raise Problem(400, 'gemini_invalid_request', 'an environment here takes at most 32 turns at once')
         idle = self.idle(name)
         await self.ask('workers', name=name, max_workers=limit, restart=idle)
         self.gateway.refresh()
