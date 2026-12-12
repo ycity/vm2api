@@ -232,6 +232,21 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and raw.endswith(b'data: [DONE]\n\n') and text.startswith('Hello from') and finishes[-1] == 'stop', raw[:200])
     check('chat stream: usage frame when asked for', any(event.get('usage', {}).get('total_tokens') == 154 for event in events), events[-2:])
 
+    # ---- notices and compaction updates: taken as the client said it would, and no part of the answer
+    said('NOTICE\nHello from alpha.')
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'notice test'}]))
+    body = json.loads(raw) if status == 200 else {}
+    check('notices: a session notice and compaction updates before the answer are not part of it',
+          status == 200 and body['choices'][0]['message']['content'] == 'Hello from alpha.'
+          and body['choices'][0]['finish_reason'] == 'stop' and 'Context low' not in raw.decode(), raw[:300])
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'notice test'}], stream=True))
+    events = frames(raw)
+    check('notices: nor of the stream',
+          status == 200 and ''.join((event['choices'][0]['delta'].get('content') or '') for event in events if event.get('choices'))
+          == 'Hello from alpha.' and 'Context low' not in raw.decode(), raw[:300])
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
     # ---- tool calls
     said('<tool_calls>[{"name": "get_weather", "arguments": {"city": "Paris"}}]</tool_calls>')
     tools = [{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Weather by city',

@@ -257,6 +257,53 @@ def test_usage_answer():
     check('usage: nothing understandable gives no group', envd.usage_groups({}) == [] and envd.usage_groups([]) == [])
 
 
+def test_usage_command():
+    """The quota command T3 Code runs, on a runtime that has it; the print mode on one that may not."""
+    state = envd.Daemon.__new__(envd.Daemon)
+    state.runtime = {'path': '/usr/local/bin/antigravity'}
+    command = state.usage_argv
+
+    def version(text):
+        state.runtime['version'] = text
+        return command()
+
+    check('usage: `agy usage --json` from 1.5.22 on, the first release with it',
+          all(version(text) == ['/usr/local/bin/antigravity', 'usage', '--json'] for text in ('1.5.22', '1.5.28', '1.6.0', '2.0.0')))
+    old = ['/usr/local/bin/antigravity', '-p', '/usage', '--output-format', 'json', '--print-timeout', '12s']
+    check('usage: print mode on an older runtime, or one whose version is not known',
+          all(version(text) == old for text in ('1.5.21', '1.4.9', '0.9.0', '', None, 'unknown', '1.5')),
+          [version('1.5.21'), version('')])
+
+
+async def test_notices_are_taken():
+    """An agent that sends a notice and compaction updates, as it may once the client says it takes them:
+    the answer is still the answer, and the run's line in the journal says what was noticed."""
+    lines = []
+    original = envd.log
+    envd.log = lambda component, message: lines.append(message)
+    try:
+        with tempfile.TemporaryDirectory() as root:
+            state = daemon(root)
+            kinds = []
+
+            def send(event):
+                if event.get('type') == 'update':
+                    kinds.append(event['update'].get('sessionUpdate'))
+
+            task = asyncio.create_task(state.op_run({'blocks': [{'type': 'text', 'text': 'NOTICE hello'}], 'run_id': 'r-notice', 'timeout': 30}, send))
+            answer = await finished(task)
+            await close(state)
+    finally:
+        envd.log = original
+    check('notices: they reach the gateway as updates, apart from the answer and before it',
+          kinds[:4] == ['notice', 'compaction_update', 'compaction_summary_chunk', 'compaction_update']
+          and 'agent_message_chunk' in kinds[4:], kinds)
+    check('notices: the turn ends as any other does', isinstance(answer, dict) and answer.get('stopReason') == 'end_turn', answer)
+    noted = [line for line in lines if line.startswith('run r-notice on worker')]
+    check('notices: the run\'s line in the journal names what the agent noticed, not what was said',
+          len(noted) == 1 and 'notices: warning: Context low' in noted[0] and 'below 10%' not in noted[0], lines[-3:])
+
+
 def test_profile_link():
     with tempfile.TemporaryDirectory() as root:
         base = pathlib.Path(root) / 'fresh' / '.gemini'
@@ -375,8 +422,10 @@ async def test_stateful_sessions():
 
 async def main():
     test_usage_answer()
+    test_usage_command()
     test_profile_link()
     await test_usage_not_beside_a_turn()
+    await test_notices_are_taken()
     await test_stateful_sessions()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()

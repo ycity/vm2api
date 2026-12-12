@@ -34,6 +34,7 @@ failures = []
 PROXY = 'http://user:secret@203.0.113.1:8080'
 OTHER = 'socks5h://other:secret@203.0.113.2:1080'
 TOOL_REPLY = '<tool_calls>[{"name": "get_weather", "arguments": {"city": "Paris"}}]</tool_calls>'
+SPACING = 4                    # seconds between two automatic usage queries of one environment, in the gateway under test
 
 
 def check(label, condition, detail=''):
@@ -255,7 +256,7 @@ def main():
               'request_seconds': 30, 'cooldown_seconds': 2, 'offline_seconds': 2, 'failure_limit': 2, 'sticky_wait': 1,
               'probe_seconds': 3600, 'busy_seconds': 1,
               'vm2api': {'socket': str(control), 'admin': str(helper_path), 'remote': str(control), 'identity_dir': str(identity_dir),
-                         'probe_seconds': 3600, 'usage_seconds': 1, 'busy_seconds': 1, 'ttl_ms': 110000}}
+                         'probe_seconds': 3600, 'usage_seconds': 1, 'usage_spacing': SPACING, 'busy_seconds': 1, 'ttl_ms': 110000}}
     config_path = root / 'gateway.json'
     config_path.write_text(json.dumps(config))
     gateway_log = open(root / 'gateway.out', 'w')
@@ -354,6 +355,25 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     def runs(name):
         return [hit for hit in hits(name) if hit.get('op') == 'run']
 
+    def usage(name):
+        """Every time the environment's daemon was asked for the account's usage, oldest first."""
+        return [hit for hit in hits(name) if hit.get('op') == 'usage']
+
+    def account(identifier):
+        """What the panel is shown of an environment's account, or an empty object if it cannot be read."""
+        answer = op('get', {'id': identifier})
+        return answer[1].get('account') or {} if isinstance(answer[1], dict) else {}
+
+    def settled(name, seconds=SPACING + 2.5):
+        """How many usage reads the environment has had, once none has come for longer than the spacing and
+        a turn of the background loop: none was due, so what comes next is what a test makes due."""
+        stable, since = len(usage(name)), time.time()
+        while time.time() - since < seconds:
+            time.sleep(0.25)
+            if len(usage(name)) != stable:
+                stable, since = len(usage(name)), time.time()
+        return stable
+
     def sign_in_by_hand(name):
         """What `agw env login` does: the official sign-in, started from the command line and not through vm2api."""
         async def go():
@@ -386,10 +406,20 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     check('view: model catalog, usage fields and account state', first['account']['state'] == 'ok'
           and first['account']['model_catalog'][0] == {'id': 'ag-fake-pro', 'provider': 'openai', 'quota_group': '3p'}
           and [entry['id'] for entry in first['account']['model_catalog']] == first['models']
-          and first['account']['quota_groups'] == [] and first['account']['usage_source'] == '', json.dumps(first['account'])[:300])
+          and (first['account']['usage_source'] == 'agy_usage') == bool(first['account']['quota_groups']), json.dumps(first['account'])[:300])
     check('view: concurrency, telemetry, no identity that was never sent', first['max_concurrency'] == 2 and first['telemetry_enabled']
           and 'computer_profile' not in first, json.dumps(first)[:300])
     check('view: no token material of any kind', not any(word in json.dumps(first).lower() for word in ('refresh', 'access_token', 'secret')))
+
+    # ---- usage: read as T3 Code reads it, by use and not by the clock -----------------------------------------------
+
+    known = until(lambda: (lambda current: current if current.get('usage_source') == 'agy_usage' and current['quota_groups']
+                           else None)(account(alpha)))
+    check('usage: read by the background loop once, nothing being known about it', bool(known) and len(usage('alpha')) == 1
+          and known['quota_groups'][0]['windows'][0]['id'] == 'gemini-5h' and known['usage_probed_at'], json.dumps(known)[:300])
+    asked = len(usage('alpha'))
+    time.sleep(SPACING + 1)
+    check('usage: an environment at rest is not asked again', len(usage('alpha')) == asked, usage('alpha')[asked:])
 
     status, body = op('get', {'id': alpha})
     check('get: one environment', status == 200 and body['id'] == alpha)
@@ -397,6 +427,12 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     check('get: an unknown environment is not found', status == 404 and body['code'] == 'gemini_environment_not_found', body)
     status, body = op('refresh', {'id': alpha, 'proxy_id': 'px-test', 'proxy_url': PROXY})
     check('refresh: answers at once with the current state', status == 200 and body['auth_state'] == 'authorized')
+    check('usage: the panel having asked about it, the quota is read once the spacing has passed',
+          until(lambda: len(usage('alpha')) == asked + 1, 10), usage('alpha')[asked:])
+    status, body = op('refresh', {'id': alpha, 'proxy_id': 'px-test', 'proxy_url': PROXY, 'periodic': True})
+    time.sleep(SPACING)
+    check('usage: a refresh on the control plane\'s rounds reads nothing while the environment rests',
+          status == 200 and len(usage('alpha')) == asked + 1, usage('alpha')[asked + 1:])
     status, body = op('warm', {'id': alpha})
     check('warm: answers without touching the environment', status == 200 and body['id'] == alpha
           and not [hit for hit in hits('alpha') if hit.get('op') not in ('run', 'usage')])
@@ -447,6 +483,22 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     time.sleep(1.3)
     status, body = op('usage-probe', {'id': alpha, 'proxy_url': PROXY, 'timeout_ms': 20000})
     check('usage-probe: ... and asked again once it is due', status == 200 and body['ok'] is True, body)
+    # A read the background loop makes that fails leaves the last good answer in place, with its own time.
+    good = body['usage_probed_at']
+    cue('alpha', 'usage', json.dumps({'ok': False, 'message': 'not signed in'}))
+    asked = len(usage('alpha'))
+    time.sleep(SPACING)
+    op('refresh', {'id': alpha, 'proxy_id': 'px-test', 'proxy_url': PROXY})
+    came = until(lambda: len(usage('alpha')) == asked + 1, 10)
+    time.sleep(0.5)
+    kept = account(alpha)
+    check('usage: a read of the background loop that fails leaves the last good answer in place, with its own time',
+          came and kept.get('usage_source') == 'agy_usage' and kept.get('usage_probed_at') == good
+          and bool(kept.get('quota_groups')), json.dumps(kept)[:300])
+    cue('alpha', 'usage', None)
+    time.sleep(SPACING)
+    check('usage: ... and the environment is not asked again while it rests', len(usage('alpha')) == asked + 1,
+          usage('alpha')[asked + 1:])
 
     for name in ('token-refresh', 'credential-json', 'authorize-rt', 'fingerprint-reset', 'redeem', 'license-status',
                  'terminal-start', 'ensure-payload', 'maintenance-status', 'test-chat'):
@@ -522,6 +574,18 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
         check('%s wire: generateContent frames up to STOP, built-in tools tolerated' % wire, status == 200
               and ''.join(part.get('text') or '' for frame in frames[:-1] for part in frame['candidates'][0]['content']['parts'])
               == 'Hello from alpha.' and frames[-1]['candidates'][0]['finishReason'] == 'STOP', (status, raw[:400]))
+    # Turns make the quota be read again, but never sooner than the spacing after the read before.
+    reads = settled('alpha')
+    turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    first = until(lambda: len(usage('alpha')) > reads, 10)
+    for _ in range(2):                                 # both end within a second of the read they follow
+        turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    came = until(lambda: len(usage('alpha')) > reads + 1, SPACING + 8)
+    gap = usage('alpha')[-1]['at'] - usage('alpha')[-2]['at']
+    check('usage: turns having ended on the environment, its quota is read again', bool(first) and bool(came)
+          and len(usage('alpha')) == reads + 2, usage('alpha')[reads:])
+    check('usage: ... and never sooner than the spacing after the read before, whatever the turns do',
+          len(usage('alpha')) == reads + 2 and gap >= SPACING - 0.3, gap)
     status, kind, raw = turn(found, 'anthropic', {'model': 'ag-fake-pro', 'messages': 'not a list'})
     check('a body that does not fit the wire protocol is refused', status == 400, raw[:200])
 
@@ -568,11 +632,30 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     said('beta', 'AUTH_FAIL')
     status, kind, raw = turn(found, 'anthropic', {'model': 'ag-fake-pro', 'max_tokens': 64, 'stream': True, 'messages': message})
     check('a sign-in that failed again', status == 503 and json.loads(raw)['code'] == 'gemini_oauth_required', (status, raw[:300]))
+    reads = len(usage('beta'))
+    settled('beta')
+    check('usage: an environment known to be signed out is not asked', len(usage('beta')) == reads, usage('beta')[reads:])
     said('beta', 'Hello from beta.')
     answered = sign_in_by_hand('beta')
     check('... then signed in again from the command line', (answered or {}).get('auth', {}).get('signed_in') is True, answered)
     check('... the panel follows by itself', until(lambda: op('get', {'id': beta})[1].get('auth_state') == 'authorized', 15),
           op('get', {'id': beta})[1].get('auth_state'))
+    check('usage: signed in again, the quota is read anew', until(lambda: len(usage('beta')) > reads, 10), reads)
+
+    # A turn that runs out of the account's quota is followed by a read at once, not once the spacing has passed.
+    found = target(beta)
+    reads = settled('beta')
+    turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    due = until(lambda: len(usage('beta')) > reads, 10)          # the turn's end made this one due
+    said('beta', 'QUOTA_FAIL')
+    status, kind, raw = turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    came = until(lambda: len(usage('beta')) > reads + 1, SPACING)
+    gap = usage('beta')[-1]['at'] - usage('beta')[-2]['at']
+    check('usage: a turn that ran out of the account\'s quota is followed by a read at once',
+          due and came and status == 429 and len(usage('beta')) == reads + 2 and gap < SPACING, (status, gap, usage('beta')[reads:]))
+    said('beta', 'Hello from beta.')
+    check('quota: the environment serves again once its cooldown is over',
+          until(lambda: turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})[0] == 200, 12))
 
     # ---- busy, cancel, tools ----------------------------------------------------------------------------------------
 
