@@ -89,7 +89,9 @@ def format_json(parsed_req, result):
     text = result.get('text') or ''
     if text:
         blocks.append({'type': 'text', 'text': text})
+    tool_maps = parsed_req.get('tool_maps')
     for call in result.get('tool_calls') or []:
+        orig_ns, orig_name = openai_responses.restore_tool_call(call, tool_maps)
         try:
             inp = json.loads(call.get('arguments') or '{}')
         except ValueError:
@@ -97,7 +99,7 @@ def format_json(parsed_req, result):
         blocks.append({
             'type': 'tool_use',
             'id': call.get('call_id') or new_id('toolu'),
-            'name': call.get('name') or '',
+            'name': openai_responses._full_name(orig_name, orig_ns),
             'input': inp if isinstance(inp, dict) else {'value': inp},
         })
     stop = result.get('stop_reason') or 'end_turn'
@@ -188,6 +190,7 @@ class StreamEmitter:
             }))
         elif kind == 'tool_call':
             call = event.get('call') or {}
+            orig_ns, orig_name = openai_responses.restore_tool_call(call, self.parsed_req.get('tool_maps'))
             frames.extend(self._start())
             frames.extend(self._close_open())
             self.has_tools = True
@@ -197,7 +200,7 @@ class StreamEmitter:
             frames.append(sse('content_block_start', {
                 'type': 'content_block_start', 'index': self.block_index,
                 'content_block': {'type': 'tool_use', 'id': call.get('call_id') or new_id('toolu'),
-                                  'name': call.get('name') or '', 'input': {}},
+                                  'name': openai_responses._full_name(orig_name, orig_ns), 'input': {}},
             }))
             frames.append(sse('content_block_delta', {
                 'type': 'content_block_delta', 'index': self.block_index,

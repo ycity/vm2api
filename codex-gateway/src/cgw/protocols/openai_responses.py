@@ -7,12 +7,29 @@ and parked `item/tool/call` responses, and formats streaming events back to stan
 SSE frames or complete JSON responses."""
 import hashlib
 import json
+import re
 
 from ..api import ApiError, estimate_tokens, new_id, now, sse, token_counts
 
 BUILTIN_CLIENT_TOOLS = ('local_shell', 'shell', 'apply_patch', 'computer', 'computer_use_preview', 'tool_search')
 OUTPUT_KINDS = ('function_call_output', 'custom_tool_call_output', 'local_shell_call_output',
                 'shell_call_output', 'apply_patch_call_output', 'computer_call_output', 'tool_search_output')
+RESERVED_TOOL_NAMESPACES = frozenset({
+    'functions',
+    'web',
+    'multi_tool_use',
+    'python',
+    'browser',
+    'computer',
+    'container',
+    'file_search',
+    'terminal',
+    'tool_search',
+    'mcp',
+})
+VALID_TOOL_IDENT_RE = re.compile(r'^[a-zA-Z0-9_-]+$')
+MAX_NAMESPACE_NAME_LEN = 64
+MAX_NAMESPACE_DESC_LEN = 1024
 LOCAL_SHELL_DESCRIPTION = 'Runs a command on the computer and returns what it printed.'
 LOCAL_SHELL_SCHEMA = {
     'type': 'object',
@@ -32,44 +49,227 @@ def _full_name(name, namespace=None):
     return ('%s.%s' % (ns, name)) if ns and ns != 'functions' else name
 
 
-def _convert_tools(raw_tools):
-    """Convert Responses API `tools` into official `codex app-server` `dynamicTools` + metadata."""
-    dynamic_tools = []
-    tool_kinds = {}       # full_name -> 'function'|'custom'|'local_shell'|...
-    web_search = 'disabled'
+def _normalize_orig_namespace(namespace):
+    ns = str(namespace or '').strip()
+    return '' if ns == 'functions' else ns
+
+
+def _is_reserved_namespace(name):
+    low = name.lower()
+    return low in RESERVED_TOOL_NAMESPACES or low.startswith('mcp__')
+
+
+def _is_reserved_tool_name(name):
+    return name.lower().startswith('mcp__')
+
+
+def _safe_ident(raw):
+    cleaned = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(raw or '')).strip('_')
+    return cleaned or 'x'
+
+
+def _fit_ident(prefix, raw, max_len=None, suffix=''):
+    base = prefix + _safe_ident(raw)
+    if max_len is None or len(base) + len(suffix) <= max_len:
+        return base + suffix
+    digest = hashlib.blake2b(str(raw).encode('utf-8'), digest_size=4).hexdigest()
+    tail = '_' + digest + suffix
+    keep = max(len(prefix), max_len - len(tail))
+    return base[:keep] + tail
+
+
+def _alloc_wire_namespace(orig_ns, used_wire_ns, reserved_direct_ns):
+    if (orig_ns and len(orig_ns) <= MAX_NAMESPACE_NAME_LEN
+            and VALID_TOOL_IDENT_RE.match(orig_ns)
+            and not _is_reserved_namespace(orig_ns)
+            and orig_ns not in used_wire_ns):
+        used_wire_ns.add(orig_ns)
+        return orig_ns
+    cand = _fit_ident('ns_', orig_ns, max_len=MAX_NAMESPACE_NAME_LEN)
+    if cand not in used_wire_ns and cand not in reserved_direct_ns:
+        used_wire_ns.add(cand)
+        return cand
+    idx = 2
+    while True:
+        cand = _fit_ident('ns_', orig_ns, max_len=MAX_NAMESPACE_NAME_LEN, suffix='_%d' % idx)
+        if cand not in used_wire_ns and cand not in reserved_direct_ns:
+            used_wire_ns.add(cand)
+            return cand
+        idx += 1
+
+
+def _alloc_wire_tool_name(orig_name, used_wire_names, reserved_direct_names):
+    if (orig_name and VALID_TOOL_IDENT_RE.match(orig_name)
+            and not _is_reserved_tool_name(orig_name)
+            and orig_name not in used_wire_names):
+        used_wire_names.add(orig_name)
+        return orig_name
+    cand = _fit_ident('fn_', orig_name)
+    if cand not in used_wire_names and cand not in reserved_direct_names:
+        used_wire_names.add(cand)
+        return cand
+    idx = 2
+    while True:
+        cand = _fit_ident('fn_', orig_name, suffix='_%d' % idx)
+        if cand not in used_wire_names and cand not in reserved_direct_names:
+            used_wire_names.add(cand)
+            return cand
+        idx += 1
+
+
+def _precollect_direct_names(raw_tools, parent_ns, direct_ns, direct_tools_by_ns):
     for tool in raw_tools or []:
         if not isinstance(tool, dict):
-            raise ApiError(400, 'each tool must be an object', 'invalid_request_error', param='tools')
+            continue
         kind = str(tool.get('type') or '')
-        if kind.startswith('web_search'):
-            web_search = 'live'
-            continue
-        if kind == 'image_generation':
-            continue
         if kind == 'namespace' and isinstance(tool.get('tools'), list):
-            ns_name = str(tool.get('name') or '').strip()
-            ns_desc = str(tool.get('description') or '')
-            nested_specs = []
-            for sub in tool.get('tools') or []:
-                if not isinstance(sub, dict):
-                    continue
-                sub_spec, sub_kind, sub_name = _convert_single_tool(sub, ns_name)
-                if sub_spec is not None:
-                    nested_specs.append(sub_spec)
-                    tool_kinds[_full_name(sub_name, ns_name)] = sub_kind
-            if ns_name and nested_specs:
-                dynamic_tools.append({
-                    'type': 'namespace',
-                    'name': ns_name,
-                    'description': ns_desc,
-                    'tools': nested_specs,
-                })
+            raw_ns = _normalize_orig_namespace(tool.get('name'))
+            eff_ns = ('%s_%s' % (parent_ns, raw_ns)) if (parent_ns and raw_ns) else (raw_ns or parent_ns)
+            if (eff_ns and len(eff_ns) <= MAX_NAMESPACE_NAME_LEN
+                    and VALID_TOOL_IDENT_RE.match(eff_ns)
+                    and not _is_reserved_namespace(eff_ns)):
+                direct_ns.add(eff_ns)
+            _precollect_direct_names(tool.get('tools'), eff_ns, direct_ns, direct_tools_by_ns)
             continue
-        spec, tkind, tname = _convert_single_tool(tool, '')
-        if spec is not None:
-            dynamic_tools.append(spec)
-            tool_kinds[tname] = tkind
-    return dynamic_tools, tool_kinds, web_search
+        if kind == 'function':
+            src = tool.get('function') if isinstance(tool.get('function'), dict) else tool
+            tname = str(src.get('name') or '').strip()
+        elif kind == 'custom':
+            src = tool.get('custom') if isinstance(tool.get('custom'), dict) else tool
+            tname = str(src.get('name') or tool.get('name') or '').strip()
+        elif kind in BUILTIN_CLIENT_TOOLS:
+            tname = 'computer' if kind == 'computer_use_preview' else kind
+        else:
+            tname = ''
+        if tname and VALID_TOOL_IDENT_RE.match(tname) and not _is_reserved_tool_name(tname):
+            direct_tools_by_ns.setdefault(parent_ns, set()).add(tname)
+
+
+def restore_tool_call(call, tool_maps=None):
+    """Map wire `(namespace, name)` emitted by `codex app-server` back to original client names."""
+    wire_name = str((call or {}).get('name') or '')
+    raw_ns = (call or {}).get('namespace')
+    wire_ns = _normalize_orig_namespace(raw_ns) if raw_ns is not None else ''
+    maps = tool_maps if isinstance(tool_maps, dict) else {}
+    tool_from_wire = maps.get('tool_from_wire') or {}
+    if (wire_ns, wire_name) in tool_from_wire:
+        orig_ns, orig_name = tool_from_wire[(wire_ns, wire_name)]
+        return orig_ns or None, orig_name
+    ns_from_wire = maps.get('ns_from_wire') or {}
+    orig_ns = ns_from_wire.get(wire_ns, wire_ns) if wire_ns else ''
+    return orig_ns or None, wire_name
+
+
+def _to_wire_tool(orig_ns, orig_name, tool_maps=None):
+    norm_ns = _normalize_orig_namespace(orig_ns)
+    maps = tool_maps if isinstance(tool_maps, dict) else {}
+    tool_to_wire = maps.get('tool_to_wire') or {}
+    if (norm_ns, orig_name) in tool_to_wire:
+        return tool_to_wire[(norm_ns, orig_name)]
+    ns_to_wire = maps.get('ns_to_wire') or {}
+    wire_ns = ns_to_wire.get(norm_ns, norm_ns) if norm_ns else ''
+    return wire_ns, orig_name
+
+
+def _convert_tools(raw_tools):
+    """Convert Responses API `tools` into official `codex app-server` `dynamicTools` + metadata.
+
+    Flattens the implicit Responses `functions` namespace into top-level tools, aliases reserved or
+    invalid namespace/tool identifiers losslessly for round-trip restoration, merges duplicate
+    namespaces, deduplicates duplicate tool names in-place, drops empty namespaces, and truncates
+    namespace descriptions to the CLI's 1024-character limit."""
+    entries = []              # ordered list of top-level function dicts and namespace dicts
+    top_tool_idx = {}         # orig_name -> index in entries
+    ns_entries = {}           # orig_ns -> namespace dict in entries
+    ns_tool_idx = {}          # orig_ns -> {orig_name -> index in ns['tools']}
+    used_wire_ns = set()
+    used_wire_tools = {}      # orig_ns -> set of allocated wire tool names
+    tool_kinds = {}           # full_name -> 'function'|'custom'|'local_shell'|...
+    tool_maps = {
+        'ns_to_wire': {},
+        'ns_from_wire': {},
+        'tool_to_wire': {},
+        'tool_from_wire': {},
+    }
+    web_search = 'disabled'
+
+    direct_ns = set()
+    direct_tools_by_ns = {}
+    _precollect_direct_names(raw_tools, '', direct_ns, direct_tools_by_ns)
+
+    def ensure_ns(orig_ns, desc):
+        clean_desc = str(desc or '')[:MAX_NAMESPACE_DESC_LEN]
+        if orig_ns in ns_entries:
+            if not ns_entries[orig_ns]['description'] and clean_desc:
+                ns_entries[orig_ns]['description'] = clean_desc
+            return ns_entries[orig_ns]
+        wire_ns = _alloc_wire_namespace(orig_ns, used_wire_ns, direct_ns)
+        tool_maps['ns_to_wire'][orig_ns] = wire_ns
+        tool_maps['ns_from_wire'][wire_ns] = orig_ns
+        entry = {
+            'type': 'namespace',
+            'name': wire_ns,
+            'description': clean_desc,
+            'tools': [],
+        }
+        ns_entries[orig_ns] = entry
+        ns_tool_idx[orig_ns] = {}
+        entries.append(entry)
+        return entry
+
+    def ingest(items, parent_ns, top_level):
+        nonlocal web_search
+        for tool in items or []:
+            if not isinstance(tool, dict):
+                if top_level:
+                    raise ApiError(400, 'each tool must be an object', 'invalid_request_error', param='tools')
+                continue
+            kind = str(tool.get('type') or '')
+            if kind.startswith('web_search'):
+                web_search = 'live'
+                continue
+            if kind == 'image_generation':
+                continue
+            if kind == 'namespace' and isinstance(tool.get('tools'), list):
+                raw_ns = _normalize_orig_namespace(tool.get('name'))
+                eff_ns = ('%s_%s' % (parent_ns, raw_ns)) if (parent_ns and raw_ns) else (raw_ns or parent_ns)
+                if eff_ns:
+                    ensure_ns(eff_ns, tool.get('description'))
+                ingest(tool.get('tools'), eff_ns, False)
+                continue
+            spec, tkind, orig_name = _convert_single_tool(tool, parent_ns)
+            if spec is None:
+                continue
+            wire_ns = tool_maps['ns_to_wire'].get(parent_ns, '') if parent_ns else ''
+            existing_pair = tool_maps['tool_to_wire'].get((parent_ns, orig_name))
+            if existing_pair is not None:
+                wire_name = existing_pair[1]
+            else:
+                scope_used = used_wire_tools.setdefault(parent_ns, set())
+                scope_direct = direct_tools_by_ns.get(parent_ns) or set()
+                wire_name = _alloc_wire_tool_name(orig_name, scope_used, scope_direct)
+                tool_maps['tool_to_wire'][(parent_ns, orig_name)] = (wire_ns, wire_name)
+                tool_maps['tool_from_wire'][(wire_ns, wire_name)] = (parent_ns, orig_name)
+            spec['name'] = wire_name
+            tool_kinds[_full_name(orig_name, parent_ns)] = tkind
+            if parent_ns:
+                ns_entry = ns_entries[parent_ns]
+                idx_map = ns_tool_idx[parent_ns]
+                if orig_name in idx_map:
+                    ns_entry['tools'][idx_map[orig_name]] = spec
+                else:
+                    idx_map[orig_name] = len(ns_entry['tools'])
+                    ns_entry['tools'].append(spec)
+            else:
+                if orig_name in top_tool_idx:
+                    entries[top_tool_idx[orig_name]] = spec
+                else:
+                    top_tool_idx[orig_name] = len(entries)
+                    entries.append(spec)
+
+    ingest(raw_tools, '', True)
+    dynamic_tools = [e for e in entries if e.get('type') != 'namespace' or e.get('tools')]
+    return dynamic_tools, tool_kinds, web_search, tool_maps
 
 
 def _convert_single_tool(tool, namespace=''):
@@ -191,10 +391,10 @@ def _canonical_json_str(raw):
     return json.dumps(raw if raw is not None else {}, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
-def _item_hash(item):
+def _item_hash(item, tool_maps=None):
     """Hash a conversation item canonically so volatile transport fields (id/status/annotations,
     string vs content-part list, or JSON key order in tool arguments) do not break warm prefix reuse."""
-    sanitized = _sanitize_history_item(item) if isinstance(item, dict) else None
+    sanitized = _sanitize_history_item(item, tool_maps=tool_maps) if isinstance(item, dict) else None
     if sanitized is not None:
         if sanitized.get('type') == 'function_call':
             sanitized = dict(sanitized, arguments=_canonical_json_str(sanitized.get('arguments')))
@@ -211,7 +411,7 @@ def _normalize_service_tier(raw):
     return None
 
 
-def _sanitize_history_item(item):
+def _sanitize_history_item(item, tool_maps=None):
     """Convert a Responses input item into a clean raw ResponseItem suitable for `thread/inject_items`."""
     kind = item.get('type') or ('message' if 'role' in item else None)
     if kind == 'message':
@@ -244,21 +444,29 @@ def _sanitize_history_item(item):
         args = item.get('arguments')
         if not isinstance(args, str):
             args = json.dumps(args if args is not None else {}, ensure_ascii=False)
-        return {
+        wire_ns, wire_name = _to_wire_tool(item.get('namespace'), str(item.get('name') or ''), tool_maps)
+        out = {
             'type': 'function_call',
             'call_id': str(item.get('call_id') or item.get('id') or new_id('call')),
-            'name': str(item.get('name') or ''),
+            'name': wire_name,
             'arguments': args,
         }
+        if wire_ns:
+            out['namespace'] = wire_ns
+        return out
     if kind == 'custom_tool_call':
         raw_in = item.get('input')
         text_in = raw_in if isinstance(raw_in, str) else json.dumps(raw_in if raw_in is not None else '', ensure_ascii=False)
-        return {
+        wire_ns, wire_name = _to_wire_tool(item.get('namespace'), str(item.get('name') or ''), tool_maps)
+        out = {
             'type': 'function_call',
             'call_id': str(item.get('call_id') or item.get('id') or new_id('call')),
-            'name': str(item.get('name') or ''),
+            'name': wire_name,
             'arguments': json.dumps({'input': text_in}, ensure_ascii=False),
         }
+        if wire_ns:
+            out['namespace'] = wire_ns
+        return out
     if kind in OUTPUT_KINDS:
         out = item.get('output')
         out_str = out if isinstance(out, str) else json.dumps(out if out is not None else '', ensure_ascii=False)
@@ -324,7 +532,7 @@ def parse(body, headers=None, session=None):
         leading = False
         conv_items.append(item)
 
-    dynamic_tools, tool_kinds, web_search = _convert_tools(raw_tools)
+    dynamic_tools, tool_kinds, web_search, tool_maps = _convert_tools(raw_tools)
 
     # Extract output_schema from text.format when json_schema is requested
     output_schema = None
@@ -375,11 +583,11 @@ def parse(body, headers=None, session=None):
 
     history_items = []
     for it in conv_items[:history_end]:
-        sanitized = _sanitize_history_item(it)
+        sanitized = _sanitize_history_item(it, tool_maps=tool_maps)
         if sanitized is not None:
             history_items.append(sanitized)
 
-    item_hashes = [_item_hash(it) for it in conv_items]
+    item_hashes = [_item_hash(it, tool_maps=tool_maps) for it in conv_items]
 
     # Determine stable session_key for warm thread & parked tool reuse
     hdrs = {str(k).lower(): v for k, v in (headers or {}).items()} if isinstance(headers, dict) else {}
@@ -415,6 +623,7 @@ def parse(body, headers=None, session=None):
         'developer_instructions': '\n\n'.join(dev_parts) or None,
         'dynamic_tools': dynamic_tools,
         'tool_kinds': tool_kinds,
+        'tool_maps': tool_maps,
         'web_search': web_search,
         'effort': str(effort) if effort else None,
         'summary': str(summary) if summary else None,
@@ -439,9 +648,8 @@ def _build_usage_obj(usage, fallback_in=0, fallback_out=0):
     }
 
 
-def _build_tool_output_item(call, tool_kinds):
-    name = str(call.get('name') or '')
-    ns = call.get('namespace')
+def _build_tool_output_item(call, tool_kinds, tool_maps=None):
+    ns, name = restore_tool_call(call, tool_maps)
     full = _full_name(name, ns)
     kind = tool_kinds.get(full) or tool_kinds.get(name) or 'function'
     call_id = str(call.get('call_id') or new_id('call'))
@@ -538,7 +746,7 @@ def format_json(parsed_req, result, response_id=None):
             'content': [{'type': 'output_text', 'text': text, 'annotations': []}],
         })
     for call in result.get('tool_calls') or []:
-        output.append(_build_tool_output_item(call, parsed_req.get('tool_kinds') or {}))
+        output.append(_build_tool_output_item(call, parsed_req.get('tool_kinds') or {}, parsed_req.get('tool_maps')))
     stop = result.get('stop_reason') or 'end_turn'
     status = 'completed'
     incomplete = None
@@ -569,6 +777,7 @@ class StreamEmitter:
         self.parsed_req = parsed_req
         self.model = parsed_req['model']
         self.tool_kinds = parsed_req.get('tool_kinds') or {}
+        self.tool_maps = parsed_req.get('tool_maps') or {}
         self.service_tier = parsed_req.get('service_tier')
         self.response_id = response_id or new_id('resp')
         self.created_at = now()
@@ -757,7 +966,7 @@ class StreamEmitter:
             frames = self.start_frames()
             frames.extend(self._close_reasoning())
             frames.extend(self._close_message())
-            item = _build_tool_output_item(call, self.tool_kinds)
+            item = _build_tool_output_item(call, self.tool_kinds, self.tool_maps)
             out_idx = len(self.output_items)
             self.output_items.append(item)
             adding = dict(item, status='in_progress')

@@ -55,14 +55,16 @@ def format_json(parsed_req, result):
     cid = new_id('chatcmpl')
     text = result.get('text') or ''
     tool_calls = []
+    tool_maps = parsed_req.get('tool_maps')
     for call in result.get('tool_calls') or []:
+        orig_ns, orig_name = openai_responses.restore_tool_call(call, tool_maps)
         args = call.get('arguments')
         if not isinstance(args, str):
             args = json.dumps(args if args is not None else {}, ensure_ascii=False)
         tool_calls.append({
             'id': call.get('call_id') or new_id('call'),
             'type': 'function',
-            'function': {'name': call.get('name') or '', 'arguments': args},
+            'function': {'name': openai_responses._full_name(orig_name, orig_ns), 'arguments': args},
         })
     message = {'role': 'assistant', 'content': text or (None if tool_calls else '')}
     if tool_calls:
@@ -126,6 +128,7 @@ class StreamEmitter:
             frames.append(self._chunk(delta))
         elif kind == 'tool_call':
             call = event.get('call') or {}
+            orig_ns, orig_name = openai_responses.restore_tool_call(call, self.parsed_req.get('tool_maps'))
             args = call.get('arguments')
             if not isinstance(args, str):
                 args = json.dumps(args if args is not None else {}, ensure_ascii=False)
@@ -134,7 +137,7 @@ class StreamEmitter:
                     'index': self.call_idx,
                     'id': call.get('call_id') or new_id('call'),
                     'type': 'function',
-                    'function': {'name': call.get('name') or '', 'arguments': args},
+                    'function': {'name': openai_responses._full_name(orig_name, orig_ns), 'arguments': args},
                 }]
             }
             if not self.sent_role:

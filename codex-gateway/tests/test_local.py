@@ -214,5 +214,198 @@ check(p_ts1['session_key'] == p_ts2['session_key'], 'm0 fallback session_key sta
 chat_pk = openai_chat.parse({'model': 'gpt-6.2-astra', 'prompt_cache_key': 'chat-sess-1', 'messages': [{'role': 'user', 'content': 'Hi'}]})
 check((chat_pk.get('session_key') or '').startswith('pk:'), 'openai_chat forwards prompt_cache_key to session_key')
 
+# 11. Reserved/invalid dynamicTools namespaces & tool names normalization + lossless round-trip
+long_ns = 'very_long_namespace_' + ('x' * 60)
+ns_req = openai_responses.parse({
+    'model': 'gpt-6.3-astra',
+    'tools': [
+        # Reserved `functions` namespace must flatten to top-level tools
+        {
+            'type': 'namespace',
+            'name': 'functions',
+            'description': 'Default functions',
+            'tools': [
+                {'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}},
+                {'type': 'function', 'name': 'mcp__github__get_issue', 'description': 'GH issue', 'parameters': {'type': 'object'}},
+            ],
+        },
+        # Reserved `web` namespace + description > 1024 chars must be aliased & truncated
+        {
+            'type': 'namespace',
+            'name': 'web',
+            'description': 'W' * 1500,
+            'tools': [
+                {'type': 'function', 'name': 'run', 'description': 'Search web', 'parameters': {'type': 'object'}},
+            ],
+        },
+        # Reserved `mcp__` prefix namespace + reserved tool name inside namespace
+        {
+            'type': 'namespace',
+            'name': 'mcp__jira',
+            'description': 'Jira',
+            'tools': [
+                {'type': 'function', 'name': 'mcp__list_tickets', 'description': 'List', 'parameters': {'type': 'object'}},
+            ],
+        },
+        # Invalid chars in namespace + >64-char namespace + literal collision with `ns_web` + empty namespace
+        {
+            'type': 'namespace',
+            'name': 'ns_web',
+            'description': 'Literal ns_web',
+            'tools': [
+                {'type': 'function', 'name': 'ping', 'description': 'Ping', 'parameters': {'type': 'object'}},
+            ],
+        },
+        {
+            'type': 'namespace',
+            'name': 'mcp:colon',
+            'description': 'Colon ns',
+            'tools': [
+                {'type': 'function', 'name': 'a.b', 'description': 'Dot fn', 'parameters': {'type': 'object'}},
+            ],
+        },
+        {
+            'type': 'namespace',
+            'name': long_ns,
+            'description': 'Long ns',
+            'tools': [
+                {'type': 'function', 'name': 'go', 'description': 'Go', 'parameters': {'type': 'object'}},
+            ],
+        },
+        {'type': 'namespace', 'name': 'empty_ns', 'description': 'Empty', 'tools': []},
+        # Normal valid namespace stays untouched
+        {
+            'type': 'namespace',
+            'name': 'calendar',
+            'description': 'Cal',
+            'tools': [
+                {'type': 'function', 'name': 'list_events', 'description': 'Events', 'parameters': {'type': 'object'}},
+            ],
+        },
+    ],
+    'input': [
+        # Duplicate namespace (`web`) and duplicate top-level tool (`exec_command`) via additional_tools
+        {
+            'type': 'additional_tools',
+            'tools': [
+                {'type': 'function', 'name': 'exec_command', 'description': 'Run cmd v2', 'parameters': {'type': 'object'}},
+                {
+                    'type': 'namespace',
+                    'name': 'web',
+                    'description': 'Ignored second desc',
+                    'tools': [
+                        {'type': 'function', 'name': 'run', 'description': 'Search web v2', 'parameters': {'type': 'object'}},
+                        {'type': 'function', 'name': 'open_page', 'description': 'Open', 'parameters': {'type': 'object'}},
+                    ],
+                },
+            ],
+        },
+        {'type': 'message', 'role': 'user', 'content': 'Search and inspect'},
+        {'type': 'function_call', 'call_id': 'c_fn', 'name': 'exec_command', 'namespace': 'functions', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'c_fn', 'output': 'ok'},
+        {'type': 'function_call', 'call_id': 'c_web', 'name': 'run', 'namespace': 'web', 'arguments': '{"q":"hi"}'},
+        {'type': 'function_call_output', 'call_id': 'c_web', 'output': 'res'},
+        {'type': 'function_call', 'call_id': 'c_mcp', 'name': 'mcp__github__get_issue', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'c_mcp', 'output': 'issue'},
+        {'type': 'message', 'role': 'user', 'content': 'Next step'},
+    ],
+})
+dtools = ns_req['dynamic_tools']
+top_fns = {t['name']: t for t in dtools if t.get('type') == 'function'}
+ns_blocks = {t['name']: t for t in dtools if t.get('type') == 'namespace'}
+check('exec_command' in top_fns and top_fns['exec_command']['description'] == 'Run cmd v2',
+      'functions namespace flattens to top-level and deduplicates in-place')
+check('fn_mcp__github__get_issue' in top_fns and 'mcp__github__get_issue' not in top_fns,
+      'reserved mcp__ top-level function name is aliased')
+check('functions' not in ns_blocks and 'web' not in ns_blocks and 'empty_ns' not in ns_blocks,
+      'reserved functions/web and empty namespaces are not sent literally')
+web_wire_ns = ns_req['tool_maps']['ns_to_wire']['web']
+check(web_wire_ns != 'ns_web' and 'ns_web' in ns_blocks and web_wire_ns in ns_blocks,
+      'aliased web namespace avoids colliding with literal client namespace ns_web')
+check(len(ns_blocks[web_wire_ns]['description']) == 1024,
+      'namespace description is truncated to 1024 characters')
+check([t['name'] for t in ns_blocks[web_wire_ns]['tools']] == ['run', 'open_page']
+      and ns_blocks[web_wire_ns]['tools'][0]['description'] == 'Search web v2',
+      'duplicate namespace across tools + additional_tools merges and deduplicates sub-tools')
+check('calendar' in ns_blocks, 'non-reserved valid namespace keeps exact name')
+long_wire_ns = ns_req['tool_maps']['ns_to_wire'][long_ns]
+check(len(long_wire_ns) <= 64 and long_wire_ns in ns_blocks, 'overlong namespace is aliased within 64 chars')
+jira_wire_ns = ns_req['tool_maps']['ns_to_wire']['mcp__jira']
+check(jira_wire_ns.startswith('ns_') and ns_blocks[jira_wire_ns]['tools'][0]['name'] == 'fn_mcp__list_tickets',
+      'mcp__ namespace and nested mcp__ function name are both aliased')
+colon_wire_ns = ns_req['tool_maps']['ns_to_wire']['mcp:colon']
+check(openai_responses.VALID_TOOL_IDENT_RE.match(colon_wire_ns)
+      and openai_responses.VALID_TOOL_IDENT_RE.match(ns_blocks[colon_wire_ns]['tools'][0]['name']),
+      'invalid namespace and tool name characters are sanitized to valid identifiers')
+
+# History replay translates original namespaces/names to wire names and drops `functions`
+hist_calls = {h['call_id']: h for h in ns_req['history_items'] if h.get('type') == 'function_call'}
+check(hist_calls['c_fn']['name'] == 'exec_command' and 'namespace' not in hist_calls['c_fn'],
+      'history_items strips functions namespace on function_call')
+check(hist_calls['c_web']['name'] == 'run' and hist_calls['c_web'].get('namespace') == web_wire_ns,
+      'history_items rewrites reserved namespace to wire alias')
+check(hist_calls['c_mcp']['name'] == 'fn_mcp__github__get_issue' and 'namespace' not in hist_calls['c_mcp'],
+      'history_items rewrites reserved mcp__ tool name to wire alias')
+
+# Outbound JSON & SSE restore exact original namespaces & names losslessly
+json_resp = openai_responses.format_json(ns_req, {
+    'stop_reason': 'tool_use',
+    'tool_calls': [
+        {'call_id': 'o1', 'name': 'exec_command', 'namespace': None, 'arguments': '{"cmd":"ls"}'},
+        {'call_id': 'o2', 'name': 'run', 'namespace': web_wire_ns, 'arguments': '{"q":"news"}'},
+        {'call_id': 'o3', 'name': 'fn_mcp__github__get_issue', 'namespace': None, 'arguments': '{}'},
+        {'call_id': 'o4', 'name': 'fn_mcp__list_tickets', 'namespace': jira_wire_ns, 'arguments': '{}'},
+        {'call_id': 'o5', 'name': 'go', 'namespace': long_wire_ns, 'arguments': '{}'},
+    ],
+})
+outs = {o['call_id']: o for o in json_resp['output']}
+check(outs['o1']['name'] == 'exec_command' and 'namespace' not in outs['o1'], 'format_json keeps flattened function top-level')
+check(outs['o2']['name'] == 'run' and outs['o2'].get('namespace') == 'web', 'format_json restores aliased web namespace')
+check(outs['o3']['name'] == 'mcp__github__get_issue' and 'namespace' not in outs['o3'], 'format_json restores aliased mcp__ top-level name')
+check(outs['o4']['name'] == 'mcp__list_tickets' and outs['o4'].get('namespace') == 'mcp__jira', 'format_json restores aliased namespace + nested tool name')
+check(outs['o5']['name'] == 'go' and outs['o5'].get('namespace') == long_ns, 'format_json restores >64-char namespace')
+
+em_ns = openai_responses.StreamEmitter(ns_req, response_id='resp_ns_1')
+sse_ns = b''.join(
+    em_ns.on_event({'type': 'tool_call', 'call': {'call_id': 's1', 'name': 'run', 'namespace': web_wire_ns, 'arguments': '{"q":"a"}'}})
+    + em_ns.on_event({'type': 'tool_call', 'call': {'call_id': 's2', 'name': 'fn_mcp__github__get_issue', 'namespace': None, 'arguments': '{}'}})
+    + em_ns.finish({'stop_reason': 'tool_use'})
+).decode('utf-8')
+check('"namespace":"web"' in sse_ns and '"name":"run"' in sse_ns and '"name":"mcp__github__get_issue"' in sse_ns,
+      'StreamEmitter restores aliased namespace and tool names in Responses SSE')
+
+# Chat & Anthropic tool-name restoration for aliased mcp__ functions
+chat_mcp = openai_chat.parse({
+    'model': 'gpt-6.3-astra',
+    'tools': [{'type': 'function', 'function': {'name': 'mcp__fs__read', 'description': 'Read', 'parameters': {'type': 'object'}}}],
+    'messages': [{'role': 'user', 'content': 'Read file'}],
+})
+check(chat_mcp['dynamic_tools'][0]['name'] == 'fn_mcp__fs__read', 'openai_chat aliases reserved mcp__ tool name')
+chat_mcp_out = openai_chat.format_json(chat_mcp, {
+    'stop_reason': 'tool_use',
+    'tool_calls': [{'call_id': 'cm1', 'name': 'fn_mcp__fs__read', 'arguments': '{"p":"a"}'}],
+})
+check(chat_mcp_out['choices'][0]['message']['tool_calls'][0]['function']['name'] == 'mcp__fs__read',
+      'openai_chat format_json restores aliased mcp__ tool name')
+chat_mcp_sse = b''.join(
+    openai_chat.StreamEmitter(chat_mcp).on_event({'type': 'tool_call', 'call': {'call_id': 'cm2', 'name': 'fn_mcp__fs__read', 'arguments': '{}'}})
+).decode('utf-8')
+check('"name":"mcp__fs__read"' in chat_mcp_sse, 'openai_chat StreamEmitter restores aliased mcp__ tool name')
+
+anth_mcp = anthropic.parse({
+    'model': 'gpt-6.3-astra',
+    'tools': [{'name': 'mcp__db__query', 'description': 'Query', 'input_schema': {'type': 'object'}}],
+    'messages': [{'role': 'user', 'content': 'Query'}],
+})
+anth_mcp_out = anthropic.format_json(anth_mcp, {
+    'stop_reason': 'tool_use',
+    'tool_calls': [{'call_id': 'am1', 'name': 'fn_mcp__db__query', 'arguments': '{}'}],
+})
+check(anth_mcp_out['content'][0]['name'] == 'mcp__db__query', 'anthropic format_json restores aliased mcp__ tool name')
+anth_mcp_sse = b''.join(
+    anthropic.StreamEmitter(anth_mcp).on_event({'type': 'tool_call', 'call': {'call_id': 'am2', 'name': 'fn_mcp__db__query', 'arguments': '{}'}})
+).decode('utf-8')
+check('"name":"mcp__db__query"' in anth_mcp_sse, 'anthropic StreamEmitter restores aliased mcp__ tool name')
+
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)
