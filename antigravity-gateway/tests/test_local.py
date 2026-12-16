@@ -335,7 +335,17 @@ def test_parsing():
     delta = emulate.render_delta(base_req, 2)
     check('emulate delta: renders only appended messages since index',
           'Patched ok.' in delta['text'] and 'First user message.' not in delta['text']
-          and '<tool_choice>auto</tool_choice>' in delta['text'], delta['text'])
+          and '<tool_choice>auto</tool_choice>' in delta['text']
+          and emulate.TOOL_REMINDER in delta['text'], delta['text'])
+
+    plain_cold = emulate.render(dict(base_req, tools=[]), appendix=True, prompt_limit=1000)
+    none_cold = emulate.render(dict(base_req, tool_choice='none'), appendix=True, prompt_limit=1000)
+    inline_tools = emulate.render(base_req, appendix=False)
+    check('emulate reminder: appended when tools are active and omitted when empty or tool_choice=none',
+          emulate.TOOL_REMINDER in cold['text'] and emulate.TOOL_REMINDER in overflow['text']
+          and emulate.TOOL_REMINDER in inline_tools['text']
+          and emulate.TOOL_REMINDER not in plain_cold['text']
+          and emulate.TOOL_REMINDER not in none_cold['text'])
 
     cfg1 = emulate.config_fingerprint(base_req, 'gemini-4-neon')
     cfg2 = emulate.config_fingerprint(dict(base_req, effort='xhigh', tool_choice='none'), 'gemini-4-neon')

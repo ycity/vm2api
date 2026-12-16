@@ -32,6 +32,43 @@ LOGIN_URL = re.compile(r'https://accounts\.google\.com/\S+')
 LOGGED_IN = re.compile(r'Logged in as (\S+)')
 AUTH_TIMEOUT = 45
 USAGE_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$')
+ACP_AGENT_NAME = 'gateway'
+ACP_AGENT_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
+# Official Antigravity CLI ignores `_meta.disable_built_in_tools` on its default agent and still
+# exposes IDE coding/shell/file/search tools. A custom main agent placed under
+# `~/.gemini/config/agents/gateway.md` and launched with `--agent gateway
+# --include-default-customizations=false` strips built-in tools and the IDE preamble natively
+# without patching the official binary.
+GATEWAY_AGENT_MD = """\
+---
+name: gateway
+description: Stateless API gateway model endpoint without built-in agent tools.
+mainAgent: true
+tools: []
+disallowedTools:
+  - manage_task
+  - run_command
+  - read_file
+  - write_file
+  - edit_file
+  - search_web
+  - invoke_subagent
+  - schedule
+  - ask_question
+  - update_focus
+  - update_steps
+  - send_message
+  - define_subagent
+  - manage_subagents
+  - run_workflow
+  - search_marketplace
+  - list_plugin_accounts
+  - swarm
+excludeDefaultComponents: true
+---
+
+Follow the system and conversation instructions provided in each session accurately and directly.
+"""
 USAGE_MIN_VERSION = (1, 5, 22)    # the first release with `agy usage`, the command T3 Code runs
 # The CLI's quota command keeps what it writes under these names of the profile's data directory: one
 # conversation of its own per run. The agent processes write conversations there too.
@@ -87,6 +124,16 @@ def _retention_seconds(raw):
     if hours <= 0:
         return 0
     return max(3600, int(hours * 3600))
+
+
+def _acp_agent_name(raw):
+    """Parse AGW_ACP_AGENT (None -> default 'gateway'; empty string disables custom agent)."""
+    if raw is None:
+        return ACP_AGENT_NAME
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return ''
+    return cleaned if ACP_AGENT_SLUG.match(cleaned) else ACP_AGENT_NAME
 
 
 def _is_older_than(path, cutoff):
@@ -310,6 +357,7 @@ class Daemon:
         self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
         self.profile_retention_seconds = _retention_seconds(os.environ.get('AGW_PROFILE_RETENTION_HOURS'))
+        self.acp_agent = _acp_agent_name(os.environ.get('AGW_ACP_AGENT'))
         self._last_profile_sweep = None
         self.workers = []
         self.next_number = 0
@@ -347,6 +395,44 @@ class Daemon:
 
     def argv(self, *extra):
         return [self.runtime['path'], 'acp', '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp', *extra]
+
+    def worker_argv(self):
+        """Command for an ACP worker process. When `acp_agent` is set (default `gateway`), launch the
+        official CLI with that custom tool-free main agent instead of the default IDE agent."""
+        agent = getattr(self, 'acp_agent', None)
+        if agent:
+            return self.argv('--agent', agent, '--include-default-customizations=false')
+        return self.argv()
+
+    def _ensure_gateway_agent(self):
+        """Write `~/.gemini/config/agents/gateway.md` when the managed custom agent is selected."""
+        if getattr(self, 'acp_agent', None) != ACP_AGENT_NAME:
+            return None
+        root = gemini_dir(self.name)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config_dir = root / 'config'
+        config_dir.mkdir(mode=0o700, exist_ok=True)
+        agents_dir = config_dir / 'agents'
+        agents_dir.mkdir(mode=0o700, exist_ok=True)
+        target = agents_dir / ('%s.md' % ACP_AGENT_NAME)
+        try:
+            if target.is_file() and not target.is_symlink() and target.read_text(encoding='utf-8') == GATEWAY_AGENT_MD:
+                return target
+        except OSError:
+            pass
+        temp = agents_dir / ('.%s.%d.tmp' % (ACP_AGENT_NAME, os.getpid()))
+        try:
+            fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, GATEWAY_AGENT_MD.encode('utf-8'))
+            finally:
+                os.close(fd)
+            os.replace(temp, target)
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+        log('envd', 'wrote custom ACP agent definition %s' % target.name)
+        return target
 
     def usage_argv(self):
         """`agy usage --json`: the CLI's own quota command since 1.5.22, and what T3 Code runs. It takes
@@ -493,14 +579,15 @@ class Daemon:
         self.hostname = _take_private_hostname()
         self.runtime = runtime.verify()
         self._link_profile()
+        self._ensure_gateway_agent()
         self._clear(self.work)
         self._clear(self.tmp)
         self.servers = await relay.serve(self.name)
         server = rpc.Server(env_sock(self.name), self.dispatch,
                             allowed_uids={0, pwd.getpwnam(GW_USER).pw_uid}, gid=gid_of(GW_GROUP))
         await server.start()
-        log('envd', 'ready: environment %s, hostname %s, runtime %s, up to %d workers' % (
-            self.name, self.hostname, self.runtime['version'], self.max_workers))
+        log('envd', 'ready: environment %s, hostname %s, runtime %s, agent %s, up to %d workers' % (
+            self.name, self.hostname, self.runtime['version'], self.acp_agent or 'default', self.max_workers))
         while True:
             await asyncio.sleep(REAP_INTERVAL)
             await self._reap()
@@ -525,7 +612,8 @@ class Daemon:
     async def spawn(self, worker):
         workspace = self.work / ('w%d' % worker.number)
         self._clear(workspace)
-        client = acp.AcpClient(self.argv(), self.child_env(), str(workspace), on_stderr=self._agent_log(worker))
+        self._ensure_gateway_agent()
+        client = acp.AcpClient(self.worker_argv(), self.child_env(), str(workspace), on_stderr=self._agent_log(worker))
         started = time.monotonic()
         try:
             await client.start(timeout=WORKER_START_TIMEOUT)
@@ -732,7 +820,8 @@ class Daemon:
 
     async def op_status(self, params, send):
         state = {'name': self.name, 'hostname': self.hostname, 'pid': os.getpid(),
-                 'max_workers': self.max_workers, 'cap_eff': _status('CapEff:'),
+                 'max_workers': self.max_workers, 'acp_agent': self.acp_agent or None,
+                 'cap_eff': _status('CapEff:'),
                  'runtime': {key: self.runtime[key] for key in ('version', 'sha256', 'size')}}
         if params.get('auth'):
             state['auth'] = await self._auth_state()

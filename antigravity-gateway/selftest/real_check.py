@@ -15,7 +15,8 @@ import zlib
 BASE = 'http://127.0.0.1:8791'
 KEY = json.load(open('/etc/antigravity-gateway/gateway.json'))['api_keys'][0]
 MODEL = 'gemini-4-neon'
-MARKERS = ('<message', '</conversation', '<tool_calls>', '<tools>', 'tool_choice', 'You are the assistant in a conversation')
+MARKERS = ('<message', '</conversation', '<tool_calls>', '<tools>', 'tool_choice',
+           '<gateway_reminder>', 'You are the assistant in a conversation')
 WEATHER = {'type': 'function', 'function': {'name': 'get_weather', 'description': 'Get the current weather of a city.',
                                            'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}}
 CLOCK = {'type': 'function', 'function': {'name': 'get_time', 'description': 'Get the current time in a timezone.',
@@ -174,7 +175,7 @@ def main():
                                                          stream=True, stream_options={'include_usage': True}))
     check('stream: a streamed count arrives complete and ends with [DONE] (first text %.1fs, total %.1fs)' % (first or -1, total),
           status == 200 and all(str(number) in text for number in range(1, 13)) and done, (status, text))
-    check('stream: usage comes with the stream', bool(usage) and usage.get('prompt_tokens', 0) > 5000, usage)
+    check('stream: usage comes with the stream', bool(usage) and usage.get('prompt_tokens', 0) > 50, usage)
 
     status, body, seconds = post('/v1/chat/completions', chat([{'role': 'user', 'content': [
         {'type': 'text', 'text': 'Name the two colours in this picture, as two words separated by a comma.'},
@@ -222,8 +223,9 @@ def main():
 
     status, body, seconds = post('/v1/chat/completions', chat([{'role': 'user', 'content': 'List the files in the current directory.'}]), timeout=150)
     text = said(body)
-    print('note own tools: a request to look at files -> status %s in %.1fs: %s' % (
-        status, seconds, (body.get('error') or {}).get('type') if status != 200 else repr(text[:120])))
+    watch(text)
+    check('own tools: a request to look at files answers in text instead of calling built-in tools (%.1fs)' % seconds,
+          status == 200 and len(text) > 0, (status, body))
 
     # ---- models
     for model in ('gemini-4-carbon', 'gemini-4-hydrogen', 'claude-sonnet-5-5', 'claude-opus-5-5', 'gemini-pro-orchestrator-neon'):
@@ -235,8 +237,8 @@ def main():
 
     status, body, seconds = post('/v1/chat/completions', chat([{'role': 'user', 'content': 'Reply with the single word PLUM.'}]))
     usage = body.get('usage') or {}
-    check('usage: counts the agent preamble, not only the message (%.1fs)' % seconds,
-          usage.get('prompt_tokens', 0) > 5000 and usage.get('completion_tokens', 0) >= 1, usage)
+    check('usage: reports prompt and completion counts (%.1fs)' % seconds,
+          usage.get('prompt_tokens', 0) >= 50 and usage.get('completion_tokens', 0) >= 1, usage)
 
     # ---- Anthropic Messages
     path, base = '/v1/messages', {'model': MODEL, 'max_tokens': 1024, 'output_config': {'effort': 'low'}}

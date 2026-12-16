@@ -14,6 +14,10 @@ OPEN, CLOSE = '<tool_calls>', '</tool_calls>'
 ROLE_OPEN, ROLE_CLOSE = '<message role="', '">'
 MESSAGE_CLOSE = '</message>'
 OVERFLOW_TRIGGER = 'Answer the last message in <conversation> in the system instructions above.'
+TOOL_REMINDER = (
+    '<gateway_reminder>If a tool from <tools> is needed, reply ONLY with a plain-text '
+    '<tool_calls>[...]</tool_calls> JSON block. Never invoke any built-in agent tool.</gateway_reminder>'
+)
 
 RULES = """\
 You are the assistant in a conversation that an application forwarded to you through an API.
@@ -60,16 +64,25 @@ def _arguments(value):
     return value
 
 
-def _tool_choice_tag(request):
+def _tool_choice_label(request):
     tools = request.get('tools') or []
     choice = request.get('tool_choice') or 'auto'
     if not tools:
         choice = 'none'          # nothing to call: say so, do not leave the door open
     if request.get('force_tool') and choice == 'auto':
         choice = 'required'
-    label = ('none' if choice == 'none' else 'required' if choice == 'required'
-             else choice['name'] if isinstance(choice, dict) else 'auto')
-    return '<tool_choice>%s</tool_choice>' % label
+    return ('none' if choice == 'none' else 'required' if choice == 'required'
+            else choice['name'] if isinstance(choice, dict) else 'auto')
+
+
+def _tool_choice_tag(request):
+    return '<tool_choice>%s</tool_choice>' % _tool_choice_label(request)
+
+
+def _tool_reminder(request):
+    if not (request.get('tools') or []) or _tool_choice_label(request) == 'none':
+        return ''
+    return TOOL_REMINDER
 
 
 def _format_message(message, attach_images=False):
@@ -111,6 +124,9 @@ def transcript(request):
             pieces.append(formatted)
             images.extend(attached)
     pieces.append('</conversation>')
+    reminder = _tool_reminder(request)
+    if reminder:
+        pieces.append(reminder)
     return '\n'.join(pieces), images
 
 
@@ -143,10 +159,12 @@ def render(request, appendix=False, prompt_limit=None):
     last_asst = max((index for index, message in enumerate(messages) if message.get('role') == 'assistant'), default=-1)
     split = last_asst + 1
     choice_line = _tool_choice_tag(request)
+    reminder = _tool_reminder(request)
+    suffix = ('\n' + reminder) if reminder else ''
 
     def format_turn(start):
         if start >= len(messages):
-            return choice_line + '\n' + OVERFLOW_TRIGGER, []
+            return choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
         body, attached = [], []
         for idx in range(start, len(messages)):
             formatted, imgs = _format_message(messages[idx], attach_images=(idx == last_user))
@@ -154,8 +172,8 @@ def render(request, appendix=False, prompt_limit=None):
                 body.append(formatted)
                 attached.extend(imgs)
         if not body:
-            return choice_line + '\n' + OVERFLOW_TRIGGER, []
-        return choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>', attached
+            return choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
+        return choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix, attached
 
     turn_text, images = format_turn(split)
     if prompt_limit is not None:
@@ -189,9 +207,11 @@ def render_delta(request, start_index):
             body.append(formatted)
             images.extend(attached)
     choice_line = _tool_choice_tag(request)
+    reminder = _tool_reminder(request)
+    suffix = ('\n' + reminder) if reminder else ''
     if not body:
-        return {'text': choice_line + '\n' + OVERFLOW_TRIGGER, 'images': images}
-    return {'text': choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>', 'images': images}
+        return {'text': choice_line + '\n' + OVERFLOW_TRIGGER + suffix, 'images': images}
+    return {'text': choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix, 'images': images}
 
 
 def _digest(obj):

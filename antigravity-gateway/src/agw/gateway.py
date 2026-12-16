@@ -18,7 +18,7 @@ from concurrent import futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import VERSION, protocols, rpc, vmhost
+from . import VERSION, acp, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
 from .emulate import (ReplyParser, assistant_message, config_fingerprint, message_fingerprint,
@@ -507,6 +507,9 @@ class Gateway:
                             shape(('context', update['used']))
                     elif case in ('tool_call', 'tool_call_update'):
                         # The agent reached for a tool of its own; whatever follows is not a model answer.
+                        log('gateway', '%s: cancelled turn due to native %s (id=%r, kind=%r, title=%r)' % (
+                            env.name, case, update.get('toolCallId'), update.get('kind'),
+                            acp.scrub(str(update.get('title') or ''), 80)))
                         raise ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
                                        'agent_tool_use')
                 elif kind == 'stop':

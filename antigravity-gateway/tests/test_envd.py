@@ -583,10 +583,74 @@ async def test_profile_retention_prune():
         check('prune: _reap sweeps again once sweep interval elapses', not extra_old.exists())
 
 
+def test_gateway_agent_provisioning():
+    """Custom tool-free ACP agent definition and worker_argv selection."""
+    check('acp agent: default, empty disable, custom slug and invalid fallback',
+          envd._acp_agent_name(None) == 'gateway'
+          and envd._acp_agent_name('') == ''
+          and envd._acp_agent_name('  ') == ''
+          and envd._acp_agent_name('custom_1') == 'custom_1'
+          and envd._acp_agent_name('../bad') == 'gateway')
+
+    with tempfile.TemporaryDirectory() as root:
+        base = pathlib.Path(root) / 'home' / '.gemini'
+        state = envd.Daemon.__new__(envd.Daemon)
+        state.name = 'test'
+        state.runtime = {'path': '/usr/local/bin/antigravity'}
+        state.acp_agent = 'gateway'
+        original, envd.gemini_dir = envd.gemini_dir, lambda name: base
+        try:
+            check('acp agent: worker_argv passes --agent gateway and disables default customizations',
+                  state.worker_argv() == [
+                      '/usr/local/bin/antigravity', 'acp', '--gemini-dir', str(base),
+                      '--app-data-dir', 'antigravity-acp', '--agent', 'gateway',
+                      '--include-default-customizations=false',
+                  ], state.worker_argv())
+            check('acp agent: login argv stays on default CLI without --agent',
+                  state.argv('--login') == [
+                      '/usr/local/bin/antigravity', 'acp', '--gemini-dir', str(base),
+                      '--app-data-dir', 'antigravity-acp', '--login',
+                  ], state.argv('--login'))
+
+            target = state._ensure_gateway_agent()
+            expected = base / 'config' / 'agents' / 'gateway.md'
+            check('acp agent: writes gateway.md under .gemini/config/agents with mode 0600',
+                  target == expected and expected.is_file()
+                  and (expected.stat().st_mode & 0o777) == 0o600
+                  and 'mainAgent: true' in expected.read_text(encoding='utf-8')
+                  and 'tools: []' in expected.read_text(encoding='utf-8')
+                  and 'excludeDefaultComponents: true' in expected.read_text(encoding='utf-8'), target)
+
+            stamp = expected.stat().st_mtime - 60
+            os.utime(expected, (stamp, stamp))
+            state._ensure_gateway_agent()
+            check('acp agent: repeating when unchanged does not rewrite',
+                  abs(expected.stat().st_mtime - stamp) < 1e-3)
+
+            expected.write_text('stale content', encoding='utf-8')
+            state._ensure_gateway_agent()
+            check('acp agent: drifted gateway.md is restored',
+                  expected.read_text(encoding='utf-8') == envd.GATEWAY_AGENT_MD)
+
+            state.acp_agent = 'custom'
+            custom_path = base / 'config' / 'agents' / 'custom.md'
+            check('acp agent: non-managed custom name is not overwritten',
+                  state._ensure_gateway_agent() is None and not custom_path.exists()
+                  and '--agent' in state.worker_argv() and 'custom' in state.worker_argv())
+
+            state.acp_agent = ''
+            check('acp agent: empty AGW_ACP_AGENT falls back to default agent argv',
+                  state._ensure_gateway_agent() is None and '--agent' not in state.worker_argv(),
+                  state.worker_argv())
+        finally:
+            envd.gemini_dir = original
+
+
 async def main():
     test_usage_answer()
     test_usage_command()
     test_profile_link()
+    test_gateway_agent_provisioning()
     await test_usage_not_beside_a_turn()
     await test_notices_are_taken()
     await test_stateful_sessions()

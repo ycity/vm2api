@@ -676,6 +676,9 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     time.sleep(0.5)
     check('agent tool use: refused as an error and the run is cancelled',
           status == 502 and json.loads(raw)['error']['type'] == 'agent_tool_use' and cancels() == before + 1, (raw[:200], cancels(), before))
+    gw_out = (root / 'gateway.out').read_text(errors='replace')
+    check('agent tool use: logs native tool call details',
+          "cancelled turn due to native tool_call (id='t1', kind='read', title='Reading file')" in gw_out, gw_out[-400:])
     check('agent tool use: the environment is not blamed', {env['state'] for env in admin()['environments']} == {'idle'})
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
