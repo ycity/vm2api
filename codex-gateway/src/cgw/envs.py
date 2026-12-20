@@ -194,17 +194,33 @@ def _read_vm2api_slot_timezone(name, credential_path=None):
     return ''
 
 
-def _write_env_units(name, max_workers, memory_max, cpu_quota, timezone=''):
-    e_user = env_user(name)
-    x_user = egress_user(name)
-    edir = env_dir(name)
-    rdir = env_run_dir(name)
-    ident = env_identity_dir(name)
-    pfile = proxy_file(name)
-    tz_valid = validate_timezone(timezone)
-    tz_line = ('Environment=TZ=%s\n' % tz_valid) if tz_valid else ''
+MANAGED_REQUIREMENTS = (
+    '# Written by codex-gateway and bind-mounted read-only into every environment.\n'
+    '# The official CLI re-enables its built-in unified exec unless a requirements layer pins it\n'
+    '# (config and per-thread `features.unified_exec=false` are overridden). Pinned off, the\n'
+    '# official CLI has no shell of its own to run inside the sandbox; client tools are the\n'
+    '# only tools (the model catalog handling lives in cgw.model_catalog).\n'
+    '[features]\n'
+    'unified_exec = false\n'
+)
+MANAGED_REQUIREMENTS_PATH = ETC / 'requirements.toml'
+MANAGED_REQUIREMENTS_TARGET = '/etc/codex/requirements.toml'
 
-    egress_text = """[Unit]
+
+def _ensure_managed_requirements(path=None):
+    """Keep the managed requirements layer that pins the official CLI's built-in exec off."""
+    path = Path(path) if path is not None else MANAGED_REQUIREMENTS_PATH
+    if not path.is_file() or path.read_text(encoding='utf-8') != MANAGED_REQUIREMENTS:
+        atomic_write(path, MANAGED_REQUIREMENTS, mode=0o644)
+    return path
+
+
+def _egress_unit_text(name):
+    x_user = egress_user(name)
+    e_user = env_user(name)
+    pfile = proxy_file(name)
+    rdir = env_run_dir(name)
+    return """[Unit]
 Description=Codex Gateway Egress Proxy for {name}
 After=network-online.target
 Wants=network-online.target
@@ -231,7 +247,16 @@ ReadWritePaths={rdir}
 WantedBy=multi-user.target
 """.format(name=name, x_user=x_user, e_user=e_user, python=PYTHON, install=INSTALL, pfile=pfile, rdir=rdir)
 
-    env_text = """[Unit]
+
+def _env_unit_text(name, max_workers, memory_max, cpu_quota, timezone='', managed=None):
+    e_user = env_user(name)
+    edir = env_dir(name)
+    rdir = env_run_dir(name)
+    ident = env_identity_dir(name)
+    tz_valid = validate_timezone(timezone)
+    tz_line = ('Environment=TZ=%s\n' % tz_valid) if tz_valid else ''
+    managed = str(managed if managed is not None else MANAGED_REQUIREMENTS_PATH)
+    return """[Unit]
 Description=Codex Gateway Isolated Environment {name}
 After={egress_unit}
 Requires={egress_unit}
@@ -256,7 +281,7 @@ MemoryMax={memory_max}
 CPUQuota={cpu_quota}
 CapabilityBoundingSet=CAP_SYS_ADMIN
 AmbientCapabilities=CAP_SYS_ADMIN
-BindReadOnlyPaths={ident}/hostname:/etc/hostname {ident}/machine-id:/etc/machine-id
+BindReadOnlyPaths={ident}/hostname:/etc/hostname {ident}/machine-id:/etc/machine-id {managed}:{target}
 BindPaths={edir}/home:/home/dev {edir}/work:/home/dev/workspace
 ReadOnlyPaths={install}
 ReadWritePaths={edir}/home {edir}/tmp {edir}/work {rdir}
@@ -265,10 +290,48 @@ ReadWritePaths={edir}/home {edir}/tmp {edir}/work {rdir}
 WantedBy=multi-user.target
 """.format(name=name, egress_unit=egress_unit(name), e_user=e_user, gw_group=GW_GROUP,
            max_workers=int(max_workers), tz_line=tz_line, python=PYTHON, install=INSTALL,
-           memory_max=memory_max, cpu_quota=cpu_quota, ident=ident, edir=edir, rdir=rdir)
+           memory_max=memory_max, cpu_quota=cpu_quota, ident=ident, edir=edir, rdir=rdir,
+           managed=managed, target=MANAGED_REQUIREMENTS_TARGET)
 
-    atomic_write(SYSTEMD / egress_unit(name), egress_text, mode=0o644)
-    atomic_write(SYSTEMD / env_unit(name), env_text, mode=0o644)
+
+def _write_env_units(name, max_workers, memory_max, cpu_quota, timezone=''):
+    managed = _ensure_managed_requirements()
+    atomic_write(SYSTEMD / egress_unit(name), _egress_unit_text(name), mode=0o644)
+    atomic_write(SYSTEMD / env_unit(name),
+                 _env_unit_text(name, max_workers, memory_max, cpu_quota, timezone, managed=managed), mode=0o644)
+
+
+def _refresh_units(name, entry):
+    """Render both units from the current template and reload systemd."""
+    _write_env_units(name, entry.get('max_workers', DEFAULTS['max_workers']),
+                     entry.get('memory_max', DEFAULTS['memory_max']),
+                     entry.get('cpu_quota', DEFAULTS['cpu_quota']), timezone=entry.get('timezone', ''))
+    _run('systemctl', 'daemon-reload')
+
+
+def _units_stale(name, entry=None):
+    """True when an on-disk unit differs from what the current template renders."""
+    if entry is None:
+        entry = load_registry()['envs'].get(name) or {}
+    expected = (
+        (SYSTEMD / egress_unit(name), _egress_unit_text(name)),
+        (SYSTEMD / env_unit(name), _env_unit_text(
+            name, entry.get('max_workers', DEFAULTS['max_workers']), entry.get('memory_max', DEFAULTS['memory_max']),
+            entry.get('cpu_quota', DEFAULTS['cpu_quota']), entry.get('timezone', ''))),
+    )
+    for path, text in expected:
+        try:
+            if path.read_text(encoding='utf-8') != text:
+                return True
+        except (OSError, UnicodeDecodeError):
+            return True
+    return False
+
+
+def _ensure_workspace_dir(name):
+    euid = uid_of(env_user(name))
+    egid = gid_of(env_user(name))
+    _ensure_dir(env_home(name) / 'workspace', 0o700, euid, egid)
 
 
 def install_base():
@@ -278,6 +341,7 @@ def install_base():
     uid = _ensure_user(GW_USER, GW_UID, gid)
     _ensure_dir(ETC, 0o755, 0, 0)
     _ensure_dir(ETC / 'proxies', 0o711, 0, 0)
+    _ensure_managed_requirements()
     _ensure_dir(VAR, 0o755, 0, 0)
     _ensure_dir(VAR / 'envs', 0o711, 0, 0)
     _ensure_dir(VM2API_DIR, 0o750, uid, gid)
@@ -456,12 +520,8 @@ def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=N
         entry['enabled'] = bool(enabled)
         changed = True
     if units_changed:
-        euid = uid_of(env_user(name))
-        egid = gid_of(env_user(name))
-        _ensure_dir(env_home(name) / 'workspace', 0o700, euid, egid)
-        _write_env_units(name, entry['max_workers'], entry.get('memory_max', DEFAULTS['memory_max']),
-                         entry.get('cpu_quota', DEFAULTS['cpu_quota']), timezone=entry.get('timezone', ''))
-        _run('systemctl', 'daemon-reload')
+        _ensure_workspace_dir(name)
+        _refresh_units(name, entry)
         if entry.get('enabled', True):
             _run('systemctl', 'restart', env_unit(name))
     if enabled is not None:
@@ -692,6 +752,15 @@ def remove_auth(name):
 def control(name, action):
     need_root()
     check_name(name)
+    if action in ('restart', 'enable'):
+        entry = load_registry()['envs'].get(name)
+        if entry is None:
+            raise ValueError('no environment named %s' % name)
+        if _units_stale(name, entry):
+            # Start from the current unit template (new sandbox mounts or limits), not a stale file.
+            _ensure_workspace_dir(name)
+            _refresh_units(name, entry)
+            log('envs', 'environment %s units refreshed from the current template' % name)
     if action == 'restart':
         _run('systemctl', 'restart', egress_unit(name))
         _run('systemctl', 'restart', env_unit(name))

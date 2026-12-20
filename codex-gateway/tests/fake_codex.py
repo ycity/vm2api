@@ -171,10 +171,17 @@ def run_turn(thread_id, turn_id, params):
     notify('item/reasoning/summaryTextDelta', {
         'threadId': thread_id, 'turnId': turn_id, 'itemId': 'rs_1', 'summaryIndex': 0, 'delta': 'Thinking briefly.',
     })
-    shell_off = (thread.get('config') or {}).get('features', {}).get('shell_tool') is False
-    reply = 'Hello from fake-codex (thread=%s, turn=%d, injected=%d, shell_off=%s, dev_len=%d): %s' % (
-        thread_id, thread['turns'], len(thread.get('injected') or []), shell_off, len(thread.get('dev') or ''), prompt[:60]
-    )
+    thread_config = thread.get('config') or {}
+    shell_off = thread_config.get('features', {}).get('shell_tool') is False
+    rui_off = (thread_config.get('tools') or {}).get('experimental_request_user_input', {}).get('enabled') is False
+    # The gateway catalog reaches a worker as `-c model_catalog_json="<path>"` on the command line.
+    catalog = 'none'
+    for index, arg in enumerate(sys.argv):
+        if arg == '-c' and index + 1 < len(sys.argv) and sys.argv[index + 1].startswith('model_catalog_json='):
+            catalog = sys.argv[index + 1].split('=', 1)[1].strip('"')
+    reply = ('Hello from fake-codex (thread=%s, turn=%d, injected=%d, shell_off=%s, dev_len=%d, rui_off=%s, catalog=%s): %s'
+             % (thread_id, thread['turns'], len(thread.get('injected') or []), shell_off, len(thread.get('dev') or ''),
+                rui_off, catalog, prompt[:60]))
     notify('item/agentMessage/delta', {'threadId': thread_id, 'turnId': turn_id, 'itemId': 'msg_1', 'delta': reply[:24]})
     notify('item/agentMessage/delta', {'threadId': thread_id, 'turnId': turn_id, 'itemId': 'msg_1', 'delta': reply[24:]})
     notify('account/rateLimits/updated', {

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Host isolation check for codex-gateway environments:
 # Verifies zero capabilities, private network namespace (no direct route), isolated UTS hostname,
-# and strict filesystem boundaries between env user, egress user, and codex-gw.
+# the read-only managed requirements that keep the official CLI's built-in shell off, that the
+# gateway model catalog enables none of the official CLI's other tools, and strict filesystem
+# boundaries between env user, egress user, and codex-gw.
 set -euo pipefail
 ENV_NAME="${1:-}"
 if [ -z "$ENV_NAME" ]; then
@@ -70,6 +72,40 @@ if sudo -u "$EGRESS_USER" test -r "/var/lib/codex-gateway/envs/${ENV_NAME}/home"
   check 0 "$EGRESS_USER can read env home directory"
 else
   check 1 "$EGRESS_USER cannot read env home or auth.json"
+fi
+
+# 9. Managed requirements keep the official CLI's built-in shell off (client tools must be the
+#    only tools that can act inside the sandbox)
+REQ_IN="$( { nsenter -t "$PID" -m cat /etc/codex/requirements.toml 2>/dev/null || true; } | tr '\n' ' ')"
+case "$REQ_IN" in
+  *"[features]"*"unified_exec = false"*) check 1 "envd sees managed requirements pinning unified_exec=false" ;;
+  *) check 0 "envd lacks managed requirements pinning unified_exec=false: ${REQ_IN:-<missing>}" ;;
+esac
+
+# 10. The managed requirements are read-only for the environment user
+if nsenter -t "$PID" -m sudo -u "$ENV_USER" sh -c "printf '# tamper\n' >> /etc/codex/requirements.toml" 2>/dev/null; then
+  check 0 "$ENV_USER can modify /etc/codex/requirements.toml"
+else
+  check 1 "$ENV_USER cannot modify /etc/codex/requirements.toml"
+fi
+
+# 11. The gateway model catalog enables none of the official CLI's own tools. It exists once the
+#     environment has signed in and the account catalog was fetched.
+INSTALL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CATALOG="/var/lib/codex-gateway/envs/${ENV_NAME}/home/.codex/gateway-model-catalog.json"
+if [ -f "$CATALOG" ]; then
+  LEFT="$(python3 -I -c 'import json, sys
+sys.path.insert(0, sys.argv[1])
+from cgw import model_catalog
+doc = json.load(open(sys.argv[2], encoding="utf-8"))
+print(len(doc.get("models") or []), len(model_catalog.tool_surface_left(doc)))' "$INSTALL_DIR" "$CATALOG" 2>&1)"
+  case "$LEFT" in
+    0\ *) check 0 "gateway model catalog has no model" ;;
+    *\ 0) check 1 "gateway model catalog carries no official tool surface (${LEFT% *} models)" ;;
+    *) check 0 "gateway model catalog still enables official CLI tools (models, fields left): $LEFT" ;;
+  esac
+else
+  echo "SKIP  gateway model catalog absent (environment not signed in yet)"
 fi
 
 echo ""

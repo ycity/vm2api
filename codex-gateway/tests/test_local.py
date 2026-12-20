@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Pure unit tests for codex-gateway (proxy rules, protocols, rate-limit & catalog translation)."""
+import calendar
 import io
 import json
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.environ.get('CGW_SRC') or str(Path(__file__).resolve().parents[1] / 'src'))
 
-from cgw import codex_rpc, egress, envd, envs, runtime, vmhost
+from cgw import codex_rpc, egress, envd, envs, model_catalog, runtime, vmhost
 from cgw.protocols import anthropic, openai_chat, openai_responses
 
 passed = 0
@@ -406,6 +407,131 @@ anth_mcp_sse = b''.join(
     anthropic.StreamEmitter(anth_mcp).on_event({'type': 'tool_call', 'call': {'call_id': 'am2', 'name': 'fn_mcp__db__query', 'arguments': '{}'}})
 ).decode('utf-8')
 check('"name":"mcp__db__query"' in anth_mcp_sse, 'anthropic StreamEmitter restores aliased mcp__ tool name')
+
+# 12. Managed requirements pin the official CLI's built-in exec off; every env unit binds them read-only
+check('[features]' in envs.MANAGED_REQUIREMENTS and 'unified_exec = false' in envs.MANAGED_REQUIREMENTS
+      and envd.managed_requirements_pinned(envs.MANAGED_REQUIREMENTS),
+      'managed requirements content pins unified_exec=false under [features]')
+check(not envd.managed_requirements_pinned('[features]\nunified_exec = true\n')
+      and not envd.managed_requirements_pinned('unified_exec = false\n')
+      and not envd.managed_requirements_pinned('[web_search]\nunified_exec = false\n')
+      and not envd.managed_requirements_pinned('[features]\nshell_tool = false\n')
+      and not envd.managed_requirements_pinned(''),
+      'managed pin parser rejects true, a missing pin and a pin in the wrong table')
+check(envd.DISABLED_BUILTIN_FEATURES.get('unified_exec') is False,
+      'per-thread config keeps features.unified_exec=false consistent with the managed pin')
+try:
+    envd._require_managed_requirements('/nonexistent/cgw-requirements.toml')
+    check(False, 'envd refuses to run without managed requirements')
+except SystemExit as err:
+    check('refusing to run' in str(err), 'envd refuses to run without managed requirements')
+try:
+    bad_pin = tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False)
+    bad_pin.write('[features]\nunified_exec = true\n')
+    bad_pin.close()
+    envd._require_managed_requirements(bad_pin.name)
+    check(False, 'envd refuses to run when the managed pin is missing')
+except SystemExit as err:
+    check('refusing to run' in str(err), 'envd refuses to run when the managed pin is missing')
+finally:
+    os.unlink(bad_pin.name)
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp_path = Path(tmp)
+    req = tmp_path / 'etc-gw' / 'requirements.toml'
+    envs._ensure_managed_requirements(req)
+    written = req.read_text(encoding='utf-8')
+    envs._ensure_managed_requirements(req)
+    check(written == envs.MANAGED_REQUIREMENTS and req.read_text(encoding='utf-8') == written
+          and (req.stat().st_mode & 0o777) == 0o644,
+          '_ensure_managed_requirements writes the pinned file once with mode 0644')
+
+    systemd_dir = tmp_path / 'systemd'
+    systemd_dir.mkdir()
+    saved = (envs.SYSTEMD, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry)
+    try:
+        envs.SYSTEMD = systemd_dir
+        envs.MANAGED_REQUIREMENTS_PATH = req
+        envs.load_registry = lambda: {'envs': {'demo': {'max_workers': 4, 'memory_max': '3G', 'cpu_quota': '150%',
+                                                         'timezone': 'Asia/Tokyo', 'enabled': True}}}
+        unit_text = envs._env_unit_text('demo', 4, '3G', '150%', 'Asia/Tokyo', managed=req)
+        bind_line = next(line for line in unit_text.splitlines() if line.startswith('BindReadOnlyPaths='))
+        check(('%s:%s' % (req, envs.MANAGED_REQUIREMENTS_TARGET)) in bind_line
+              and bind_line.endswith(':%s' % envs.MANAGED_REQUIREMENTS_TARGET)
+              and '/identity/hostname:/etc/hostname' in bind_line and '/identity/machine-id:/etc/machine-id' in bind_line,
+              'env unit binds managed requirements read-only next to hostname and machine-id')
+        check(all(k in unit_text for k in ('PrivateNetwork=yes', 'ProtectHome=tmpfs', 'ProtectSystem=strict',
+                                            'Environment=TZ=Asia/Tokyo', 'Environment=CGW_MAX_WORKERS=4',
+                                            'MemoryMax=3G', 'CPUQuota=150%')),
+              'env unit keeps network, filesystem, timezone and resource limits')
+        check(envs._units_stale('demo'), 'units count as stale while missing from disk')
+        (systemd_dir / envs.env_unit('demo')).write_text('[Unit]\nold template\n', encoding='utf-8')
+        (systemd_dir / envs.egress_unit('demo')).write_text(envs._egress_unit_text('demo'), encoding='utf-8')
+        check(envs._units_stale('demo'), 'units count as stale when the on-disk env unit predates the managed bind')
+        envs._write_env_units('demo', 4, '3G', '150%', 'Asia/Tokyo')
+        check(not envs._units_stale('demo')
+              and (systemd_dir / envs.env_unit('demo')).read_text(encoding='utf-8') == unit_text,
+              'units are current after writing them from the current template')
+    finally:
+        envs.SYSTEMD, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry = saved
+
+# 13. Gateway model catalog: the official CLI's own tool surface is removed, client tools are called directly
+backend_catalog = {'fetched_at': '2026-12-20T05:08:56.968610304Z', 'etag': 'x', 'models': [
+    {'slug': 'gpt-x', 'tool_mode': 'code_mode_only', 'multi_agent_version': 'v2', 'apply_patch_tool_type': 'freeform',
+     'experimental_supported_tools': ['clock', 'request_user_input_async'], 'shell_type': 'unified_exec',
+     'context_window': 400000},
+    {'slug': 'gpt-y', 'tool_mode': 'code_mode_only', 'context_window': 200000},
+]}
+derived = model_catalog.derive(backend_catalog)
+check([m['slug'] for m in derived['models']] == ['gpt-x', 'gpt-y'] and model_catalog.tool_surface_left(derived) == []
+      and derived['models'][0]['context_window'] == 400000 and derived['models'][0]['shell_type'] == 'unified_exec'
+      and derived['models'][0]['experimental_supported_tools'] == [] and 'tool_mode' not in derived['models'][1],
+      'derive removes the catalog fields that enable official CLI tools and keeps model capabilities')
+check(backend_catalog['models'][0]['tool_mode'] == 'code_mode_only'
+      and backend_catalog['models'][0]['experimental_supported_tools'] == ['clock', 'request_user_input_async'],
+      'derive leaves the cached backend catalog untouched')
+check(model_catalog.derive(None) is None and model_catalog.derive({'models': []}) is None
+      and model_catalog.derive({'models': [{'display_name': 'no slug'}]}) is None
+      and model_catalog.derive(['nope']) is None,
+      'derive yields nothing without usable models')
+check(sorted(model_catalog.tool_surface_left(backend_catalog)) == [
+      ('gpt-x', 'apply_patch_tool_type'), ('gpt-x', 'experimental_supported_tools'), ('gpt-x', 'multi_agent_version'),
+      ('gpt-x', 'tool_mode'), ('gpt-y', 'tool_mode')] and model_catalog.tool_surface_left('nope') == [],
+      'tool_surface_left reports every field that still enables official tools')
+stamp = calendar.timegm((2026, 12, 20, 5, 8, 56))
+check(model_catalog.fetched_at(backend_catalog) == stamp and model_catalog.fetched_at({'fetched_at': '2026-12-20T05:08:56Z'}) == stamp
+      and model_catalog.fetched_at({}) is None and model_catalog.fetched_at(None) is None
+      and model_catalog.fetched_at({'fetched_at': '2026-12-20 05:08:56'}) is None,
+      'fetched_at parses the cache stamp with and without fractional seconds')
+check(model_catalog.override_args('/home/dev/.codex') == ['-c', 'model_catalog_json="/home/dev/.codex/gateway-model-catalog.json"'],
+      'override_args selects the gateway catalog with a TOML string value')
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    path = model_catalog.catalog_path(home)
+    check(model_catalog.sync(home) == {'models': 0, 'source': 'missing', 'fetched_at': None},
+          'sync reports nothing to serve without a cache or a previous catalog')
+    (home / 'models_cache.json').write_text(json.dumps(backend_catalog), encoding='utf-8')
+    state = model_catalog.sync(home)
+    written = path.read_text(encoding='utf-8')
+    check(state == {'models': 2, 'source': 'refreshed', 'fetched_at': stamp} and json.loads(written) == derived
+          and (path.stat().st_mode & 0o777) == 0o644,
+          'sync derives the gateway catalog from a usable cache')
+    check(model_catalog.sync(home)['source'] == 'current' and path.read_text(encoding='utf-8') == written,
+          'sync leaves an unchanged catalog alone')
+    (home / 'models_cache.json').unlink()
+    check(model_catalog.sync(home) == {'models': 2, 'source': 'kept', 'fetched_at': None}
+          and path.read_text(encoding='utf-8') == written,
+          'sync keeps the previous catalog while the cache is unusable')
+    path.write_text('not json', encoding='utf-8')
+    check(model_catalog.sync(home)['source'] == 'missing', 'sync reports a corrupt leftover catalog as missing')
+
+thread_cfg = envd._build_thread_config()
+check(thread_cfg['tools'] == {'experimental_request_user_input': {'enabled': False}}
+      and all(thread_cfg['features'][k] is False for k in ('unified_exec', 'shell_tool', 'multi_agent', 'multi_agent_v2',
+                                                           'default_mode_request_user_input', 'send_message_to_user_async',
+                                                           'current_time_reminder')),
+      'thread config keeps every built-in tool off, including the request_user_input namesake of client tools')
 
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Integration tests for envd + relay + egress + official JSON-RPC protocol (using fake_codex.py)."""
 import asyncio
+import json
 import os
 import shutil
 import socket
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -15,7 +17,7 @@ os.environ['CGW_TEST_MODE'] = '1'
 os.environ['CGW_CODEX_BIN'] = str(HERE / 'fake_codex.py')
 os.environ['CGW_CODEX_CMD'] = '%s -I -B %s' % (sys.executable, HERE / 'fake_codex.py')
 
-from cgw import egress, envd, rpc
+from cgw import egress, envd, model_catalog, rpc
 
 passed = 0
 failed = 0
@@ -227,6 +229,67 @@ async def run_tests():
             # 10. reload_auth closes idle workers cleanly
             rel = await client.call('reload_auth')
             check(rel.get('reloaded') is True, 'reload_auth succeeds')
+            check(all(w.get('model_catalog') is False for w in (await client.call('status')).get('workers', [])),
+                  'workers start without a catalog while the environment has no credentials')
+
+            # 11. Gateway model catalog: workers use it (and only client tools remain) once credentials exist
+            codex_dir = tmp / 'home' / '.codex'
+            (codex_dir / 'auth.json').write_text('{}', encoding='utf-8')
+            cache = {'fetched_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'models': [
+                {'slug': 'gpt-5.4', 'tool_mode': 'code_mode_only', 'multi_agent_version': 'v2',
+                 'apply_patch_tool_type': 'freeform', 'experimental_supported_tools': ['clock'], 'context_window': 400000},
+                {'slug': 'gpt-5.3-codex', 'tool_mode': 'code_mode_only', 'context_window': 200000},
+            ]}
+            (codex_dir / 'models_cache.json').write_text(json.dumps(cache), encoding='utf-8')
+            await client.call('reload_auth')
+            res_cat = await client.call('run', {
+                'session_key': 'sess_catalog', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'Hello catalog'}], 'item_hashes': ['c1'],
+            })
+            catalog_path = codex_dir / 'gateway-model-catalog.json'
+            cat_text = res_cat.get('text') or ''
+            check('catalog=%s' % catalog_path in cat_text and 'rui_off=True' in cat_text,
+                  'worker starts with the gateway model catalog once the environment has credentials', res_cat)
+            st = await client.call('status')
+            check(st.get('model_catalog', {}).get('models') == 2
+                  and any(w.get('pid') for w in st.get('workers', []))
+                  and all(w.get('model_catalog') for w in st.get('workers', []) if w.get('pid')),
+                  'status reports the catalog and marks the workers that run with it', st.get('model_catalog'))
+            on_disk = json.loads(catalog_path.read_text(encoding='utf-8'))
+            check(model_catalog.tool_surface_left(on_disk) == []
+                  and [m['slug'] for m in on_disk['models']] == ['gpt-5.4', 'gpt-5.3-codex'],
+                  'catalog on disk carries no official tool surface')
+
+            # 11b. Stale cache + unreachable backend: previous catalog kept, failure reported, no retry storm
+            (codex_dir / 'models_cache.json').write_text('{"fetched_at": "2020-01-01T00:00:00Z", "models": []}', encoding='utf-8')
+            attempts = []
+
+            async def unreachable(_self):
+                attempts.append(1)
+                raise OSError('backend unreachable')
+
+            saved_refresh = envd.Daemon._refresh_model_catalog
+            envd.Daemon._refresh_model_catalog = unreachable
+            try:
+                first = await daemon.ensure_model_catalog(force=True)
+                second = await daemon.ensure_model_catalog(force=True)
+            finally:
+                envd.Daemon._refresh_model_catalog = saved_refresh
+            check(first is True and second is True and len(attempts) == 1
+                  and daemon.model_catalog.get('source') == 'kept'
+                  and 'OSError' in (daemon.model_catalog.get('error') or ''),
+                  'a failed refresh keeps the previous catalog, is reported and is not retried at once', daemon.model_catalog)
+
+            # 11c. Without any catalog the official one stays in use and the worker runs without the override
+            catalog_path.unlink()
+            check(await daemon.ensure_model_catalog(force=True) is False, 'no catalog is served when none can be derived')
+            await client.call('reload_auth')
+            res_nocat = await client.call('run', {
+                'session_key': 'sess_nocatalog', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'Hello no catalog'}], 'item_hashes': ['n1'],
+            })
+            check('catalog=none' in (res_nocat.get('text') or ''),
+                  'worker runs without the override while no catalog exists', res_nocat)
         finally:
             client.close()
             task.cancel()

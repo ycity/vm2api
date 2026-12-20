@@ -4,7 +4,9 @@ Runs inside `PrivateNetwork=yes` under `cgw-<name>`:
 1. Takes the environment's private UTS hostname and drops all Linux capabilities.
 2. Verifies the official unpatched `codex` binary SHA-256 against the runtime manifest.
 3. Starts the loopback HTTP CONNECT + SOCKS5 relay bridging to `egress.sock`.
-4. Manages resident `codex app-server --stdio` workers with stateful thread + parked tool-call
+4. Keeps a model catalog without the official CLI's own tool surface on disk (see model_catalog)
+   and starts every worker with it, so only client-supplied tools exist and are called directly.
+5. Manages resident `codex app-server --stdio` workers with stateful thread + parked tool-call
    reuse, clean cancellation, interactive login, quota/model queries, and credential reload."""
 import asyncio
 import contextlib
@@ -20,7 +22,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import codex_rpc, relay, rpc, runtime
+from . import codex_rpc, model_catalog, relay, rpc, runtime
 from .common import (GW_GROUP, GW_USER, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT,
                      WORKER_IDLE_SECONDS, WORKER_START_TIMEOUT, check_name, codex_home,
                      egress_sock, env_home, env_sock, env_tmp, env_work, gid_of, log, uid_of)
@@ -69,7 +71,13 @@ def resolve_thread_instructions(base_instructions, developer_instructions, prese
 
 DISABLED_BUILTIN_FEATURES = {
     'shell_tool': False,
+    # Only honoured together with the managed pin: the official CLI re-enables unified_exec
+    # unless a requirements layer pins it off (see managed_requirements_pinned).
     'unified_exec': False,
+    'multi_agent_v2': False,
+    'default_mode_request_user_input': False,
+    'send_message_to_user_async': False,
+    'current_time_reminder': False,
     'browser_use': False,
     'computer_use': False,
     'apps': False,
@@ -147,7 +155,43 @@ def _build_thread_config(web_search_mode='disabled'):
         'analytics': {'enabled': False},
         'web_search': web_search_mode if web_search_mode in ('disabled', 'cached', 'live') else 'disabled',
         'features': dict(DISABLED_BUILTIN_FEATURES),
+        # A client that sends `request_user_input` must get the model's question forwarded; the
+        # built-in tool of that name would be answered inside the sandbox instead.
+        'tools': {'experimental_request_user_input': {'enabled': False}},
     }
+
+
+MANAGED_REQUIREMENTS_PATH = Path('/etc/codex/requirements.toml')
+
+
+def managed_requirements_pinned(text):
+    """True when the managed requirements pin `unified_exec = false` inside their `[features]` table.
+
+    The official CLI ignores this flag from config and per-thread overrides; the pin keeps its
+    built-in shell implementation off, so nothing but client tools can act inside the sandbox
+    (see model_catalog for why client tools are called directly at all)."""
+    table = None
+    for raw in str(text or '').splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('['):
+            table = line
+            continue
+        if table == '[features]' and re.match(r'^unified_exec\s*=\s*false\s*(#.*)?$', line):
+            return True
+    return False
+
+
+def _require_managed_requirements(path=MANAGED_REQUIREMENTS_PATH):
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except OSError as err:
+        raise SystemExit('refusing to run: cannot read managed requirements %s (%s)' % (
+            path, err.strerror or type(err).__name__))
+    if not managed_requirements_pinned(text):
+        raise SystemExit('refusing to run: %s does not pin "unified_exec = false" under [features]; '
+                         'the official CLI could run its built-in shell inside the sandbox' % path)
 
 
 def _extract_usage(token_usage):
@@ -333,6 +377,7 @@ class Worker:
         self.stale_auth = False
         self.idle_since = time.monotonic()
         self.spawned = 0
+        self.model_catalog = False  # This worker process was started with the gateway catalog
         self.threads = {}        # session_key -> CachedThread
         self.active_turn = None  # ActiveTurn currently streaming on this worker
         self.login_waiter = None
@@ -348,6 +393,7 @@ class Worker:
             'state': 'starting' if self.starting else 'busy' if self.busy else 'idle',
             'pid': self.client.process.pid if (self.client and self.client.process) else None,
             'user_agent': info.get('userAgent') or info.get('serverInfo', {}).get('version'),
+            'model_catalog': self.model_catalog,
             'spawned': self.spawned,
             'cached_threads': len(self.threads),
             'idle_seconds': 0 if self.busy or self.starting else int(time.monotonic() - self.idle_since),
@@ -360,6 +406,9 @@ class Worker:
         self.starting = True
         try:
             cmd = codex_rpc.build_command(runtime.binary())
+            self.model_catalog = await self.daemon.ensure_model_catalog()
+            if self.model_catalog:
+                cmd += model_catalog.override_args(self.daemon.codex_dir)
             client_info = codex_rpc.default_client_info((self.daemon.runtime_info or {}).get('version'))
             client = codex_rpc.CodexClient(
                 cmd,
@@ -560,6 +609,10 @@ class Daemon:
         self.last_rate_limits = None
         self.stats = {'spawned': 0, 'runs': 0, 'failed': 0}
         self.servers = []
+        self.model_catalog = None          # Last model_catalog.sync() state
+        self._catalog_lock = asyncio.Lock()
+        self._catalog_attempt = 0.0
+        self._catalog_error = None
 
     def child_env(self):
         proxy_http = 'http://127.0.0.1:%d' % self.http_port
@@ -586,6 +639,47 @@ class Daemon:
         if tz:
             env['TZ'] = tz
         return env
+
+    async def ensure_model_catalog(self, force=False):
+        """Make sure the gateway model catalog is on disk, refreshing the official CLI's cached
+        account catalog first when it is stale. True when a worker should be started with it."""
+        async with self._catalog_lock:
+            now = time.time()
+            stamp = model_catalog.fetched_at(model_catalog.read_cache(self.codex_dir))
+            stale = stamp is None or now - stamp > model_catalog.CACHE_TTL_SECONDS
+            has_auth = (self.codex_dir / 'auth.json').is_file()
+            if has_auth and (force or stale) and now - self._catalog_attempt >= model_catalog.RETRY_SECONDS:
+                self._catalog_attempt = now
+                self._catalog_error = None
+                try:
+                    await self._refresh_model_catalog()
+                except Exception as err:
+                    self._catalog_error = '%s: %s' % (type(err).__name__, str(err)[:160])
+                    log('envd', 'model catalog refresh failed (%s); %s' % (self._catalog_error, 'keeping the previous catalog'
+                        if model_catalog.catalog_path(self.codex_dir).is_file() else 'the official catalog stays in use'))
+            self.model_catalog = model_catalog.sync(self.codex_dir)
+            if self._catalog_error:
+                self.model_catalog['error'] = self._catalog_error
+            return self.model_catalog['models'] > 0
+
+    async def _refresh_model_catalog(self):
+        """Have a short-lived official app-server started without the catalog override fetch the
+        account catalog: `model/list` refreshes the official cache whenever it is stale."""
+        client = codex_rpc.CodexClient(
+            codex_rpc.build_command(runtime.binary()),
+            self.child_env(),
+            self.work,
+            client_info=codex_rpc.default_client_info((self.runtime_info or {}).get('version')),
+        )
+        try:
+            await client.start(timeout=WORKER_START_TIMEOUT)
+            await client.model_list(include_hidden=True, timeout=30)
+        finally:
+            await client.close()
+
+    async def _warm_model_catalog(self):
+        with contextlib.suppress(Exception):
+            await self.ensure_model_catalog()
 
     async def _acquire_worker(self, session_key=None, timeout=120):
         deadline = time.monotonic() + max(5, timeout)
@@ -969,6 +1063,11 @@ class Daemon:
                       'user_code': res.get('userCode'), 'login_id': login_id})
             completed = await asyncio.wait_for(worker.login_waiter, LOGIN_TIMEOUT)
             acct = await client.account_read(refresh_token=False, timeout=20)
+            # The account catalog exists only once signed in: fetch it now, and let this worker be
+            # respawned with the catalog override at its next use.
+            self._catalog_attempt = 0.0
+            if await self.ensure_model_catalog(force=True):
+                worker.stale_auth = True
             return {'login': completed, 'account': acct}
         except asyncio.TimeoutError:
             if login_id and worker.usable:
@@ -1046,6 +1145,7 @@ class Daemon:
                 'workers': [w.describe() for w in self.workers],
                 'stats': dict(self.stats),
                 'auth_file': (self.codex_dir / 'auth.json').is_file(),
+                'model_catalog': dict(self.model_catalog or {'models': 0, 'source': 'none'}),
             }
             if params.get('auth'):
                 out['account'] = await self._quick_rpc(lambda c: c.account_read(refresh_token=False, timeout=25))
@@ -1084,6 +1184,7 @@ class Daemon:
     async def serve(self):
         if not self.test_mode:
             self.hostname = _take_private_hostname()
+            _require_managed_requirements()
         self.runtime_info = runtime.verify()
         self.home.mkdir(parents=True, exist_ok=True)
         self.codex_dir.mkdir(parents=True, exist_ok=True)
@@ -1099,6 +1200,8 @@ class Daemon:
         await rpc_server.start()
         log('envd', 'environment %s ready on %s (hostname=%s, codex=%s)' % (
             self.name, self.sock_path, self.hostname, self.runtime_info.get('version')))
+        if (self.codex_dir / 'auth.json').is_file():
+            asyncio.create_task(self._warm_model_catalog())
         reaper = asyncio.create_task(self._reaper())
         try:
             await asyncio.Future()
