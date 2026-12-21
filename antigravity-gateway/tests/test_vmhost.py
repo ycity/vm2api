@@ -556,6 +556,31 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     check('infer-target: an unknown environment is gone, which fails that request alone (a 404 would make the '
           'control plane give up on the direct path for five minutes)', status == 410 and body['code'] == 'gemini_environment_gone', body)
 
+    # Pure-Rust vm2api (v2.0.237+) discovers host-managed environments via `<socket_dir>/d/pool/kernel.{json,sock}`
+    # and checks admission via `POST /infer-admit`.
+    pool_dir = control.parent / 'd' / 'pool'
+    pool_manifest = json.loads((pool_dir / 'kernel.json').read_text(encoding='utf-8'))
+    pool_sock = pool_dir / 'kernel.sock'
+    pool_ids = {row['account_id'] for row in pool_manifest.get('accounts') or []}
+    check('direct pool manifest lists active environments with an internal token',
+          pool_sock.exists() and len(pool_manifest.get('internal_token') or '') >= 24 and {alpha, beta}.issubset(pool_ids),
+          pool_manifest)
+    status, body = op('infer-admit', {'id': alpha})
+    check('infer-admit: authorized environment is allowed', status == 200 and body.get('allowed') is True, body)
+    status, body = op('infer-admit', {'id': 'gemini-' + '0' * 24})
+    check('infer-admit: unknown environment is not found', status == 404 and body.get('code') == 'gemini_environment_not_found', body)
+    status, _, raw = ask('GET', '/internal/health', None, pool_sock,
+                         headers={'X-Kin-Internal-Token': pool_manifest['internal_token']})
+    check('direct pool socket answers /internal/health', status == 200 and json.loads(raw).get('ok') is True, raw[:200])
+    status, kind, raw = ask('POST', '/internal/v1/accounts/%s/messages' % alpha,
+                            {'request_id': 'req_rust_pool_1', 'stream': True,
+                             'body': {'model': 'ag-fake-pro', 'stream': True, 'messages': [{'role': 'user', 'content': 'Say hello.'}]}},
+                            pool_sock,
+                            headers={'X-Kin-Internal-Token': pool_manifest['internal_token'],
+                                     'X-Craggemini-Wire-Protocol': 'openai-chat', 'Host': 'localhost'})
+    check('direct pool socket serves /internal/v1/accounts/<id>/messages',
+          status == 200 and kind.startswith('text/event-stream') and chat_text(raw) == 'Hello from alpha.', (status, raw[:300]))
+
     message = [{'role': 'user', 'content': 'Say hello.'}]
     status, kind, raw = turn(found, 'anthropic', {'model': 'ag-fake-pro', 'max_tokens': 64, 'stream': False, 'messages': message}, bad_token=True)
     check('a turn with a wrong token is refused', status == 401 and json.loads(raw)['code'] == 'unauthorized', raw[:200])

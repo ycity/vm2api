@@ -53,7 +53,7 @@ USAGE_TIMEOUT = 30            # as long as `agy usage` is given, which is what T
 OPERATION = re.compile(r'^[a-z][a-z-]{0,40}$')
 MODEL = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
 PROXY_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
-INTERNAL = re.compile(r'^/internal/(gemini-[0-9a-f]{24})/(messages|cancel|responses/compact|images/[a-z]+)$')
+INTERNAL = re.compile(r'^/internal/(?:v1/accounts/)?(gemini-[0-9a-f]{24})/(messages|cancel|responses/compact|images/[a-z]+)$')
 WIRES = ('anthropic', 'openai-chat', 'openai-responses', 'gemini', 'raw')
 WIRE_MODULE = {'anthropic': protocols.anthropic, 'openai-chat': protocols.openai_chat,
                'openai-responses': protocols.openai_responses, 'gemini': protocols.gemini, 'raw': protocols.gemini}
@@ -200,6 +200,8 @@ class Host:
         self.next_check = {}  # name -> when the background check may run again
         self.logins = {}      # attempt id -> Login
         self.tokens = {}      # token -> [name, expires]
+        self.pool_token = secrets.token_urlsafe(32)
+        self._manifest_ids = None
         self.runs = {}        # request id -> the future of a turn in progress
         self.busy = set()     # environments with a background check under way
         self.wanted = {}      # name -> (url, proxy id, digest) vm2api sent for the proxy, not applied yet
@@ -305,7 +307,36 @@ class Host:
             view['computer_profile'] = stored['computer_profile']
         return view
 
+    def sync_direct_manifest(self):
+        """Publish `<socket_dir>/d/pool/kernel.json` so pure-Rust vm2api (`v2.0.237+`) discovers
+        host-managed Gemini environments directly via `scan_direct_runtime_root`."""
+        ids = sorted(
+            record['id']
+            for entry in self.entries().values()
+            for record in [entry.get('vm2api') or {}]
+            if VM2API_ID_RE.match(str(record.get('id') or ''))
+        )
+        with self.lock:
+            if ids == self._manifest_ids:
+                return
+        pool_dir = Path(self.settings['socket']).parent / 'd' / 'pool'
+        try:
+            pool_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+            payload = json.dumps({
+                'internal_token': self.pool_token,
+                'accounts': [{'account_id': eid, 'env_id': eid} for eid in ids],
+            }) + '\n'
+            tmp = pool_dir / '.kernel.json.tmp'
+            tmp.write_text(payload, encoding='utf-8')
+            os.chmod(tmp, 0o640)
+            os.replace(tmp, pool_dir / 'kernel.json')
+            with self.lock:
+                self._manifest_ids = ids
+        except OSError as failure:
+            log('vmhost', 'could not update direct runtime manifest: %s' % failure)
+
     def inventory(self):
+        self.sync_direct_manifest()
         shown = []
         for name in sorted(self.entries()):
             view = self.view(name)
@@ -923,9 +954,17 @@ class Host:
         return token
 
     def token_ok(self, name, token):
+        if token and secrets.compare_digest(token, self.pool_token):
+            return True
         with self.lock:
             found = self.tokens.get(token or '')
             return bool(found) and found[0] == name and found[1] > time.time()
+
+    async def op_infer_admit(self, body):
+        name = self.env(body)
+        view = self.view(name)
+        return {'allowed': view.get('auth_state') == 'authorized', 'id': view.get('id'),
+                'auth_state': view.get('auth_state')}
 
     async def op_infer_target(self, body):
         wanted = str(body.get('id') or body.get('account_id') or '')
@@ -1063,6 +1102,7 @@ class Host:
                     self.force.discard(name)
                     asyncio.create_task(examine(name, env, forced))
                 # The quota of an environment is read when its use calls for it, never on a round of its own.
+                self.sync_direct_manifest()
                 for name in names:
                     if self.usage_due(name):
                         asyncio.create_task(self.read_usage(name))
@@ -1143,6 +1183,16 @@ class HostCalls:
         path = urlsplit(self.path).path
         if self.command == 'GET' and path in ('/', '/healthz'):
             return self._send(*self._json(200, {'status': 'ok', 'service': 'antigravity-gateway %s' % VERSION}))
+        if self.command == 'GET' and path == '/internal/health':
+            tok = self.headers.get('X-Kin-Internal-Token') or ''
+            if tok and not secrets.compare_digest(tok, self.host.pool_token):
+                return self._refuse(401, 'unauthorized', 'an unknown internal token')
+            return self._send(*self._json(200, {
+                'ok': True,
+                'service': 'antigravity-gateway %s' % VERSION,
+                'capabilities': ['streaming'],
+                'protocol_capabilities': {'internal_wire_protocols': list(WIRES)},
+            }))
         found = INTERNAL.match(path)
         if found:
             return self._internal(found)
@@ -1340,8 +1390,14 @@ async def serve(gateway, handler):
     Path(host.settings['socket']).parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     server = Server(host.settings['socket'], combined)
     threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+    pool_dir = Path(host.settings['socket']).parent / 'd' / 'pool'
+    pool_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+    host.sync_direct_manifest()
+    direct_server = Server(str(pool_dir / 'kernel.sock'), combined)
+    threading.Thread(target=direct_server.serve_forever, kwargs={'poll_interval': 0.5}, daemon=True).start()
+    server.direct_server = direct_server
     gateway.host = host
     asyncio.create_task(host.watch())
-    log('vmhost', 'answering vm2api on %s (its container sees %s); privileged helper at %s' % (
-        host.settings['socket'], host.settings['remote'], host.settings['admin']))
+    log('vmhost', 'answering vm2api on %s (direct pool %s; its container sees %s); privileged helper at %s' % (
+        host.settings['socket'], pool_dir / 'kernel.sock', host.settings['remote'], host.settings['admin']))
     return server
