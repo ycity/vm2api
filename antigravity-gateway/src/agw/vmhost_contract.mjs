@@ -24,7 +24,14 @@ const args = process.argv.slice(2)
 const option = (name) => { const at = args.indexOf(name); return at < 0 ? null : args[at + 1] || null }
 const named = [option('--live'), option('--scenario')]
 const root = path.resolve(args.find((value) => !value.startsWith('--') && !named.includes(value)) || '/opt/vm2api')
-const load = (name) => import(url.pathToFileURL(path.join(root, 'src/lib/gemini', name)).href)
+const resolveGemini = (name) => {
+  for (const dir of ['src/lib/gemini', 'legacy/node/src/lib/gemini']) {
+    const candidate = path.join(root, dir, name)
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return path.join(root, 'src/lib/gemini', name)
+}
+const load = (name) => import(url.pathToFileURL(resolveGemini(name)).href)
 const host = await load('host-client.mjs')
 const direct = await load('direct-client.mjs')
 
@@ -216,7 +223,7 @@ if (live) {
   const section = facts.live = { consumer: 'unavailable' }
   let consumer = null
   try {
-    const scheduler = await import(url.pathToFileURL(path.join(root, 'src/lib/gemini/scheduler.mjs')).href)
+    const scheduler = await import(url.pathToFileURL(resolveGemini('scheduler.mjs')).href)
     consumer = scheduler.consumePassthroughStreamResponse && scheduler.nativeToolContract
       ? { consumePassthroughStreamResponse: scheduler.consumePassthroughStreamResponse, nativeToolContract: scheduler.nativeToolContract }
       : null

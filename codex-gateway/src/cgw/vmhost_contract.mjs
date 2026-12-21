@@ -21,7 +21,12 @@ const option = (name) => {
 }
 const named = [option('--live'), option('--token'), option('--ref')]
 const root = path.resolve(args.find((v) => !v.startsWith('--') && !named.includes(v)) || '/opt/vm2api')
-const load = (rel) => import(url.pathToFileURL(path.join(root, rel)).href)
+const load = (rel) => {
+  for (const candidate of [path.join(root, rel), path.join(root, 'legacy/node', rel)]) {
+    if (fs.existsSync(candidate)) return import(url.pathToFileURL(candidate).href)
+  }
+  return import(url.pathToFileURL(path.join(root, rel)).href)
+}
 
 const client = await load('src/lib/transport/codex-kernel-client.mjs')
 const supervisor = await load('src/lib/transport/codex-kernel-supervisor.mjs')

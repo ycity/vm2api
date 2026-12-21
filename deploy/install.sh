@@ -863,7 +863,7 @@ wait_panel_ready() {
     [ "$i" = 1 ] && info "等待面板就绪 ${url}"
     sleep 2
   done
-  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs ${SERVICE_NAME}"
+  warn "面板就绪超时（最后状态 ${code:-000}）。看日志: docker logs $(control_container)"
   return 1
 }
 
@@ -3009,7 +3009,7 @@ sync_crag_debian13_os() {
       --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
     return $?
   fi
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
+  err "控制面容器 ${container} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
   return 1
 }
 
@@ -3045,14 +3045,15 @@ except Exception:
 # 2.1.337 -> 2.1.348, while preserving any strictly newer cloud-pushed spec).
 sync_crag_protocol_spec() {
   local src="" tmp_src="" dest="${INSTALL_DIR}/share/crag/kernels/v2/protocol-spec.json"
-  local src_ver="" dst_ver="" tmp_dest=""
+  local src_ver="" dst_ver="" tmp_dest="" container=""
+  container="$(control_container)"
   if [ -f "${INSTALL_DIR}/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/config/claude-code-spec.json"
   elif [ -f "${INSTALL_DIR}/src/config/claude-code-spec.json" ]; then
     src="${INSTALL_DIR}/src/config/claude-code-spec.json"
-  elif [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
+  elif [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" = true ]; then
     tmp_src="$(mktemp "${INSTALL_DIR}/.claude-code-spec.XXXXXX")" || return 0
-    if docker exec "$SERVICE_NAME" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
+    if docker exec "$container" cat /opt/vm2api/image-config/claude-code-spec.json > "$tmp_src" 2>/dev/null \
       && [ -s "$tmp_src" ]; then
       src="$tmp_src"
     else
@@ -3150,8 +3151,8 @@ cmd_fleet_reconcile() {
     return 1
   fi
   local fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
-  if ! docker exec "$SERVICE_NAME" test -f "$fleet_script" >/dev/null 2>&1 &&
-    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+  if ! docker exec "$container" test -f "$fleet_script" >/dev/null 2>&1 &&
+    docker exec "$container" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
     fleet_script=/opt/vm2api/scripts/fleet-services.mjs
   fi
   local -a args=("$fleet_script" /opt/vm2api --reconcile)
@@ -3607,7 +3608,7 @@ cmd_status() {
     echo "Claude:  ${cc_spec_ver}"
   fi
   if command -v docker >/dev/null 2>&1; then
-    docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true
+    docker ps --filter "name=$(control_container)" --format '容器:    {{.Names}}  {{.Status}}' || true
   fi
   port="$(read_env_key PORT 2>/dev/null || true)"
   port="${port:-$DEFAULT_PORT}"
@@ -3635,7 +3636,7 @@ cmd_uninstall() {
     esac
   fi
   if [ -d "${INSTALL_DIR}" ]; then
-    (cd "${INSTALL_DIR}" && compose down) || docker rm -f "${SERVICE_NAME}" 2>/dev/null || true
+    (cd "${INSTALL_DIR}" && compose down) || docker rm -f "$(control_container)" 2>/dev/null || true
   fi
   ok "控制面已停。数据仍在 ${INSTALL_DIR}/{.env,vms,data}"
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
