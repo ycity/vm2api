@@ -187,7 +187,7 @@ if (!option('--live')) {
     facts.fallback[name] = outcome.ok ? (again ? last().url : 'ok') : outcome.fallback ? 'fallback' : outcome.error?.code || 'error'
   }
 
-  replies = [[200, 'application/json', { ok: true }]]
+  replies = [[200, 'application/json', { ok: true, cancelled: true }]]
   facts.cancel = { ok: await client.cancelDirectTurn({ ...resolved, socketPath }, 'req_1') === true, url: last().url,
     tokenGiven: Boolean(last().token), body: last().body }
   client.close()
