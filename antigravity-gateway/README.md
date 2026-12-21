@@ -139,5 +139,6 @@ antigravity-gateway/tests/run_all.sh ../vm2api       # 再加端到端契约，�
   - `session/new` 默认附带 `_meta.disable_built_in_tools: true`（不支持时自动回退）。升级官方 CLI 后须重测 `session/prompt` 截尾阈值与 `systemPrompt.append` 行为。
 - **环境资料目录留存**：每个新建 ACP 会话都会在环境的 `.gemini/antigravity-acp/` 下留下 `conversations/`、`brain/`、`annotations/` 及 `log/` 记录；环境守护进程每 10 分钟清理一次超过 48 小时且不再活跃的会话记录、崩溃日志和已退出 worker 的日志，不触碰登录凭据、全局索引文件或仍在内存复用的会话。可通过环境单元的 `AGW_PROFILE_RETENTION_HOURS` 调整保留时长（默认 `48`，设为 `0` 关闭清理）。
 - `/v1/responses` 按 Codex 这类客户端的实际用法来读：自定义工具（客户端给出的语法会写进工具说明，这里的模型不像 OpenAI 的那样边写边受语法约束）、命名空间里的工具（含客户端侧独立联网搜索工具如 `web.run`）、内置的本地 shell 等工具，以及工具调用与结果、`agent_message`、`compaction`、中途的 developer 消息等输入项。两点局限：服务端托管的 `web_search`、`image_generation` 工具被忽略（网关本身不代搜，客户端侧声明的工具可正常调用）；思考摘要（`reasoning` 输出项）不返回。
+- 模型偶尔不写 `<tool_calls>` 块，而是把调用方声明的某个工具（如 Codex CLI 的 `exec_command`）当成自己的函数调用直接发出来；官方 CLI 对不认识的工具只报错、不执行（2026-12-19/20 见于长时间空闲后的头几批请求）。网关把这种调用原样转成对该工具的调用交给调用方，并停掉该回合：按通知里的 `name`（没有时按标题 `Run <工具名>`）认出它是调用方声明过的工具，取 `rawInput`/`args` 作参数，等 agent 判为未知工具（`failed` 或“unknown tool”）后转交；agent 3 秒内不判也同样转交，不让请求挂到超时（官方 agent 的首条通知对未知工具也说 `in_progress`，不能据此判断它真的在执行）。名字不是调用方工具的原生调用（2026-12-20 见到一次 `manage_task`）、或同名工具真的执行完，仍按 `agent_tool_use` 取消，日志记下通知的字段。
 - 多账号池化（多个环境同时被调度）在真实账号上尚未验证过。
 - 一次提示的取消约需 1 秒生效。

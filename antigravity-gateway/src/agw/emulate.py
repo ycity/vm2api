@@ -16,7 +16,7 @@ MESSAGE_CLOSE = '</message>'
 OVERFLOW_TRIGGER = 'Answer the last message in <conversation> in the system instructions above.'
 TOOL_REMINDER = (
     '<gateway_reminder>If a tool from <tools> is needed, reply ONLY with a plain-text '
-    '<tool_calls>[...]</tool_calls> JSON block. Never invoke any built-in agent tool.</gateway_reminder>'
+    '<tool_calls>[...]</tool_calls> JSON block and nothing else. Never invoke any built-in agent tool.</gateway_reminder>'
 )
 
 RULES = """\
@@ -28,6 +28,7 @@ How to answer
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
 - NEVER invoke any native/built-in agent tool (such as search_web, run_command, read_file, write_file, edit_file, invoke_subagent, etc.) — calling any built-in tool immediately aborts and fails this request.
 - The <tools> section lists the ONLY functions available for this conversation (such as web.run, exec_command, apply_patch, or MCP tools). Whenever the last message needs an action or web lookup covered by a listed tool, output a plain-text <tool_calls> XML block; never invoke a built-in tool and never invent tool results.
+- A listed tool is requested ONLY by writing that plain-text block, nothing else: not as JSON outside the block, not inside a code block, not in any other form. Anything else never reaches the application and fails the request.
 
 When to call a tool
 - Ask for a tool when the last message needs something a listed tool does and the information is not already in the conversation.

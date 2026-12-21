@@ -18,6 +18,10 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SRC = os.environ.get('AGW_SRC') or str(HERE.parent / 'src')
+sys.path.insert(0, SRC)
+from agw import gateway as agw_gateway  # noqa: E402  - only for the wait it gives the agent
+
+NATIVE_WAIT = agw_gateway.NATIVE_WAIT
 failures = []
 
 
@@ -680,6 +684,58 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('agent tool use: logs native tool call details',
           "cancelled turn due to native tool_call (id='t1', kind='read', title='Reading file')" in gw_out, gw_out[-400:])
     check('agent tool use: the environment is not blamed', {env['state'] for env in admin()['environments']} == {'idle'})
+    for name in names:
+        replies[name].write_text('Hello from %s.' % name)
+
+    # ---- the model asks for one of the caller's tools as a function call of the agent's own
+    shell = [{'type': 'function', 'function': {'name': 'exec_command', 'description': 'Runs a shell command.',
+                                                'parameters': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}, 'required': ['cmd']}}}]
+    ask = chat([{'role': 'user', 'content': 'list the files'}], tools=shell)
+    said('NATIVECALL exec_command')
+    before = cancels()
+    status, raw = call(port, 'POST', '/v1/chat/completions', ask, timeout=90)
+    time.sleep(0.5)
+    body = json.loads(raw) if status == 200 else {'choices': [{}]}
+    calls = body['choices'][0].get('message', {}).get('tool_calls') or []
+    check('native call to a caller tool: handed over as that tool call, and the run is stopped',
+          status == 200 and len(calls) == 1 and calls[0]['function']['name'] == 'exec_command'
+          and json.loads(calls[0]['function']['arguments']) == {'cmd': 'echo hi'}
+          and body['choices'][0]['finish_reason'] == 'tool_calls' and cancels() == before + 1, (raw[:300], cancels(), before))
+    gw_out = (root / 'gateway.out').read_text(errors='replace')
+    check('native call to a caller tool: logged with what the agent said of it',
+          "native tool_call_update named after the caller's tool 'exec_command' (id='t9', kind='other'): status='failed': "
+          'Error invalid tool call: unknown tool' in gw_out
+          and "handed the native call over as a 'exec_command' tool call" in gw_out, gw_out[-700:])
+    check('native call to a caller tool: the environment is not blamed', {env['state'] for env in admin()['environments']} == {'idle'})
+    said('NATIVECALL run_command')
+    before = cancels()
+    status, raw = call(port, 'POST', '/v1/chat/completions', ask, timeout=90)
+    time.sleep(0.5)
+    check('native call to a tool the caller did not offer: refused as agent tool use',
+          status == 502 and json.loads(raw)['error']['type'] == 'agent_tool_use' and cancels() == before + 1, (raw[:200], cancels(), before))
+    said('NATIVECALL exec_command RAN')
+    status, raw = call(port, 'POST', '/v1/chat/completions', ask, timeout=90)
+    time.sleep(0.5)
+    check('a tool of that name that ran after all: refused as agent tool use',
+          status == 502 and json.loads(raw)['error']['type'] == 'agent_tool_use', raw[:200])
+    said('NATIVECALL exec_command HANG')
+    before = cancels()
+    started = time.time()
+    status, raw = call(port, 'POST', '/v1/chat/completions', ask, timeout=90)
+    waited = time.time() - started
+    time.sleep(0.5)
+    body = json.loads(raw) if status == 200 else {'choices': [{}]}
+    calls = body['choices'][0].get('message', {}).get('tool_calls') or []
+    check('native call the agent never rules on: taken as it stands after the wait, and the run is stopped',
+          status == 200 and len(calls) == 1 and calls[0]['function']['name'] == 'exec_command'
+          and json.loads(calls[0]['function']['arguments']) == {'cmd': 'echo hi'}
+          and NATIVE_WAIT <= waited < NATIVE_WAIT + 20 and cancels() == before + 1, (raw[:300], round(waited, 1), cancels(), before))
+    said('NATIVECALL exec_command TEXT\nThe sun is out.')
+    before = cancels()
+    status, raw = call(port, 'POST', '/v1/chat/completions', ask, timeout=90)
+    check('a native call with no verdict, then an answer: the answer is returned and nothing is stopped',
+          status == 200 and answer_of(raw) == 'The sun is out.'
+          and not json.loads(raw)['choices'][0]['message'].get('tool_calls') and cancels() == before, (raw[:300], cancels(), before))
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
 

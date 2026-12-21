@@ -50,6 +50,91 @@ LIMIT = re.compile(r'prompt is too (?:long|large)|exceeds|too many tokens|contex
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 GEMINI_MODES = {'generateContent': 'chat', 'streamGenerateContent': 'stream', 'countTokens': 'count'}
 FAILOVER = ('environment_needs_login', 'quota_exhausted', 'environment_failed', 'environment_unreachable')   # the environment's fault, not the request's
+# How the official agent (1.5.31) reports a tool call: `tool_call` with `toolCallId`, `title` (`Run <tool>`),
+# `kind` (`other` for a tool it does not have), `name`, `args`/`rawInput` and `status` — the first notice
+# already says `in_progress`, also for a tool it does not have — and then how it says it has no such tool:
+# `invalid tool call: unknown tool: "exec_command" — check spelling`.
+NATIVE_TITLE = re.compile(r'^Run\s+(\S+)\s*$')
+UNKNOWN_TOOL = re.compile(r'unknown tool|invalid tool call|no such tool|unrecogni[sz]ed tool|tool (?:\S+ )?(?:is )?not (?:defined|registered|supported|available)', re.I)
+NATIVE_WAIT = 3.0     # seconds a call to a caller's tool may go without a verdict before it is taken as things stand
+
+
+class NativeCall(Exception):
+    """The model asked for one of the caller's tools as a function call of the agent's own. The agent has
+    no such tool, said so and ran nothing; what the model wanted is that tool call, which is what the
+    caller gets. `arguments` is a dict for a function tool and a string for a custom one."""
+
+    def __init__(self, name, arguments, call_id=''):
+        super().__init__(name)
+        self.name, self.arguments, self.call_id = name, arguments, call_id
+
+
+def said_text(value):
+    """Every text a tool call update carries, whatever the nesting."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return ' '.join(said_text(item) for key, item in value.items() if key in ('text', 'content'))
+    if isinstance(value, list):
+        return ' '.join(said_text(item) for item in value)
+    return ''
+
+
+def handover(value):
+    """What the model asked for, as the caller takes it: an object, or the text of a custom tool; None
+    when it did not say."""
+    if isinstance(value, str):
+        try:
+            found = json.loads(value)
+        except ValueError:
+            return value              # the input of a custom tool is plain text
+        return found if isinstance(found, dict) else value
+    return value if isinstance(value, dict) else None
+
+
+def native_call(update, case, names, known, now=0.0):
+    """What a `tool_call` or `tool_call_update` notification means for the turn:
+        None                   a call to one of the caller's tools with no verdict yet: the turn goes on;
+        (name, arguments, id)  the agent rejected such a call as a tool it does not have: the caller gets it;
+        'misuse'               the agent reached for a tool of its own, or the call cannot be handed over.
+    `names` are the tools the caller offered; `known` keeps what earlier updates said about each call.
+    Without an update it rules on the call that has waited for NATIVE_WAIT seconds: an agent that says
+    nothing about such a call cannot be left waiting on a tool it does not have.
+    Seen 2026-12-19/20: the first requests after a long idle time now and then come as a function call
+    named after a caller tool (exec_command of the Codex CLI) instead of the <tool_calls> block."""
+    if update is None:
+        for call_id, entry in known.items():
+            if now - entry['since'] >= NATIVE_WAIT:
+                arguments = handover(entry['arguments'])
+                return (entry['name'], arguments, entry['id']) if arguments is not None else 'misuse'
+        return None
+    title = str(update.get('title') or '')
+    call_id = str(update.get('toolCallId') or '') or title
+    entry = known.get(call_id)
+    if entry is None:
+        found = NATIVE_TITLE.match(title)
+        name = str(update.get('name') or '')
+        wanted = name if name in names else found.group(1) if found and found.group(1) in names else ''
+        if case != 'tool_call' or not wanted:
+            return 'misuse'          # not a tool the caller offered: the agent's own, or no call to tell apart
+        entry = known[call_id] = {'name': wanted, 'id': str(update.get('toolCallId') or ''), 'kind': update.get('kind'),
+                                  'arguments': None, 'output': False, 'since': now}
+    if entry['output']:
+        return 'misuse'              # it ran: whatever is said of it now, it was the agent's own tool
+    if entry['arguments'] is None:
+        for key in ('rawInput', 'args'):
+            if isinstance(update.get(key), (dict, str)):
+                entry['arguments'] = update[key]
+                break
+    status = str(update.get('status') or '').lower()
+    said = said_text(update.get('content')) or said_text(update.get('rawOutput'))
+    if UNKNOWN_TOOL.search(said) or (status == 'failed' and not entry['output']):
+        arguments = handover(entry['arguments'])
+        return (entry['name'], arguments, entry['id']) if arguments is not None else 'misuse'
+    if status == 'completed' or update.get('rawOutput') is not None:
+        entry['output'] = True
+        return 'misuse'              # it ran to the end: the agent has a tool of that name of its own
+    return None                      # pending or in progress, no verdict yet
 
 
 def read_config():
@@ -469,6 +554,7 @@ class Gateway:
         active_run_id = [None]
         active_parser = [None]
         shown = [False]
+        names = {str(tool.get('name') or '') for tool in request.get('tools') or []}
 
         async def execute(run_id, params):
             active_run_id[0] = run_id
@@ -476,6 +562,7 @@ class Gateway:
             active_parser[0] = parser
             stop = {'stopReason': 'end_turn'}
             had_unparsed = [False]
+            native = {}
 
             def shape(item):
                 if live and item[0] in ('text', 'tool_calls'):
@@ -506,18 +593,84 @@ class Gateway:
                             # How full the context window is now; the last notice is the one after the turn.
                             shape(('context', update['used']))
                     elif case in ('tool_call', 'tool_call_update'):
-                        # The agent reached for a tool of its own; whatever follows is not a model answer.
-                        log('gateway', '%s: cancelled turn due to native %s (id=%r, kind=%r, title=%r)' % (
-                            env.name, case, update.get('toolCallId'), update.get('kind'),
-                            acp.scrub(str(update.get('title') or ''), 80)))
-                        raise ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
-                                       'agent_tool_use')
+                        verdict = native_call(update, case, names, native, time.monotonic())
+                        if verdict is None:
+                            # A call named after one of the caller's tools, verdict to come. The agent has
+                            # no such tool, so nothing runs meanwhile.
+                            return
+                        said = acp.scrub(said_text(update.get('content')) or said_text(update.get('rawOutput')), 160)
+                        if verdict == 'misuse':
+                            refuse(update, case)
+                        take(verdict, case, 'status=%r: %s' % (update.get('status'), said or 'failed'))
                 elif kind == 'stop':
                     stop = event
                 elif kind == 'error' and event.get('code') not in ('timeout', None):
                     raise rpc.RpcError(event.get('code'), event.get('message'))
 
-            outcome = await self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120)
+            def refuse(update, case):
+                # The agent reached for a tool of its own, or the call cannot be handed over; whatever
+                # follows is not a model answer.
+                update = update or {}
+                said = acp.scrub(said_text(update.get('content')) or said_text(update.get('rawOutput')), 160)
+                entry = native.get(str(update.get('toolCallId') or '')) or {}     # a later update says no kind or title
+                log('gateway', '%s: cancelled turn due to native %s (id=%r, kind=%r, title=%r)' % (
+                    env.name, case or 'call', update.get('toolCallId'),
+                    update.get('kind') if update.get('kind') is not None else entry.get('kind'),
+                    acp.scrub(str(update.get('title') or entry.get('title') or ''), 80)))
+                log('gateway', '%s: native %s detail: name=%r keys=%s status=%r rawInput=%s rawOutput=%s: %s' % (
+                    env.name, case or 'call', acp.scrub(str(update.get('name') or ''), 60), sorted(update.keys()),
+                    update.get('status'), type(update.get('rawInput')).__name__ if update.get('rawInput') is not None else None,
+                    type(update.get('rawOutput')).__name__ if update.get('rawOutput') is not None else None, said))
+                raise ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
+                               'agent_tool_use')
+
+            def take(verdict, case, how):
+                """A call to one of the caller's tools that the agent does not have: the caller gets it."""
+                log('gateway', '%s: native %s named after the caller\'s tool %r (id=%r, kind=%r): %s' % (
+                    env.name, case, verdict[0], verdict[2], native.get(verdict[2], {}).get('kind'), how))
+                raise NativeCall(*verdict)
+
+            async def watch():
+                # An agent that reports a call to a caller's tool and then says nothing more about it is
+                # waiting on a tool it does not have: after NATIVE_WAIT seconds the call is taken as it stands.
+                while True:
+                    await asyncio.sleep(0.2)
+                    verdict = native_call(None, None, names, native, time.monotonic())
+                    if verdict == 'misuse':
+                        refuse(None, 'call')
+                    if verdict is not None:
+                        take(verdict, 'call', 'no verdict for %.0fs, taken as it stands' % NATIVE_WAIT)
+
+            running = asyncio.ensure_future(
+                self._call(env, 'run', params, on_event=on_event, timeout=settings['request_seconds'] + 120))
+            watching = asyncio.ensure_future(watch())
+            try:
+                await asyncio.wait({running, watching}, return_when=asyncio.FIRST_COMPLETED)
+                for task in (running, watching) if watching.done() else (watching,):
+                    task.cancel()
+                await asyncio.gather(running, watching, return_exceptions=True)
+            except asyncio.CancelledError:
+                for task in (running, watching):
+                    task.cancel()
+                await asyncio.gather(running, watching, return_exceptions=True)
+                raise
+            try:
+                for task in (running, watching):
+                    if task.done() and not task.cancelled() and task.exception() is not None:
+                        raise task.exception()
+                outcome = running.result()
+            except NativeCall as taken:
+                # The agent is still on a tool it does not have; the caller has the call now, so the turn
+                # is stopped. Its session is closed by the environment and cannot be continued.
+                await asyncio.shield(self._cancel(env, run_id))
+                active_run_id[0] = None
+                for item in parser.finish():
+                    shape(item)
+                shape(('tool_calls', [{'id': new_id('call'), 'name': taken.name, 'arguments': taken.arguments}]))
+                reply.stop = 'tool_use'
+                log('gateway', '%s: handed the native call over as a %r tool call (%d bytes of arguments)' % (
+                    env.name, taken.name, len(taken.arguments if isinstance(taken.arguments, str) else json.dumps(taken.arguments))))
+                return reply, None, True
             # With the result of the turn the agent states what the turn used: counts, where there were
             # only estimates from how full the context window is. Taken before the reply is completed,
             # which is when protocols that report usage do so.

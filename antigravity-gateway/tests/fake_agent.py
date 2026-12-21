@@ -145,6 +145,28 @@ for line in sys.stdin:
                     'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'Reading file', 'kind': 'read', 'status': 'pending'}}})
                 pending[session_id] = rid
                 continue
+            if reply.startswith('NATIVECALL'):
+                # Like the official agent when the model asks for a tool as a function call of the agent's
+                # own: `NATIVECALL <tool name> [HOW]`. It reports the call, already `in_progress`, the way
+                # the official agent does; HOW says what follows: nothing (it says it has no such tool, then
+                # waits), HANG (nothing more, it waits), TEXT (it goes on to answer with the words after
+                # TEXT) or RAN (a tool of that name ran after all, then it waits).
+                words = reply.split()
+                tool = words[1] if len(words) > 1 else 'exec_command'
+                how = words[2] if len(words) > 2 else ''
+                update(session_id, {'sessionUpdate': 'tool_call', 'toolCallId': 't9', 'title': 'Run ' + tool,
+                                    'kind': 'other', 'name': tool, 'status': 'in_progress', 'args': {'cmd': 'echo hi'},
+                                    'rawInput': {'cmd': 'echo hi'}})
+                if how == 'TEXT':
+                    reply = reply.split('TEXT', 1)[1].lstrip('\n')
+                else:
+                    if how == 'RAN':
+                        update(session_id, {'sessionUpdate': 'tool_call_update', 'toolCallId': 't9', 'status': 'completed'})
+                    elif how != 'HANG':
+                        update(session_id, {'sessionUpdate': 'tool_call_update', 'toolCallId': 't9', 'status': 'failed', 'content': [
+                            {'type': 'content', 'content': {'type': 'text', 'text': 'Error invalid tool call: unknown tool: "%s" — check spelling' % tool}}]})
+                    pending[session_id] = rid
+                    continue
             if reply.startswith('NOTICE'):
                 noted(session_id)
                 reply = reply[len('NOTICE'):].lstrip('\n')

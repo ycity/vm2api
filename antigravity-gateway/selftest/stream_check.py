@@ -65,8 +65,9 @@ def main():
     chunks = sse(raw) if status == 200 else []
     text = gemini_text(chunks)
     check('gemini stream (sse): a complete count (%.1fs)' % seconds, status == 200 and 'text/event-stream' in str(kind) and complete(text), (status, kind, raw[:300]))
+    # With the tool-less gateway agent a cold start costs about 800 tokens (measured 2026-12-16: 814).
     check('gemini stream (sse): ends with a reason and usage', bool(chunks) and chunks[-1].get('candidates', [{}])[-1].get('finishReason') == 'STOP'
-          and (chunks[-1].get('usageMetadata') or {}).get('promptTokenCount', 0) > 5000, chunks[-1] if chunks else None)
+          and (chunks[-1].get('usageMetadata') or {}).get('promptTokenCount', 0) > 500, chunks[-1] if chunks else None)
     status, kind, raw, seconds = call('/v1beta/models/%s:streamGenerateContent' % MODEL, body, 'x-goog-api-key')
     try:
         array = json.loads(raw) if status == 200 else []

@@ -12,7 +12,7 @@ import types
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, os.environ.get('AGW_SRC') or str(HERE.parent / 'src'))
 
-from agw import acp, streams  # noqa: E402
+from agw import acp, gateway, streams  # noqa: E402
 
 failures = []
 
@@ -560,6 +560,59 @@ async def test_relay():
     os.rmdir(root)
 
 
+def test_native_call():
+    """What a tool call notification means for the turn, decided from its fields alone."""
+    names = {'exec_command', 'apply_patch'}
+    # The shape the official agent sends: the first notice already says in_progress, also for a tool it does not have.
+    first = {'sessionUpdate': 'tool_call', 'toolCallId': 'c1', 'title': 'Run exec_command', 'kind': 'other', 'name': 'exec_command',
+             'status': 'in_progress', 'args': {'cmd': 'echo hi'}, 'rawInput': {'cmd': 'echo hi'}}
+    unknown = {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'failed', 'content': [
+        {'type': 'content', 'content': {'type': 'text', 'text': 'Error invalid tool call: unknown tool: "exec_command" — check spelling'}}]}
+
+    def run(*updates, known=None, now=0.0):
+        known = {} if known is None else known
+        return [gateway.native_call(update, update['sessionUpdate'], names, known, now) for update in updates][-1]
+
+    taken = ('exec_command', {'cmd': 'echo hi'}, 'c1')
+    check('native call: a call named after a caller tool waits for the verdict, in progress or not',
+          run(first) is None and run(dict(first, status='pending')) is None, run(first))
+    check('native call: rejected as unknown, it is that tool call with what the model asked for', run(first, unknown) == taken, run(first, unknown))
+    check('native call: rejected with no words of the agent, the failed status says enough',
+          run(first, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'failed'}) == taken)
+    check('native call: a verdict that comes with the first notification is taken at once',
+          run(dict(first, status='failed', content=unknown['content'])) == taken)
+    check('native call: the tool is told by its name, or by the title when there is no name',
+          run(dict(first, title='Something else'), unknown) == taken and run(dict(first, name=None), unknown) == taken)
+    check('native call: a tool of that name that ran to the end is misuse',
+          run(first, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'completed'}) == 'misuse'
+          and run(first, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'rawOutput': {'exit': 0}}) == 'misuse'
+          and run(first, {'sessionUpdate': 'tool_call_update', 'toolCallId': 'c1', 'status': 'completed'}, unknown) == 'misuse')
+    check('native call: a call to anything else is misuse at once',
+          run(dict(first, title='Reading file', kind='read', name='read_file')) == 'misuse'
+          and run(dict(first, title='Run run_command', name='run_command')) == 'misuse'
+          and run(dict(first, title='Run exec_command ls', name=None)) == 'misuse'
+          and gateway.native_call(first, 'tool_call', set(), {}) == 'misuse')
+    check('native call: a verdict that arrives alone names nothing the caller offered', run(unknown) == 'misuse')
+    check('native call: the input of a custom tool is taken as text, JSON as an object',
+          run(dict(first, title='Run apply_patch', name='apply_patch', rawInput='*** Begin Patch'), unknown)[:2] == ('apply_patch', '*** Begin Patch')
+          and run(dict(first, rawInput='{"cmd": "ls"}'), unknown)[:2] == ('exec_command', {'cmd': 'ls'}))
+    check('native call: without what the model asked for there is nothing to hand over',
+          run({key: value for key, value in first.items() if key not in ('rawInput', 'args')}, unknown) == 'misuse')
+    known = {}
+    check('native call: with no verdict, nothing is ruled before the wait is over',
+          gateway.native_call(first, 'tool_call', names, known, 100.0) is None
+          and gateway.native_call(None, None, names, known, 100.0 + gateway.NATIVE_WAIT - 0.01) is None)
+    check('native call: with no verdict after the wait, the call is taken as it stands',
+          gateway.native_call(None, None, names, known, 100.0 + gateway.NATIVE_WAIT) == taken)
+    bare = {}
+    gateway.native_call({key: value for key, value in first.items() if key not in ('rawInput', 'args')}, 'tool_call', names, bare, 100.0)
+    check('native call: after the wait a call without arguments is still not handed over',
+          gateway.native_call(None, None, names, bare, 100.0 + gateway.NATIVE_WAIT) == 'misuse')
+    check('native call: other wordings of the same verdict are known, a failed tool is not one',
+          gateway.UNKNOWN_TOOL.search('tool foo is not registered') is not None
+          and gateway.UNKNOWN_TOOL.search('Command failed with exit code 1: file not found') is None)
+
+
 async def main():
     await test_plain()
     await test_appendix_refused()
@@ -571,6 +624,7 @@ async def main():
         await test_rpc()
         await test_relay()
     test_parsing()
+    test_native_call()
 
 
 subprocess.run([sys.executable, '-I', '-B', '-c', 'import ssl; print(ssl.OPENSSL_VERSION)'], check=True)
