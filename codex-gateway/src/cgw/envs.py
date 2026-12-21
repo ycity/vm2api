@@ -23,13 +23,29 @@ except ImportError:  # Python 3.8 fallback
 
 from . import egress
 from .common import (ADMIN_SOCK, BIN_LINK, ENV_UID_FIRST, ENV_UID_LAST, ETC, GATEWAY_PORT, GW_GROUP,
-                     GW_UID, GW_USER, HOSTNAME_PREFIX, INSTALL, PYTHON, RUN, SYSTEMD, VAR,
+                     GW_UID, GW_USER, HOSTNAME_PREFIX, INSTALL, MAX_WORKERS_LIMIT, PYTHON, RUN, SYSTEMD, VAR,
                      VM2API_DIR, VM2API_TOKEN, atomic_write, check_name, codex_home, egress_user,
                      env_dir, env_home, env_identity_dir, env_run_dir, env_sock, env_tmp, env_user,
                      env_work, gid_of, load_json, load_registry, log, need_root, proxy_file,
                      save_registry, uid_of)
 
 DEFAULTS = {'max_workers': 2, 'memory_max': '2G', 'cpu_quota': '200%'}
+MEMORY_MAX_RE = re.compile(r'^[1-9]\d*[KMG]$')
+CPU_QUOTA_RE = re.compile(r'^[1-9]\d*%$')
+
+
+def _validate_memory_max(value):
+    text = str(value).strip()
+    if not MEMORY_MAX_RE.match(text):
+        raise ValueError('invalid memory_max %r (expected e.g. 2G, 6G, 512M)' % (value,))
+    return text
+
+
+def _validate_cpu_quota(value):
+    text = str(value).strip()
+    if not CPU_QUOTA_RE.match(text):
+        raise ValueError('invalid cpu_quota %r (expected e.g. 200%%, 300%%)' % (value,))
+    return text
 GATEWAY_UNIT = 'codex-gateway.service'
 HOSTADMIN_SOCKET = 'codex-hostadmin.socket'
 HOSTADMIN_SERVICE = 'codex-hostadmin@.service'
@@ -430,9 +446,9 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
     pfile = proxy_file(name)
     atomic_write(pfile, (raw_proxy + '\n') if raw_proxy else '', mode=0o600, uid=xuid, gid=xgid)
 
-    mw = max(1, min(32, int(max_workers or DEFAULTS['max_workers'])))
-    mm = str(memory_max or DEFAULTS['memory_max'])
-    cq = str(cpu_quota or DEFAULTS['cpu_quota'])
+    mw = max(1, min(MAX_WORKERS_LIMIT, int(max_workers or DEFAULTS['max_workers'])))
+    mm = _validate_memory_max(memory_max or DEFAULTS['memory_max'])
+    cq = _validate_cpu_quota(cpu_quota or DEFAULTS['cpu_quota'])
     tz = validate_timezone(timezone) or _read_vm2api_slot_timezone(name, credential_path=credential_path)
     _write_env_units(name, mw, mm, cq, timezone=tz)
 
@@ -480,8 +496,8 @@ def set_proxy(name, proxy_url, allow_direct=False):
     return previous
 
 
-def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=None,
-           timezone=None, credential_path=None, force_units=False):
+def update(name, proxy_url=None, allow_direct=False, max_workers=None, memory_max=None, cpu_quota=None,
+           enabled=None, timezone=None, credential_path=None, force_units=False):
     need_root()
     check_name(name)
     reg = load_registry()
@@ -504,9 +520,21 @@ def update(name, proxy_url=None, allow_direct=False, max_workers=None, enabled=N
             if unit_state(egress_unit(name)) == 'active':
                 _run('systemctl', 'restart', egress_unit(name))
     if max_workers is not None:
-        mw = max(1, min(32, int(max_workers)))
+        mw = max(1, min(MAX_WORKERS_LIMIT, int(max_workers)))
         if entry.get('max_workers') != mw:
             entry['max_workers'] = mw
+            units_changed = True
+            changed = True
+    if memory_max is not None:
+        mm = _validate_memory_max(memory_max)
+        if entry.get('memory_max') != mm:
+            entry['memory_max'] = mm
+            units_changed = True
+            changed = True
+    if cpu_quota is not None:
+        cq = _validate_cpu_quota(cpu_quota)
+        if entry.get('cpu_quota') != cq:
+            entry['cpu_quota'] = cq
             units_changed = True
             changed = True
     eff_tz = validate_timezone(timezone) if timezone is not None else ''
@@ -782,6 +810,8 @@ def listing():
             'uid': entry.get('uid'),
             'hostname': entry.get('hostname'),
             'max_workers': entry.get('max_workers', DEFAULTS['max_workers']),
+            'memory_max': entry.get('memory_max', DEFAULTS['memory_max']),
+            'cpu_quota': entry.get('cpu_quota', DEFAULTS['cpu_quota']),
             'enabled': entry.get('enabled', True),
             'egress': unit_state(egress_unit(name)),
             'env': unit_state(env_unit(name)),

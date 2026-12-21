@@ -533,5 +533,51 @@ check(thread_cfg['tools'] == {'experimental_request_user_input': {'enabled': Fal
                                                            'current_time_reminder')),
       'thread config keeps every built-in tool off, including the request_user_input namesake of client tools')
 
+# 14. Resource limit validation and idempotent envs.update() for max_workers / memory_max / cpu_quota
+check(envs._validate_memory_max('6G') == '6G' and envs._validate_memory_max('512M') == '512M',
+      '_validate_memory_max accepts valid systemd sizes')
+check(envs._validate_cpu_quota('300%') == '300%', '_validate_cpu_quota accepts valid CPU percentages')
+bad_mem = False
+try:
+    envs._validate_memory_max('6GB')
+except ValueError:
+    bad_mem = True
+bad_cpu = False
+try:
+    envs._validate_cpu_quota('0%')
+except ValueError:
+    bad_cpu = True
+check(bad_mem and bad_cpu, 'invalid memory_max and cpu_quota values are rejected')
+
+with tempfile.TemporaryDirectory() as tmp:
+    reg_state = {'envs': {'demo': {'name': 'demo', 'max_workers': 8, 'memory_max': '2G', 'cpu_quota': '200%',
+                                   'timezone': 'Asia/Taipei', 'enabled': True}}}
+    calls = []
+    saved = (envs.need_root, envs.load_registry, envs.save_registry, envs._ensure_workspace_dir,
+             envs._refresh_units, envs._run, envs._read_vm2api_slot_timezone)
+    try:
+        envs.need_root = lambda: None
+        envs.load_registry = lambda: reg_state
+        envs.save_registry = lambda r: calls.append(('save', dict(r['envs']['demo'])))
+        envs._ensure_workspace_dir = lambda n: calls.append(('ws', n))
+        envs._refresh_units = lambda n, e: calls.append(('refresh', n, e['max_workers'], e['memory_max'], e['cpu_quota']))
+        envs._run = lambda *a, **kw: calls.append(('run', a))
+        envs._read_vm2api_slot_timezone = lambda *a, **kw: ''
+        updated = envs.update('demo', max_workers=20, memory_max='6G', cpu_quota='300%')
+        check(updated['max_workers'] == 20 and updated['memory_max'] == '6G' and updated['cpu_quota'] == '300%'
+              and ('refresh', 'demo', 20, '6G', '300%') in calls
+              and any(c[0] == 'run' and c[1] == ('systemctl', 'restart', 'codex-env-demo.service') for c in calls),
+              'envs.update refreshes units and restarts env when limits change')
+        calls.clear()
+        same = envs.update('demo', max_workers=20, memory_max='6G', cpu_quota='300%')
+        check(same['max_workers'] == 20 and calls == [],
+              'envs.update is a no-op without restart when limits already match')
+        clamped = envs.update('demo', max_workers=999)
+        check(clamped['max_workers'] == envs.MAX_WORKERS_LIMIT,
+              'envs.update clamps max_workers to MAX_WORKERS_LIMIT (%d)' % envs.MAX_WORKERS_LIMIT)
+    finally:
+        (envs.need_root, envs.load_registry, envs.save_registry, envs._ensure_workspace_dir,
+         envs._refresh_units, envs._run, envs._read_vm2api_slot_timezone) = saved
+
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

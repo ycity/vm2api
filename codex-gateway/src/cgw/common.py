@@ -31,6 +31,7 @@ RELAY_SOCKS_PORT = 18081
 
 WORKER_IDLE_SECONDS = 1800
 WORKER_START_TIMEOUT = 45
+MAX_WORKERS_LIMIT = 128
 
 ENV_NAME_RE = re.compile(r'^[a-z][a-z0-9-]{0,23}$')
 SLOT_REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')

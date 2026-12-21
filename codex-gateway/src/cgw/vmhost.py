@@ -22,8 +22,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import VERSION, rpc
 from .api import ApiError, new_id
-from .common import (ADMIN_SOCK, ENV_NAME_RE, GW_GROUP, VM2API_BIN_STAMP, VM2API_DIR, VM2API_SOCK,
-                     VM2API_STATE, VM2API_TOKEN, atomic_write, check_ref, gid_of, load_json, log)
+from .common import (ADMIN_SOCK, ENV_NAME_RE, GW_GROUP, MAX_WORKERS_LIMIT, VM2API_BIN_STAMP, VM2API_DIR,
+                     VM2API_SOCK, VM2API_STATE, VM2API_TOKEN, atomic_write, check_ref, gid_of, load_json, log)
 from .protocols import openai_responses
 
 CAPABILITIES = ['multi_account', 'responses']
@@ -333,7 +333,16 @@ class VmHost:
         else:
             eff_proxy, allow_direct = '', False
         enabled = bool(body.get('enabled', True))
-        max_conc = max(1, min(32, int(body.get('max_concurrency') or 2)))
+        vm_cfg = (getattr(self.gateway, 'config', None) or {}).get('vm2api') or {}
+        min_workers = max(0, int(vm_cfg.get('min_workers') or 0))
+        max_conc = max(1, min(MAX_WORKERS_LIMIT, max(int(body.get('max_concurrency') or 2), min_workers)))
+        extra_limits = {}
+        mem_max = str(vm_cfg.get('memory_max') or '').strip()
+        cpu_q = str(vm_cfg.get('cpu_quota') or '').strip()
+        if mem_max:
+            extra_limits['memory_max'] = mem_max
+        if cpu_q:
+            extra_limits['cpu_quota'] = cpu_q
         cred_path = str(body.get('credential_path') or '').strip()
         tz = str(body.get('timezone') or '').strip() or None
 
@@ -343,7 +352,8 @@ class VmHost:
             managed = bool(existing.get('managed', True))
             if managed:
                 self._call_admin('update', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                 max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
+                                 max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path,
+                                 **extra_limits)
         else:
             used_names = {a.get('env_name') for a in self.accounts.values() if a.get('env_name')}
             # If gateway already has a pre-configured env matching ref (e.g. unit tests or standalone), reuse it.
@@ -355,11 +365,13 @@ class VmHost:
                 managed = True
                 try:
                     self._call_admin('create', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                     max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
+                                     max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path,
+                                     **extra_limits)
                 except ApiError as err:
                     if 'already exists' in err.message:
                         self._call_admin('update', name=env_name, proxy_url=eff_proxy, allow_direct=allow_direct,
-                                         max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path)
+                                         max_workers=max_conc, enabled=enabled, timezone=tz, credential_path=cred_path,
+                                         **extra_limits)
                     else:
                         raise
         self.gateway.sync_pool()

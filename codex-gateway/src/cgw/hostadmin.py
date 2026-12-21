@@ -54,6 +54,8 @@ def handle(req):
             proxy_url=req.get('proxy_url'),
             allow_direct=bool(req.get('allow_direct', False)),
             max_workers=req.get('max_workers'),
+            memory_max=req.get('memory_max'),
+            cpu_quota=req.get('cpu_quota'),
             enabled=req.get('enabled'),
             timezone=req.get('timezone'),
             credential_path=req.get('credential_path'),

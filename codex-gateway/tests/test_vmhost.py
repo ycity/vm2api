@@ -96,12 +96,22 @@ async def main():
         def fake_admin(op, fields):
             name = fields.get('name', '')
             if op == 'create':
-                fake_envs[name] = {'socket': str(env_sock), 'max_workers': fields.get('max_workers', 2), 'enabled': fields.get('enabled', True)}
+                fake_envs[name] = {
+                    'socket': str(env_sock),
+                    'max_workers': fields.get('max_workers', 2),
+                    'memory_max': fields.get('memory_max'),
+                    'cpu_quota': fields.get('cpu_quota'),
+                    'enabled': fields.get('enabled', True),
+                }
                 return fake_envs[name]
             if op == 'update':
                 cur = fake_envs.setdefault(name, {'socket': str(env_sock), 'max_workers': 2, 'enabled': True})
                 if fields.get('max_workers') is not None:
                     cur['max_workers'] = fields['max_workers']
+                if fields.get('memory_max') is not None:
+                    cur['memory_max'] = fields['memory_max']
+                if fields.get('cpu_quota') is not None:
+                    cur['cpu_quota'] = fields['cpu_quota']
                 if fields.get('enabled') is not None:
                     cur['enabled'] = fields['enabled']
                 return cur
@@ -250,8 +260,27 @@ async def main():
                                                       {'env_generation': 1, 'expected_env_generation': 0, 'enabled': True,
                                                        'proxy_url': '', 'proxy_required': False}, tok)
             check(st == 201 and rereg.get('env_generation') == 1, 'PUT after DELETE (STOP -> START) re-creates env cleanly', rereg)
+
+            # vm2api.min_workers / memory_max / cpu_quota floor & forward on upsert and reconcile
+            cfg['vm2api'] = {'enabled': True, 'min_workers': 20, 'memory_max': '6G', 'cpu_quota': '300%'}
+            try:
+                st, up, _ = await loop.run_in_executor(None, uds_call, vm_sock, 'PUT', '/internal/v1/accounts/gpt-01',
+                                                       {'env_generation': 2, 'expected_env_generation': 1, 'enabled': True,
+                                                        'proxy_url': '', 'proxy_required': False, 'max_concurrency': 8}, tok)
+                check(st == 200 and fake_envs['gpt-01']['max_workers'] == 20
+                      and fake_envs['gpt-01']['memory_max'] == '6G' and fake_envs['gpt-01']['cpu_quota'] == '300%',
+                      'vm2api.min_workers floors ABI 2 max_concurrency (8 -> 20) and forwards memory_max/cpu_quota',
+                      fake_envs.get('gpt-01'))
+                st, up2, _ = await loop.run_in_executor(None, uds_call, vm_sock, 'PUT', '/internal/v1/accounts/gpt-01',
+                                                        {'env_generation': 3, 'expected_env_generation': 2, 'enabled': True,
+                                                         'proxy_url': '', 'proxy_required': False, 'max_concurrency': 24}, tok)
+                check(st == 200 and fake_envs['gpt-01']['max_workers'] == 24,
+                      'ABI 2 max_concurrency above min_workers (24 > 20) is honoured', fake_envs.get('gpt-01'))
+            finally:
+                cfg.pop('vm2api', None)
+
             st, _, _ = await loop.run_in_executor(None, uds_call, vm_sock, 'DELETE', '/internal/v1/accounts/gpt-01?force=1',
-                                                  {'env_generation': 1}, tok)
+                                                  {'env_generation': 3}, tok)
             check(st == 200, 'second DELETE cleans up re-created env')
 
             # 9. REAL vm2api JS client contract probe (if CGW_VM2API_SRC is supplied)

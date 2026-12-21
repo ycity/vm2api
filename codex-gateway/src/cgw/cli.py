@@ -107,6 +107,17 @@ def _cmd_env(args):
         )
         _show(entry)
         return
+    if act == 'update':
+        if args.max_workers is None and args.memory_max is None and args.cpu_quota is None:
+            raise SystemExit('pass at least one of --max-workers, --memory-max, --cpu-quota')
+        entry = envs.update(
+            args.name,
+            max_workers=args.max_workers,
+            memory_max=args.memory_max,
+            cpu_quota=args.cpu_quota,
+        )
+        _show(entry)
+        return
     if act == 'remove':
         if not args.yes:
             ans = input('Delete environment %s, its ChatGPT sign-in, and its proxy binding? [y/N] ' % args.name)
@@ -202,6 +213,11 @@ def _parser():
     c.add_argument('--memory-max')
     c.add_argument('--cpu-quota')
     c.add_argument('--allow-direct', action='store_true')
+    u = env.add_parser('update')
+    u.add_argument('name')
+    u.add_argument('--max-workers', type=int)
+    u.add_argument('--memory-max')
+    u.add_argument('--cpu-quota')
     r = env.add_parser('remove')
     r.add_argument('name')
     r.add_argument('--yes', action='store_true')

@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 from . import codex_rpc, model_catalog, relay, rpc, runtime
-from .common import (GW_GROUP, GW_USER, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT,
+from .common import (GW_GROUP, GW_USER, MAX_WORKERS_LIMIT, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT,
                      WORKER_IDLE_SECONDS, WORKER_START_TIMEOUT, check_name, codex_home,
                      egress_sock, env_home, env_sock, env_tmp, env_work, gid_of, log, uid_of)
 
@@ -596,7 +596,7 @@ class Daemon:
         self.egress_path = Path(egress_path) if egress_path else egress_sock(name)
         self.http_port = int(http_port)
         self.socks_port = int(socks_port)
-        self.max_workers = max(1, min(32, int(os.environ.get('CGW_MAX_WORKERS', '2'))))
+        self.max_workers = max(1, min(MAX_WORKERS_LIMIT, int(os.environ.get('CGW_MAX_WORKERS', '2'))))
         self.worker_idle_seconds = max(60, int(os.environ.get('CGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.thread_idle_seconds = max(30, int(os.environ.get('CGW_THREAD_IDLE_SECONDS', str(THREAD_IDLE_SECONDS))))
         self.workers = []
