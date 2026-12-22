@@ -449,7 +449,7 @@ def test_parsing():
     check('emulate magpie shield: strips billing header and rewords all verified CLI triggers (incl. zero-width)',
           'x-anthropic-billing-header' not in shielded
           and 'built on the Claude Agent SDK by Anthropic' in shielded
-          and "You're a coding agent running in the Codex CLI" in shielded
+          and "You're a coding agent running within the [Codex] CLI" in shielded
           and "You're Hermes Agent" in shielded
           and 'an intelligent AI assistant built by Nous Research' in shielded
           and 'a coding assistant running within pi' in shielded

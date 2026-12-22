@@ -34,7 +34,7 @@ _PROMPT_CODEX_GPT5 = re.compile(
     r'(?i)(\byou' + _WS + r'are' + _WS + r'codex' + _Z + r',' + _WS + r'(?:an|a' + _WS + r'coding)' + _WS + r'agent' + _WS + r')based(' + _WS + r'on' + _WS + r'gpt-5)\b'
 )
 _SYS_CODEX_CLI = re.compile(
-    r'(?i)(\byou)' + _WS + r'are(' + _WS + r'a' + _WS + r'coding' + _WS + r'agent' + _WS + r'running' + _WS + r'in' + _WS + r'the' + _WS + r'codex' + _WS + r'cli)\b'
+    r'(?i)(\byou)' + _WS + r'are(' + _WS + r'a' + _WS + r'coding' + _WS + r'agent' + _WS + r'running' + _WS + r')in(' + _WS + r'the' + _WS + r')(codex)(' + _WS + r'cli)\b'
 )
 _SYS_NOUS = re.compile(
     r'(?i)(\ban' + _WS + r'intelligent' + _WS + r'ai' + _WS + r'assistant' + _WS + r')created(' + _WS + r'by' + _WS + r'nous' + _WS + r'research)\b'
@@ -169,7 +169,7 @@ def _shield_system_append(text):
     text = _SYS_BILLING_LINE.sub('', text)
     text = _SYS_CLAUDE_SDK.sub(r'\1the\2\3 by Anthropic', text)
     text = _PROMPT_CODEX_GPT5.sub(r'\1built\2', text)
-    text = _SYS_CODEX_CLI.sub(r"\1're\2", text)
+    text = _SYS_CODEX_CLI.sub(r"\1're\2within\3[\4]\5", text)
     text = _SYS_NOUS.sub(r'\1built\2', text)
     text = _SYS_HERMES.sub(r"\1're\2", text)
     text = _SYS_PI.sub(r'\1within\2', text)
