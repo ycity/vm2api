@@ -579,5 +579,130 @@ with tempfile.TemporaryDirectory() as tmp:
         (envs.need_root, envs.load_registry, envs.save_registry, envs._ensure_workspace_dir,
          envs._refresh_units, envs._run, envs._read_vm2api_slot_timezone) = saved
 
+# 15. Codex Multi-Agent v2 agent_message, plaintext encrypted_content, sealed guards, and unsealed namespaced calls
+v2_task = openai_responses.parse({
+    'model': 'gpt-6.3-astra',
+    'tools': [
+        {
+            'type': 'namespace',
+            'name': 'collaboration',
+            'description': 'Multi-agent collaboration tools',
+            'tools': [
+                {
+                    'type': 'function',
+                    'name': 'spawn_agent',
+                    'description': 'Spawn subagent',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'message': {'type': 'string', 'encrypted': True},
+                            'encrypted': {'type': 'boolean'},
+                        },
+                    },
+                },
+            ],
+        },
+        {'type': 'function', 'name': 'exec_command', 'description': 'Exec', 'parameters': {'type': 'object'}},
+    ],
+    'input': [
+        {
+            'type': 'agent_message',
+            'author': '/root',
+            'recipient': '/root/worker',
+            'content': [
+                {'type': 'input_text', 'text': 'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n'},
+                {'type': 'encrypted_content', 'encrypted_content': 'Compute 8 + 5 and reply with松塔=13'},
+            ],
+        },
+    ],
+})
+check([p['text'] for p in v2_task['user_inputs']] == [
+    'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n',
+    'Compute 8 + 5 and reply with松塔=13',
+] and v2_task['history_items'] == [],
+      'trailing agent_message with plaintext encrypted_content maps to user_inputs instead of Continue.')
+collab_ns = [t for t in v2_task['dynamic_tools'] if t.get('type') == 'namespace' and t.get('name') == 'collaboration'][0]
+spawn_props = collab_ns['tools'][0]['inputSchema']['properties']
+check('encrypted' not in spawn_props['message'] and spawn_props['encrypted'] == {'type': 'boolean'},
+      'schema boolean encrypted flag is stripped while property named encrypted is preserved')
+
+v2_resp = openai_responses.format_json(v2_task, {
+    'stop_reason': 'tool_use',
+    'tool_calls': [
+        {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': 'collaboration', 'arguments': '{"message":"hi"}'},
+        {'call_id': 'c_exec', 'name': 'exec_command', 'namespace': None, 'arguments': '{}'},
+    ],
+})
+v2_outs = {o['call_id']: o for o in v2_resp['output']}
+check(v2_outs['c_spawn'].get('namespace') == 'collaboration' and v2_outs['c_spawn'].get('encrypted_function_args') == []
+      and 'encrypted_function_args' not in v2_outs['c_exec'],
+      'namespaced function_call emits empty encrypted_function_args while top-level call omits it')
+v2_sse = b''.join(
+    openai_responses.StreamEmitter(v2_task, response_id='resp_v2_1').on_event(
+        {'type': 'tool_call', 'call': {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': 'collaboration', 'arguments': '{"message":"hi"}'}}
+    )
+).decode('utf-8')
+check('"encrypted_function_args":[]' in v2_sse, 'StreamEmitter preserves empty encrypted_function_args on namespaced function_call')
+
+v2_hist = openai_responses.parse({
+    'model': 'gpt-6.3-astra',
+    'input': [
+        {
+            'type': 'agent_message',
+            'author': '/root',
+            'recipient': '/root/w',
+            'content': [{'type': 'input_text', 'text': 'Check status'}],
+        },
+        {'type': 'function_call', 'call_id': 'fc1', 'name': 'exec_command', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'fc1', 'output': 'done'},
+    ],
+})
+check(len(v2_hist['history_items']) == 3
+      and v2_hist['history_items'][0]['type'] == 'message'
+      and v2_hist['history_items'][0]['role'] == 'user'
+      and v2_hist['history_items'][0]['content'][0]['text'] == 'From /root to /root/w'
+      and v2_hist['history_items'][0]['content'][1]['text'] == 'Check status',
+      'historical agent_message without Message Type header is kept as user message with From/To prefix')
+
+v2_sealed_msg = openai_responses.parse({
+    'model': 'gpt-6.3-astra',
+    'input': [
+        {
+            'type': 'agent_message',
+            'author': '/root/peer',
+            'recipient': '/root',
+            'content': [
+                {'type': 'input_text', 'text': 'Message Type: MESSAGE\nTask name: /root\nSender: /root/peer\nPayload:\n'},
+                {'type': 'encrypted_content', 'encrypted_content': 'gAAAAABoSealedPeerMessage_abc123=='},
+            ],
+        },
+    ],
+})
+check(len(v2_sealed_msg['user_inputs']) == 2
+      and 'was sealed by the server' in v2_sealed_msg['user_inputs'][1]['text']
+      and 'gAAAAABoSealed' not in v2_sealed_msg['user_inputs'][1]['text'],
+      'sealed inter-agent MESSAGE replaces ciphertext with explanatory note')
+
+sealed_task_err = None
+try:
+    openai_responses.parse({
+        'model': 'gpt-6.3-astra',
+        'input': [
+            {
+                'type': 'agent_message',
+                'author': '/root',
+                'recipient': '/root/worker',
+                'content': [
+                    {'type': 'input_text', 'text': 'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n'},
+                    {'type': 'encrypted_content', 'encrypted_content': 'gAAAAABoSealedTaskPayload_xyz=='},
+                ],
+            },
+        ],
+    })
+except openai_responses.ApiError as err:
+    sealed_task_err = err
+check(sealed_task_err is not None and sealed_task_err.status == 400,
+      'sealed NEW_TASK agent_message fails fast with 400 ApiError')
+
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

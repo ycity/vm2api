@@ -1,9 +1,12 @@
 """OpenAI Responses: POST /v1/responses."""
 import json
+import re
 import shlex
 
 from ..api import ApiError, estimate_tokens, new_id, now, sse, token_counts
 from .openai_chat import FINISH, _error_body
+
+SEALED_AGENT_PAYLOAD_RE = re.compile(r'^gAAAAA[A-Za-z0-9_-]+={0,2}$')
 
 STATUS = {'end_turn': 'completed', 'tool_use': 'completed', 'max_tokens': 'incomplete', 'cancelled': 'completed',
           'refusal': 'incomplete'}
@@ -20,6 +23,96 @@ LOCAL_SHELL_PARAMETERS = {'type': 'object', 'required': ['command'], 'properties
     'timeout_ms': {'type': 'integer', 'description': 'How long the command may run.'},
     'working_directory': {'type': 'string'}, 'user': {'type': 'string'},
     'env': {'type': 'object', 'description': 'Environment variables and their values.'}}}
+
+
+def _is_sealed_agent_payload(value):
+    return isinstance(value, str) and bool(SEALED_AGENT_PAYLOAD_RE.match(value.strip()))
+
+
+def _strip_encrypted_schema_flag(node):
+    if isinstance(node, dict):
+        return {
+            k: _strip_encrypted_schema_flag(v)
+            for k, v in node.items()
+            if not (k == 'encrypted' and isinstance(v, bool))
+        }
+    if isinstance(node, list):
+        return [_strip_encrypted_schema_flag(v) for v in node]
+    return node
+
+
+def _agent_message_parts(item):
+    """Extract readable content parts from a Codex Multi-Agent v2 `agent_message` item."""
+    author = str(item.get('author') or '').strip()
+    recipient = str(item.get('recipient') or '').strip()
+    content = item.get('content')
+    if content is None:
+        fallback = item.get('text') if isinstance(item.get('text'), str) else item.get('message')
+        content = [{'type': 'input_text', 'text': fallback}] if isinstance(fallback, str) and fallback else []
+    elif isinstance(content, str):
+        content = [{'type': 'input_text', 'text': content}]
+    elif not isinstance(content, list):
+        content = []
+
+    raw_parts = list(content)
+    top_enc = item.get('encrypted_content')
+    if isinstance(top_enc, str) and top_enc:
+        raw_parts.append({'type': 'encrypted_content', 'encrypted_content': top_enc})
+
+    is_inter_agent_msg = False
+    has_header = False
+    has_sealed = False
+    for p in raw_parts:
+        if isinstance(p, dict):
+            pk = p.get('type')
+            if pk in ('input_text', 'output_text', 'text', 'summary_text'):
+                t = str(p.get('text') or '')
+                if t.startswith('Message Type: MESSAGE\n'):
+                    is_inter_agent_msg = True
+                if t.startswith('Message Type:'):
+                    has_header = True
+            elif pk == 'encrypted_content':
+                val = p.get('encrypted_content')
+                if not isinstance(val, str) or not val:
+                    val = p.get('text')
+                if _is_sealed_agent_payload(val):
+                    has_sealed = True
+
+    if has_sealed and not is_inter_agent_msg:
+        raise ApiError(
+            400,
+            "This subagent's task was sealed by another OpenAI session (gAAAAA...) and cannot be decrypted by Gemini.",
+            'invalid_request_error',
+            param='input',
+        )
+
+    sealed_note = (
+        '[This message from %s was sealed by the server that answered that agent, '
+        'and only that server can open it, so it was left out here. '
+        'An agent\'s final result still reaches the agent that spawned it as text.]'
+        % (author or 'another agent')
+    )
+    normalized = []
+    for p in raw_parts:
+        if isinstance(p, dict) and p.get('type') == 'encrypted_content':
+            val = p.get('encrypted_content')
+            if not isinstance(val, str) or not val:
+                val = p.get('text')
+            if isinstance(val, str) and val:
+                normalized.append({'type': 'input_text', 'text': sealed_note if _is_sealed_agent_payload(val) else val})
+            continue
+        normalized.append(p)
+
+    parts = _text_parts(normalized)
+    if parts and not has_header and (author or recipient):
+        if author and recipient:
+            header = 'From %s to %s' % (author, recipient)
+        elif author:
+            header = 'From %s' % author
+        else:
+            header = 'To %s' % recipient
+        parts.insert(0, {'type': 'text', 'text': header})
+    return parts
 
 
 def _compaction_text(item):
@@ -51,6 +144,11 @@ def _text_parts(content):
         elif kind == 'refusal':
             parts.append({'type': 'text', 'text': item.get('refusal') or ''})
         elif kind == 'encrypted_content':
+            raw = item.get('encrypted_content')
+            if not isinstance(raw, str) or not raw:
+                raw = item.get('text')
+            if isinstance(raw, str) and raw and not _is_sealed_agent_payload(raw):
+                parts.append({'type': 'text', 'text': raw})
             continue
         elif kind in COMPACTION_KINDS:
             text = _compaction_text(item)
@@ -135,7 +233,7 @@ def _add_tools(raw_tools, tools, tool_kinds, tool_namespaces, namespace=''):
         raw_name = str(source.get('name') or '').strip()
         name = _full_name(raw_name, namespace)
         tools.append({'name': name, 'description': str(source.get('description') or ''),
-                      'parameters': source.get('parameters')})
+                      'parameters': _strip_encrypted_schema_flag(source.get('parameters'))})
         tool_kinds[name] = 'function'
         if namespace:
             tool_namespaces[name] = (namespace, raw_name)
@@ -198,7 +296,7 @@ def parse(body, params, query):
             continue
         if kind == 'agent_message':
             leading_system = False
-            parts = _text_parts(item.get('content'))
+            parts = _agent_message_parts(item)
             if parts:
                 messages.append({'role': 'user', 'content': parts})
             continue
@@ -355,6 +453,7 @@ def _call_item(request, call):
             'name': raw_name, 'arguments': call['arguments']}
     if ns:
         item['namespace'] = ns
+        item['encrypted_function_args'] = []
     return item
 
 

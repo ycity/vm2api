@@ -28,6 +28,7 @@ RESERVED_TOOL_NAMESPACES = frozenset({
     'mcp',
 })
 VALID_TOOL_IDENT_RE = re.compile(r'^[a-zA-Z0-9_-]+$')
+SEALED_AGENT_PAYLOAD_RE = re.compile(r'^gAAAAA[A-Za-z0-9_-]+={0,2}$')
 MAX_NAMESPACE_NAME_LEN = 64
 MAX_NAMESPACE_DESC_LEN = 1024
 LOCAL_SHELL_DESCRIPTION = 'Runs a command on the computer and returns what it printed.'
@@ -282,6 +283,8 @@ def _convert_single_tool(tool, namespace=''):
         schema = src.get('parameters')
         if not isinstance(schema, dict):
             schema = {'type': 'object', 'properties': {}}
+        else:
+            schema = _strip_encrypted_schema_flag(schema)
         return {
             'type': 'function',
             'name': name,
@@ -326,6 +329,123 @@ def _convert_single_tool(tool, namespace=''):
     return None, '', ''
 
 
+def _is_sealed_agent_payload(value):
+    return isinstance(value, str) and bool(SEALED_AGENT_PAYLOAD_RE.match(value.strip()))
+
+
+def _strip_encrypted_schema_flag(node):
+    """Strip Codex Multi-Agent v2 boolean `"encrypted": true` annotations from tool schemas
+    while leaving ordinary properties literally named `encrypted` (whose value is a dict) intact."""
+    if isinstance(node, dict):
+        return {
+            k: _strip_encrypted_schema_flag(v)
+            for k, v in node.items()
+            if not (k == 'encrypted' and isinstance(v, bool))
+        }
+    if isinstance(node, list):
+        return [_strip_encrypted_schema_flag(v) for v in node]
+    return node
+
+
+def _agent_message_to_user_message(item):
+    """Normalize a Codex Multi-Agent v2 `agent_message` input item into a standard user message.
+
+    Plaintext `encrypted_content` parts (emitted when an upstream did not mark
+    `encrypted_function_args: []`) are preserved as `input_text`. Native OpenAI sealed
+    `gAAAAA...` payloads cannot be opened by `codex app-server`: inter-agent `MESSAGE`
+    items get an explanatory placeholder, while sealed `NEW_TASK` / unlabeled tasks fail
+    fast with 400 rather than silently dropping the task into `"Continue."`.
+    """
+    author = str(item.get('author') or '').strip()
+    recipient = str(item.get('recipient') or '').strip()
+    content = item.get('content')
+    if content is None:
+        fallback = item.get('text') if isinstance(item.get('text'), str) else item.get('message')
+        content = [{'type': 'input_text', 'text': fallback}] if isinstance(fallback, str) and fallback else []
+    elif isinstance(content, str):
+        content = [{'type': 'input_text', 'text': content}]
+    elif not isinstance(content, list):
+        content = []
+
+    raw_parts = list(content)
+    top_enc = item.get('encrypted_content')
+    if isinstance(top_enc, str) and top_enc:
+        raw_parts.append({'type': 'encrypted_content', 'encrypted_content': top_enc})
+
+    is_inter_agent_msg = False
+    has_header = False
+    has_sealed = False
+    for p in raw_parts:
+        if isinstance(p, dict):
+            pk = p.get('type')
+            if pk in ('input_text', 'output_text', 'text', 'summary_text'):
+                t = str(p.get('text') or '')
+                if t.startswith('Message Type: MESSAGE\n'):
+                    is_inter_agent_msg = True
+                if t.startswith('Message Type:'):
+                    has_header = True
+            elif pk == 'encrypted_content':
+                val = p.get('encrypted_content')
+                if not isinstance(val, str) or not val:
+                    val = p.get('text')
+                if _is_sealed_agent_payload(val):
+                    has_sealed = True
+
+    if has_sealed and not is_inter_agent_msg:
+        raise ApiError(
+            400,
+            "This subagent's task was sealed by another OpenAI session (gAAAAA...) and cannot be decrypted by this gateway.",
+            'invalid_request_error',
+            param='input',
+        )
+
+    sealed_note = (
+        '[This message from %s was sealed by the server that answered that agent, '
+        'and only that server can open it, so it was left out here. '
+        'An agent\'s final result still reaches the agent that spawned it as text.]'
+        % (author or 'another agent')
+    )
+    parts = []
+    for p in raw_parts:
+        if isinstance(p, str):
+            parts.append({'type': 'input_text', 'text': p})
+            continue
+        if not isinstance(p, dict):
+            continue
+        pk = p.get('type')
+        if pk in ('input_text', 'output_text', 'text', 'summary_text'):
+            parts.append({'type': 'input_text', 'text': str(p.get('text') or '')})
+        elif pk in ('input_image', 'image_url'):
+            raw = p.get('image_url')
+            url = raw.get('url') if isinstance(raw, dict) else (raw or p.get('url'))
+            if isinstance(url, str) and url.strip():
+                img = {'type': 'input_image', 'image_url': url.strip()}
+                if p.get('detail') in ('low', 'high', 'auto'):
+                    img['detail'] = p['detail']
+                parts.append(img)
+        elif pk == 'refusal':
+            if p.get('refusal'):
+                parts.append({'type': 'input_text', 'text': str(p['refusal'])})
+        elif pk == 'encrypted_content':
+            val = p.get('encrypted_content')
+            if not isinstance(val, str) or not val:
+                val = p.get('text')
+            if isinstance(val, str) and val:
+                parts.append({'type': 'input_text', 'text': sealed_note if _is_sealed_agent_payload(val) else val})
+
+    if not parts:
+        return None
+    if not has_header and (author or recipient):
+        if author and recipient:
+            header = 'From %s to %s' % (author, recipient)
+        elif author:
+            header = 'From %s' % author
+        else:
+            header = 'To %s' % recipient
+        parts.insert(0, {'type': 'input_text', 'text': header})
+    return {'type': 'message', 'role': 'user', 'content': parts}
+
+
 def _content_to_user_inputs(content):
     """Convert Responses message content into official `codex app-server` `UserInput[]`."""
     if isinstance(content, str):
@@ -353,6 +473,12 @@ def _content_to_user_inputs(content):
         elif kind == 'refusal':
             if part.get('refusal'):
                 out.append({'type': 'text', 'text': str(part['refusal'])})
+        elif kind == 'encrypted_content':
+            val = part.get('encrypted_content')
+            if not isinstance(val, str) or not val:
+                val = part.get('text')
+            if isinstance(val, str) and val and not _is_sealed_agent_payload(val):
+                out.append({'type': 'text', 'text': val})
     return out
 
 
@@ -414,6 +540,8 @@ def _normalize_service_tier(raw):
 def _sanitize_history_item(item, tool_maps=None):
     """Convert a Responses input item into a clean raw ResponseItem suitable for `thread/inject_items`."""
     kind = item.get('type') or ('message' if 'role' in item else None)
+    if kind == 'agent_message':
+        return _agent_message_to_user_message(item)
     if kind == 'message':
         role = item.get('role')
         if role == 'system':
@@ -573,6 +701,11 @@ def parse(body, headers=None, session=None):
             elif kind in ('input_text', 'input_image'):
                 user_slice.append({'type': 'message', 'role': 'user', 'content': [it]})
                 j -= 1
+            elif kind == 'agent_message':
+                msg = _agent_message_to_user_message(it)
+                if msg is not None:
+                    user_slice.append(msg)
+                j -= 1
             else:
                 break
         if user_slice:
@@ -699,6 +832,7 @@ def _build_tool_output_item(call, tool_kinds, tool_maps=None):
     }
     if ns:
         item['namespace'] = ns
+        item['encrypted_function_args'] = []
     return item
 
 

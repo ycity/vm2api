@@ -300,6 +300,92 @@ def test_parsing():
     except ApiError as err:
         check('responses codex: still rejects unsupported server tool code_interpreter', err.status == 400, str(err))
 
+    # Multi-Agent v2: plaintext encrypted_content inside agent_message, sealed guards, and unsealed namespaced calls
+    v2_req, v2_opts = oai_resp.parse({
+        'model': 'gemini-4-neon',
+        'tools': [
+            {
+                'type': 'namespace',
+                'name': 'collaboration',
+                'tools': [{
+                    'type': 'function',
+                    'name': 'spawn_agent',
+                    'description': 'Spawn',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'message': {'type': 'string', 'encrypted': True},
+                            'encrypted': {'type': 'boolean'},
+                        },
+                    },
+                }],
+            },
+            {'type': 'function', 'name': 'exec_command', 'description': 'Exec', 'parameters': {'type': 'object'}},
+        ],
+        'input': [
+            {
+                'type': 'agent_message',
+                'author': '/root',
+                'recipient': '/root/gem',
+                'content': [
+                    {'type': 'input_text', 'text': 'Message Type: NEW_TASK\nTask name: /root/gem\nSender: /root\nPayload:\n'},
+                    {'type': 'encrypted_content', 'encrypted_content': 'Reply with 月光=11'},
+                ],
+            },
+            {
+                'type': 'agent_message',
+                'author': '/root/peer',
+                'recipient': '/root/gem',
+                'content': [
+                    {'type': 'input_text', 'text': 'Message Type: MESSAGE\nTask name: /root/gem\nSender: /root/peer\nPayload:\n'},
+                    {'type': 'encrypted_content', 'encrypted_content': 'gAAAAABoSealedNote_123=='},
+                ],
+            },
+        ],
+    }, {}, {})
+    check('responses v2: preserves plaintext encrypted_content inside agent_message',
+          [p['text'] for p in v2_req['messages'][0]['content']] == [
+              'Message Type: NEW_TASK\nTask name: /root/gem\nSender: /root\nPayload:\n',
+              'Reply with 月光=11',
+          ], v2_req['messages'][0])
+    check('responses v2: replaces sealed inter-agent MESSAGE with explanatory note',
+          'was sealed by the server' in v2_req['messages'][1]['content'][1]['text']
+          and 'gAAAAABoSealedNote' not in v2_req['messages'][1]['content'][1]['text'], v2_req['messages'][1])
+    spawn_schema_props = v2_req['tools'][0]['parameters']['properties']
+    check('responses v2: strips boolean encrypted schema flag but keeps property named encrypted',
+          'encrypted' not in spawn_schema_props['message'] and spawn_schema_props['encrypted'] == {'type': 'boolean'},
+          spawn_schema_props)
+    v2_reply = Reply()
+    v2_reply.tool_calls = [
+        {'id': 'call_sp', 'name': 'collaboration.spawn_agent', 'arguments': '{"message": "hello"}'},
+        {'id': 'call_ex', 'name': 'exec_command', 'arguments': '{}'},
+    ]
+    v2_out = oai_resp.reply(v2_reply, v2_req, 'gemini-4-neon', v2_opts)
+    check('responses v2: namespaced function_call emits empty encrypted_function_args while top-level omits it',
+          v2_out['output'][0].get('namespace') == 'collaboration'
+          and v2_out['output'][0].get('encrypted_function_args') == []
+          and 'encrypted_function_args' not in v2_out['output'][1], v2_out['output'])
+    v2_stream = oai_resp.Stream(v2_req, 'gemini-4-neon', v2_opts)
+    v2_sse = v2_stream.start() + v2_stream.event('tool_calls', v2_reply.tool_calls) + v2_stream.end(v2_reply)
+    check('responses v2: SSE stream carries empty encrypted_function_args on namespaced function_call',
+          b'"encrypted_function_args": []' in v2_sse or b'"encrypted_function_args":[]' in v2_sse, v2_sse[:400])
+    try:
+        oai_resp.parse({
+            'model': 'gemini-4-neon',
+            'input': [{
+                'type': 'agent_message',
+                'author': '/root',
+                'recipient': '/root/gem',
+                'content': [
+                    {'type': 'input_text', 'text': 'Message Type: NEW_TASK\nPayload:\n'},
+                    {'type': 'encrypted_content', 'encrypted_content': 'gAAAAABoSealedTask_abc=='},
+                ],
+            }],
+        }, {}, {})
+        check('responses v2: rejects sealed NEW_TASK with 400 ApiError', False)
+    except ApiError as err:
+        check('responses v2: rejects sealed NEW_TASK with 400 ApiError', err.status == 400, str(err))
+
     # ---- emulate cold/delta rendering, overflow into systemPrompt.append, and canonical fingerprinting
     from agw import emulate
     base_req = {
