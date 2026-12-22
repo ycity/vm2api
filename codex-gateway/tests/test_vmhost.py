@@ -237,8 +237,21 @@ async def main():
                 'request_id': 'r_ok', 'account': {'ref': 'gpt-01', 'env_generation': 1},
                 'body': {'model': 'gpt-5.4', 'input': 'Hello vm2api', 'stream': True}, 'stream': True,
             }, tok)
-            check(st == 200 and rh.get('x-kin-upstream-sent') == '1' and 'event: response.completed' in str(sse_body),
-                  'POST /codex/responses streams OpenAI Responses SSE')
+            check(st == 200 and rh.get('x-kin-upstream-sent') == '1'
+                  and rh.get('x-codex-upstream-transport') == 'ws'
+                  and 'x-codex-transport' not in rh
+                  and 'event: response.completed' in str(sse_body),
+                  'POST /codex/responses streams OpenAI Responses SSE with x-codex-upstream-transport: ws', rh)
+
+            st, json_body, jh = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/codex/responses', {
+                'request_id': 'r_ok_json', 'account': {'ref': 'gpt-01', 'env_generation': 1},
+                'body': {'model': 'gpt-5.4', 'input': 'Hello non-stream', 'stream': False}, 'stream': False,
+            }, tok)
+            check(st == 200 and jh.get('x-kin-upstream-sent') == '1'
+                  and jh.get('x-codex-upstream-transport') == 'ws'
+                  and 'x-codex-transport' not in jh
+                  and isinstance(json_body, dict) and json_body.get('status') == 'completed',
+                  'POST /codex/responses non-stream returns JSON with x-codex-upstream-transport: ws', (st, jh))
 
             st, err_401, _ = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/codex/responses', {
                 'request_id': 'r_401', 'account': {'ref': 'gpt-01', 'env_generation': 1},

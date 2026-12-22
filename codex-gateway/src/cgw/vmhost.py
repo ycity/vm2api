@@ -884,6 +884,12 @@ class VmHost:
                 out_obj = openai_responses.format_json(parsed, result, response_id=response_id)
                 hdrs = dict(self.last_rl_headers.get(ref) or {})
                 hdrs['x-kin-upstream-sent'] = '1'
+                # Official `codex app-server` speaks WS to ChatGPT and does not expose raw upstream
+                # HTTP headers such as `x-codex-safety-buffering-enabled`. Setting
+                # `x-codex-upstream-transport: ws` (NOT `x-codex-transport: ws-*`) prevents vm2api's
+                # `openai-degraded` passive HTTP-header check from falsely restricting CLI slots
+                # while preserving KernelUds `/internal/v1/interrupt` dispatch.
+                hdrs['x-codex-upstream-transport'] = 'ws'
                 hdrs['x-tap-turn-timing'] = json.dumps({'total_ms': int(time.monotonic() * 1000) - started_ms})
                 handler._send_json(200, out_obj, hdrs)
                 return
@@ -912,6 +918,9 @@ class VmHost:
                 headers_sent = True
                 hdrs = dict(self.last_rl_headers.get(ref) or {})
                 hdrs['x-kin-upstream-sent'] = '1'
+                # Official `codex app-server` speaks WS and does not surface raw upstream HTTP
+                # headers; see non-streaming branch above.
+                hdrs['x-codex-upstream-transport'] = 'ws'
                 handler.send_response(200)
                 handler.send_header('Content-Type', 'text/event-stream; charset=utf-8')
                 handler.send_header('Cache-Control', 'no-cache')
