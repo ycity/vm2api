@@ -192,8 +192,9 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     last = all_hits()[-1]
     prompt = last['blocks'][0]['text']
     appendix_text = last.get('system_append') or ''
-    check('prompt: carries system in system_append, user and no-tools choice in prompt',
-          'Be terse.' in appendix_text and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt,
+    check('prompt: carries system_context, user, and no-tools choice in prompt while rules stay in system_append',
+          'Be terse.' in prompt and 'Be terse.' not in appendix_text
+          and 'Greet me, basics test.' in prompt and '<tool_choice>none</tool_choice>' in prompt,
           (appendix_text[:120], prompt[:200]))
     check('prompt: rules and disable_built_in_tools sent at session creation',
           last['appendix'] is True and last.get('disable_built_in_tools') is True, last)
@@ -459,9 +460,10 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     c1_hit = all_hits()[-1]
     c1_body = json.loads(raw)
     c1_call = [item for item in c1_body['output'] if item['type'] == 'custom_tool_call'][0]
-    check('stateful codex turn 1: cold start opens reusable session',
+    check('stateful codex turn 1: cold start opens reusable session and keeps instructions in prompt under limit',
           status == 200 and c1_hit.get('reused') is False and c1_hit.get('session_id')
-          and 'You are Codex.' in (c1_hit.get('system_append') or ''), c1_hit)
+          and 'You are Codex.' in c1_hit['blocks'][0]['text']
+          and 'You are Codex.' not in (c1_hit.get('system_append') or ''), c1_hit)
 
     said('Patch verified.')
     codex_t2_input = [

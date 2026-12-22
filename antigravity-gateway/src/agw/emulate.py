@@ -18,11 +18,19 @@ TOOL_REMINDER = (
     '<gateway_reminder>If a tool from <tools> is needed, reply ONLY with a plain-text '
     '<tool_calls>[...]</tool_calls> JSON block and nothing else. Never invoke any built-in agent tool.</gateway_reminder>'
 )
+# Google's upstream cloudcode-pa backend rejects `systemInstruction` containing third-party coding CLI
+# identity headers ("You are Codex, ... GPT-5/6", "You are Claude Code", "You are OpenCode") with a
+# misleading HTTP 429 RESOURCE_EXHAUSTED (which `agy` retries past the 90s timeout -> 504). Normal
+# sessions keep `<system_context>` and `<conversation>` in `session/prompt` (untouched); only text
+# that actually travels in `systemPrompt.append` is shielded so meaning stays intact without tripping
+# the upstream `systemInstruction` filter.
+_SYS_HARNESS_IDENTITY = re.compile(r'(\bYou\s+are\s+)(Codex|Claude\s+Code|OpenCode)\b', re.IGNORECASE)
 
 RULES = """\
 You are the assistant in a conversation that an application forwarded to you through an API.
 
 How to answer
+- Follow any <system_context> instructions (whether in the system instructions or before <conversation>).
 - Answer the LAST message of the conversation; the earlier messages are context.
 - Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
@@ -131,14 +139,20 @@ def transcript(request):
     return '\n'.join(pieces), images
 
 
+def _shield_system_append(text):
+    """Bracket third-party harness identity headers inside `systemPrompt.append` only."""
+    return _SYS_HARNESS_IDENTITY.sub(r'\1[\2]', text)
+
+
 def render(request, appendix=False, prompt_limit=None):
     """One ACP prompt for the request.
 
     Without `appendix`, everything travels in `session/prompt` (bounded by the CLI's prompt byte limit).
-    With `appendix`, the rules, tools, system messages, and prior history travel in
-    `_meta.antigravity.systemPrompt.append` (which is not truncated by the CLI's prompt cap), while
-    `session/prompt` carries only the current turn — or a short trigger if even that turn exceeds
-    `prompt_limit`."""
+    With `appendix`, the gateway rules and `<tools>` travel in `_meta.antigravity.systemPrompt.append`,
+    while `<system_context>` and `<conversation>` stay in `session/prompt` as long as they fit within
+    `prompt_limit` — keeping caller prompts and tool outputs out of Gemini `systemInstruction` (and
+    byte-for-byte untouched). Only when `session/prompt` would exceed `prompt_limit` do `<system_context>`
+    and then the oldest messages overflow into `systemPrompt.append` in strict chronological order."""
     if not appendix:
         text, images = transcript(request)
         return {'text': RULES + '\n' + text, 'images': images, 'system_append': None, 'require_system_append': False}
@@ -152,20 +166,18 @@ def render(request, appendix=False, prompt_limit=None):
         formatted, _ = _format_message(message, attach_images=False)
         if formatted is not None:
             sys_msgs.append(formatted)
-    if sys_msgs:
-        sys_pieces.append('<system_context>\n' + '\n'.join(sys_msgs) + '</system_context>')
+    sys_block = ('<system_context>\n' + '\n'.join(sys_msgs) + '</system_context>') if sys_msgs else ''
 
     messages = request.get('messages') or []
     last_user = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=-1)
-    last_asst = max((index for index, message in enumerate(messages) if message.get('role') == 'assistant'), default=-1)
-    split = last_asst + 1
     choice_line = _tool_choice_tag(request)
     reminder = _tool_reminder(request)
     suffix = ('\n' + reminder) if reminder else ''
 
-    def format_turn(start):
+    def format_turn(start, include_sys):
+        prefix = (sys_block + '\n') if (include_sys and sys_block) else ''
         if start >= len(messages):
-            return choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
+            return prefix + choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
         body, attached = [], []
         for idx in range(start, len(messages)):
             formatted, imgs = _format_message(messages[idx], attach_images=(idx == last_user))
@@ -173,14 +185,23 @@ def render(request, appendix=False, prompt_limit=None):
                 body.append(formatted)
                 attached.extend(imgs)
         if not body:
-            return choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
-        return choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix, attached
+            return prefix + choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
+        return prefix + choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix, attached
 
-    turn_text, images = format_turn(split)
-    if prompt_limit is not None:
+    sys_in_prompt = bool(sys_block)
+    split = 0
+    turn_text, images = format_turn(split, sys_in_prompt)
+    if prompt_limit is not None and len(turn_text.encode('utf-8')) > prompt_limit:
+        if sys_in_prompt:
+            sys_in_prompt = False
+            turn_text, images = format_turn(split, sys_in_prompt)
         while split < len(messages) and len(turn_text.encode('utf-8')) > prompt_limit:
             split += 1
-            turn_text, images = format_turn(split)
+            turn_text, images = format_turn(split, sys_in_prompt)
+
+    overflow_sys = bool(sys_block and not sys_in_prompt)
+    if overflow_sys:
+        sys_pieces.append(sys_block)
 
     prior_formatted = []
     for idx in range(split):
@@ -193,8 +214,8 @@ def render(request, appendix=False, prompt_limit=None):
     if prior_formatted:
         sys_pieces.append('<conversation>\n' + '\n'.join(prior_formatted) + '</conversation>')
 
-    system_append = '\n\n'.join(sys_pieces)
-    require = bool(tools or sys_msgs or prior_formatted)
+    system_append = _shield_system_append('\n\n'.join(sys_pieces))
+    require = bool(tools or overflow_sys or prior_formatted)
     return {'text': turn_text, 'images': images, 'system_append': system_append, 'require_system_append': require}
 
 

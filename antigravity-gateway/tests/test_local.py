@@ -316,12 +316,38 @@ def test_parsing():
             {'role': 'tool', 'name': 'apply_patch', 'content': [{'type': 'text', 'text': 'Patched ok.'}]},
         ],
     }
-    cold = emulate.render(base_req, appendix=True, prompt_limit=1000)
-    check('emulate cold: system, tools, and prior messages move into system_append',
-          'System rule A.' in cold['system_append'] and '"apply_patch"' in cold['system_append']
-          and 'First user message.' in cold['system_append'] and '*** Begin Patch' in cold['system_append']
-          and 'Patched ok.' in cold['text'] and 'First user message.' not in cold['text']
+    cold = emulate.render(base_req, appendix=True, prompt_limit=2000)
+    check('emulate cold: under prompt_limit, tools stay in system_append while system_context and messages stay in prompt',
+          '"apply_patch"' in cold['system_append']
+          and 'System rule A.' not in cold['system_append'] and 'First user message.' not in cold['system_append']
+          and 'System rule A.' in cold['text'] and 'First user message.' in cold['text']
+          and '*** Begin Patch' in cold['text'] and 'Patched ok.' in cold['text']
           and cold['require_system_append'] is True, (cold['text'], cold['system_append'][:200]))
+
+    harness_req = dict(base_req, system_messages=[
+        {'role': 'system', 'content': [{'type': 'text', 'text': 'You are Codex, an agent based on GPT-6. Also You are Claude Code and You are OpenCode.'}]}
+    ], messages=[
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'Read catalog: You are Codex, an agent based on GPT-6.'}]},
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Done.'}]},
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'Check it.'}]},
+    ])
+    under_cap = emulate.render(harness_req, appendix=True, prompt_limit=4000)
+    check('emulate harness: under prompt_limit, harness strings stay untouched in prompt and out of system_append',
+          'You are Codex, an agent based on GPT-6.' in under_cap['text']
+          and 'You are Codex' not in under_cap['system_append']
+          and 'Claude Code' not in under_cap['system_append']
+          and 'OpenCode' not in under_cap['system_append'], (under_cap['text'][:200], under_cap['system_append'][:200]))
+
+    over_cap = emulate.render(harness_req, appendix=True, prompt_limit=360)
+    check('emulate harness overflow: over prompt_limit, system_context and prior messages overflow in order and are shielded',
+          len(over_cap['text'].encode('utf-8')) <= 360
+          and 'You are [Codex], an agent based on GPT-6.' in over_cap['system_append']
+          and 'You are [Claude Code]' in over_cap['system_append']
+          and 'You are [OpenCode]' in over_cap['system_append']
+          and 'You are Codex' not in over_cap['system_append']
+          and over_cap['system_append'].index('<system_context>') < over_cap['system_append'].index('<conversation>')
+          and 'Check it.' in over_cap['text'] and over_cap['require_system_append'] is True,
+          (over_cap['text'], over_cap['system_append']))
 
     giant_req = dict(base_req, messages=[
         {'role': 'user', 'content': [{'type': 'text', 'text': 'H' * 4000}, {'type': 'image', 'data': 'iVBORw0K', 'mime': 'image/png'}]},
@@ -329,6 +355,7 @@ def test_parsing():
     overflow = emulate.render(giant_req, appendix=True, prompt_limit=500)
     check('emulate overflow: single giant message moves to system_append and keeps prompt under limit with image',
           len(overflow['text'].encode('utf-8')) <= 500 and 'H' * 100 in overflow['system_append']
+          and 'System rule A.' in overflow['system_append']
           and '[image attached]' in overflow['system_append'] and len(overflow['images']) == 1
           and emulate.OVERFLOW_TRIGGER in overflow['text'], (len(overflow['text']), len(overflow['images'])))
 

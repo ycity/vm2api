@@ -1291,7 +1291,7 @@ class HostCalls:
             # A caller that hangs up before anything is sent would otherwise never be noticed.
             if self._peer_gone():
                 future.cancel()
-                log('vmhost', 'the control plane went away while %s was answering; the turn was cancelled' % name)
+                log('vmhost', 'the control plane went away while %s was answering; the turn was cancelled' % self.pinned)
                 return True
             return False
 
@@ -1344,8 +1344,8 @@ class HostCalls:
             self.close_connection = True
             self.answered = True
             self.send_response(200)
-            for name, value in STREAM_HEAD:
-                self.send_header(name, value)
+            for header, value in STREAM_HEAD:
+                self.send_header(header, value)
             self.end_headers()
             for data in held:
                 self.wfile.write(data)
@@ -1362,7 +1362,7 @@ class HostCalls:
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             future.cancel()
-            log('vmhost', 'the control plane closed the connection while %s was answering; the turn was cancelled' % name)
+            log('vmhost', 'the control plane closed the connection while %s was answering; the turn was cancelled' % self.pinned)
         except Exception as failure:
             future.cancel()
             log('vmhost', 'a turn could not be streamed: %s: %s' % (type(failure).__name__, failure))
