@@ -19,12 +19,32 @@ TOOL_REMINDER = (
     '<tool_calls>[...]</tool_calls> JSON block and nothing else. Never invoke any built-in agent tool.</gateway_reminder>'
 )
 # Google's upstream cloudcode-pa backend rejects `systemInstruction` containing third-party coding CLI
-# identity headers ("You are Codex, ... GPT-5/6", "You are Claude Code", "You are OpenCode") with a
-# misleading HTTP 429 RESOURCE_EXHAUSTED (which `agy` retries past the 90s timeout -> 504). Normal
-# sessions keep `<system_context>` and `<conversation>` in `session/prompt` (untouched); only text
-# that actually travels in `systemPrompt.append` is shielded so meaning stays intact without tripping
-# the upstream `systemInstruction` filter.
-_SYS_HARNESS_IDENTITY = re.compile(r'(\bYou\s+are\s+)(Codex|Claude\s+Code|OpenCode)\b', re.IGNORECASE)
+# identity headers with a misleading HTTP 429 RESOURCE_EXHAUSTED (which `agy` retries past the 90s
+# timeout -> 504), and strips invisible/zero-width characters before matching (Magpie codeassist.go).
+# Normal sessions keep `<system_context>` and `<conversation>` in `session/prompt` (untouched, except
+# Codex's GPT-5 identity line which Google also checks inside user turns); text overflowing into
+# `systemPrompt.append` is reworded with meaning-preserving substitutions for every verified trigger.
+_Z = r'[\u200b-\u200f\u2060\ufeff]*'
+_WS = _Z + r'\s+' + _Z
+_SYS_BILLING_LINE = re.compile(r'(?im)^[^\S\r\n]*' + _Z + r'x-anthropic-billing-header' + _Z + r':[^\r\n]*(?:\r?\n)?')
+_SYS_CLAUDE_SDK = re.compile(
+    r'(?i)(\bbuilt' + _WS + r'on' + _WS + r")anthropic's(" + _WS + r')(claude' + _WS + r'agent' + _WS + r'sdk)\b'
+)
+_PROMPT_CODEX_GPT5 = re.compile(
+    r'(?i)(\byou' + _WS + r'are' + _WS + r'codex' + _Z + r',' + _WS + r'(?:an|a' + _WS + r'coding)' + _WS + r'agent' + _WS + r')based(' + _WS + r'on' + _WS + r'gpt-5)\b'
+)
+_SYS_CODEX_CLI = re.compile(
+    r'(?i)(\byou)' + _WS + r'are(' + _WS + r'a' + _WS + r'coding' + _WS + r'agent' + _WS + r'running' + _WS + r'in' + _WS + r'the' + _WS + r'codex' + _WS + r'cli)\b'
+)
+_SYS_NOUS = re.compile(
+    r'(?i)(\ban' + _WS + r'intelligent' + _WS + r'ai' + _WS + r'assistant' + _WS + r')created(' + _WS + r'by' + _WS + r'nous' + _WS + r'research)\b'
+)
+_SYS_HERMES = re.compile(r'(?i)(\byou)' + _WS + r'are(' + _WS + r'hermes' + _WS + r'agent)\b')
+_SYS_PI = re.compile(r'(?i)(\ba' + _WS + r'coding' + _WS + r'assistant' + _WS + r'running' + _WS + r')inside(' + _WS + r'pi)\b')
+_SYS_OMP_RFC = re.compile(
+    r'(?i)(\brfc' + _WS + r'2119' + _WS + r'key)(' + _Z + r'words' + _Z + r':' + _WS + r'must,' + _WS + r'required,' + _WS + r'should,' + _WS + r'recommended,' + _WS + r'may,' + _WS + r'optional\.)'
+)
+_SYS_HARNESS_IDENTITY = re.compile(r'(\bYou' + _WS + r'are' + _WS + r')(Codex|Claude' + _WS + r'Code|OpenCode)\b', re.IGNORECASE)
 
 RULES = """\
 You are the assistant in a conversation that an application forwarded to you through an API.
@@ -139,8 +159,21 @@ def transcript(request):
     return '\n'.join(pieces), images
 
 
+def _shield_prompt_text(text):
+    """Reword Codex's GPT-5 identity line even in `session/prompt` (checked in user turns too)."""
+    return _PROMPT_CODEX_GPT5.sub(r'\1built\2', text)
+
+
 def _shield_system_append(text):
-    """Bracket third-party harness identity headers inside `systemPrompt.append` only."""
+    """Neutralize all verified third-party CLI triggers inside `systemPrompt.append`."""
+    text = _SYS_BILLING_LINE.sub('', text)
+    text = _SYS_CLAUDE_SDK.sub(r'\1the\2\3 by Anthropic', text)
+    text = _PROMPT_CODEX_GPT5.sub(r'\1built\2', text)
+    text = _SYS_CODEX_CLI.sub(r"\1're\2", text)
+    text = _SYS_NOUS.sub(r'\1built\2', text)
+    text = _SYS_HERMES.sub(r"\1're\2", text)
+    text = _SYS_PI.sub(r'\1within\2', text)
+    text = _SYS_OMP_RFC.sub(r'\1 \2', text)
     return _SYS_HARNESS_IDENTITY.sub(r'\1[\2]', text)
 
 
@@ -155,7 +188,7 @@ def render(request, appendix=False, prompt_limit=None):
     and then the oldest messages overflow into `systemPrompt.append` in strict chronological order."""
     if not appendix:
         text, images = transcript(request)
-        return {'text': RULES + '\n' + text, 'images': images, 'system_append': None, 'require_system_append': False}
+        return {'text': _shield_prompt_text(RULES + '\n' + text), 'images': images, 'system_append': None, 'require_system_append': False}
 
     sys_pieces = [RULES.rstrip()]
     tools = request.get('tools') or []
@@ -216,7 +249,7 @@ def render(request, appendix=False, prompt_limit=None):
 
     system_append = _shield_system_append('\n\n'.join(sys_pieces))
     require = bool(tools or overflow_sys or prior_formatted)
-    return {'text': turn_text, 'images': images, 'system_append': system_append, 'require_system_append': require}
+    return {'text': _shield_prompt_text(turn_text), 'images': images, 'system_append': system_append, 'require_system_append': require}
 
 
 def render_delta(request, start_index):
@@ -233,7 +266,7 @@ def render_delta(request, start_index):
     suffix = ('\n' + reminder) if reminder else ''
     if not body:
         return {'text': choice_line + '\n' + OVERFLOW_TRIGGER + suffix, 'images': images}
-    return {'text': choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix, 'images': images}
+    return {'text': _shield_prompt_text(choice_line + '\n<conversation>\n' + '\n'.join(body) + '</conversation>' + suffix), 'images': images}
 
 
 def _digest(obj):

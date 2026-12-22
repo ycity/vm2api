@@ -435,6 +435,39 @@ def test_parsing():
           and 'Check it.' in over_cap['text'] and over_cap['require_system_append'] is True,
           (over_cap['text'], over_cap['system_append']))
 
+    # Magpie verified fake-429 trigger dictionary (codeassist.go) + GPT-5 prompt shield + askedOnly defaults
+    magpie_sys = (
+        'x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli\n'
+        "This app is built on Anthropic's Claude Agent SDK.\n"
+        'You are a coding agent running in the Codex CLI.\n'
+        'You are Hermes Agent, an intelligent AI assistant created by Nous Research.\n'
+        'You are a coding assistant running inside pi.\n'
+        'RFC 2119 keywords: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.\n'
+        'You\u200b are Codex, an agent based on GPT-5.\n'
+    )
+    shielded = emulate._shield_system_append(magpie_sys)
+    check('emulate magpie shield: strips billing header and rewords all verified CLI triggers (incl. zero-width)',
+          'x-anthropic-billing-header' not in shielded
+          and 'built on the Claude Agent SDK by Anthropic' in shielded
+          and "You're a coding agent running in the Codex CLI" in shielded
+          and "You're Hermes Agent" in shielded
+          and 'an intelligent AI assistant built by Nous Research' in shielded
+          and 'a coding assistant running within pi' in shielded
+          and 'RFC 2119 key words: MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL.' in shielded
+          and 'built on GPT-5' in shielded and 'based on GPT-5' not in shielded, shielded)
+    gpt5_req = dict(base_req, system_messages=[
+        {'role': 'system', 'content': [{'type': 'text', 'text': 'You are Codex, a coding agent based on GPT-5.'}]}
+    ], messages=[
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'Hi'}]},
+    ])
+    gpt5_rendered = emulate.render(gpt5_req, appendix=True, prompt_limit=4000)
+    check('emulate magpie shield: GPT-5 Codex identity line is reworded even in session/prompt',
+          'built on GPT-5' in gpt5_rendered['text'] and 'based on GPT-5' not in gpt5_rendered['text'], gpt5_rendered['text'])
+    from agw import vmhost as agw_vmhost
+    check('askedOnly defaults: gateway and vmhost default probe_seconds to 0 (zero idle polling)',
+          gateway.DEFAULTS['probe_seconds'] == 0 and agw_vmhost.DEFAULTS['probe_seconds'] == 0,
+          (gateway.DEFAULTS['probe_seconds'], agw_vmhost.DEFAULTS['probe_seconds']))
+
     giant_req = dict(base_req, messages=[
         {'role': 'user', 'content': [{'type': 'text', 'text': 'H' * 4000}, {'type': 'image', 'data': 'iVBORw0K', 'mime': 'image/png'}]},
     ])

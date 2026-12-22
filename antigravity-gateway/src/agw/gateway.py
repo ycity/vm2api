@@ -35,7 +35,7 @@ SESSION_TTL = 24 * 3600
 MAX_GW_SESSIONS = 32
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
-            'probe_seconds': 300, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
+            'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
             'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
             'disable_built_in_tools': True}
 EFFORTS = {'low': 'low', 'medium': 'medium', 'high': 'high'}
@@ -435,8 +435,8 @@ class Gateway:
 
     async def knowledge(self, env):
         """What the environment's agent offers: models, thought levels, extra system instructions.
-        Kept for an hour; when the environment would not say, it is asked again on the next request."""
-        if env.knowledge is not None and time.time() - env.known_at < 3600:
+        Asked-only (no hourly background polling): kept until sign-in, daemon reset, or explicit refresh."""
+        if env.knowledge is not None and env.known_at > 0:
             return env.knowledge
         try:
             info = await self._call(env, 'models', timeout=300)
@@ -829,7 +829,8 @@ class Gateway:
             await asyncio.sleep(1)
             try:
                 self.refresh()
-                if time.monotonic() - probed < self.config['probe_seconds']:
+                interval = self.config.get('probe_seconds') or 0
+                if interval <= 0 or time.monotonic() - probed < interval:
                     continue
                 probed = time.monotonic()
                 for env in list(self.pool.envs.values()):

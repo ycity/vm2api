@@ -43,8 +43,8 @@ from .common import (ADMIN_SOCK, IDENTITY_DIR, PANEL_TITLE_RE, REMOTE_SOCK, VM2A
                      now, panel_name)
 
 DEFAULTS = {'socket': str(VM2API_SOCK), 'admin': str(ADMIN_SOCK), 'remote': REMOTE_SOCK, 'identity_dir': str(IDENTITY_DIR),
-            'probe_seconds': 1800,      # how often an idle environment is asked whether it is still signed in
-            'usage_seconds': 1800,      # how often the official CLI may be asked for the account's usage
+            'probe_seconds': 0,         # 0 (asked-only): discover once on boot / after sign-in; >0 enables periodic auth probe
+            'usage_seconds': 1800,      # legacy fallback key kept for compatibility with older configs
             'usage_spacing': 300,       # least time between two automatic usage queries of one environment; 0: only on request
             'ttl_ms': 110000, 'busy_seconds': 20}
 TOKEN_SECONDS = 130            # the control plane keeps a target for ttl_ms and reuses its token
@@ -180,12 +180,15 @@ class Host:
         self.gateway = gateway
         self.settings = dict(DEFAULTS)
         self.settings.update({key: value for key, value in (gateway.config.get('vm2api') or {}).items()
-                              # An empty value leaves the default, except a spacing of 0, which is a choice.
-                              if value or (key == 'usage_spacing' and isinstance(value, (int, float))
+                              # An empty value leaves the default, except explicit 0 for spacing or probe_seconds.
+                              if value or (key in ('usage_spacing', 'probe_seconds') and isinstance(value, (int, float))
                                            and not isinstance(value, bool) and value == 0)})
         spacing = self.settings['usage_spacing']
         if not isinstance(spacing, (int, float)) or isinstance(spacing, bool) or spacing < 0:
             self.settings['usage_spacing'] = DEFAULTS['usage_spacing']
+        probe = self.settings['probe_seconds']
+        if not isinstance(probe, (int, float)) or isinstance(probe, bool) or probe < 0:
+            self.settings['probe_seconds'] = DEFAULTS['probe_seconds']
         self.loop = asyncio.get_running_loop()
         self.lock = threading.Lock()
         self.auth = {}        # name -> {'signed_in': True | False | None, 'at': when that was learned, 'eligibility', 'reason'}
@@ -651,7 +654,7 @@ class Host:
         name = self.env(body)
         self.note(name, body)
         env = self.daemon(name)
-        if env.knowledge is None or time.time() - env.known_at >= 3600:
+        if env.knowledge is None or body.get('force'):
             before = env.knowledge
             env.known_at = 0
             try:
@@ -660,7 +663,7 @@ class Host:
                 pass
             if before is not None and not ((env.knowledge or {}).get('models')):
                 # The environment would not say now; what it said before is better than nothing.
-                env.knowledge, env.known_at = before, 0
+                env.knowledge, env.known_at = before, time.time()
         return self.view(name)
 
     async def op_authorize(self, body):
@@ -821,8 +824,8 @@ class Host:
             answer = await self.ask_usage(name, max(3, min(90, allowed)))
             quota = self.usage_record(answer, time.time(), turns)
             if answer.get('code') == 'busy':
-                # A turn was running; the next call in a minute asks again rather than in half an hour.
-                quota['tried'] -= max(0, self.settings['usage_seconds'] - BUSY_RETRY_SECONDS)
+                # A turn was still open; the next call in a minute asks again rather than waiting the full spacing.
+                quota['tried'] -= max(0, self.settings['usage_spacing'] - BUSY_RETRY_SECONDS)
             with self.lock:
                 self.quotas[name] = quota
         # A query that is not due is not run: the last answer stands, with its true time.
@@ -839,6 +842,9 @@ class Host:
         is one known to be signed out."""
         spacing = self.settings['usage_spacing']
         if spacing <= 0:
+            return False
+        entry = self.entries().get(name)
+        if not entry or not entry.get('enabled', True):
             return False
         with self.lock:
             quota, turns = self.quotas.get(name), self.turns.get(name, 0)
@@ -1052,11 +1058,14 @@ class Host:
             answered = True
             async with self.checks:
                 try:
-                    if env.knowledge is None or time.time() - env.known_at >= 3600:
+                    if env.knowledge is None or forced:
+                        if forced:
+                            env.known_at = 0
                         await self.gateway.knowledge(env)
                     with self.lock:
                         learned = (self.auth.get(name) or {}).get('at') or 0
-                        stale = forced or time.time() - learned >= self.settings['probe_seconds']
+                        probe_interval = self.settings['probe_seconds']
+                        stale = forced or learned == 0 or (probe_interval > 0 and time.time() - learned >= probe_interval)
                     if stale:
                         # The official CLI's own answer to `authenticate`; it never touches a token file.
                         state = (await self.gateway._call(env, 'status', {'auth': True}, timeout=120) or {}).get('auth') or {}
@@ -1074,14 +1083,23 @@ class Host:
                 finally:
                     self.busy.discard(name)
                     with self.lock:
-                        self.next_check[name] = time.time() + (self.settings['probe_seconds'] if answered else 60)
+                        probe_interval = self.settings['probe_seconds']
+                        if not answered:
+                            self.next_check[name] = time.time() + 60
+                        elif probe_interval > 0:
+                            self.next_check[name] = time.time() + probe_interval
+                        else:
+                            # Asked-only: never poll an idle environment again on a clock until forced (login/refresh).
+                            self.next_check[name] = float('inf')
 
         while not self.stop.is_set():
             try:
                 self.gateway.refresh()
-                names = sorted(self.entries())
+                entries = self.entries()
+                names = sorted(entries)
                 await asyncio.gather(*(ping(name) for name in names))
                 for name in names:
+                    entry = entries.get(name) or {}
                     env = self.gateway.pool.envs.get(name)
                     with self.lock:
                         reachable = self.reach.get(name, [False, 0])[0]
@@ -1095,6 +1113,8 @@ class Host:
                         due = forced or time.time() >= self.next_check.get(name, 0)
                     if wanted:
                         self.settle(name)
+                    if not entry.get('enabled', True):
+                        continue
                     if env is None or not reachable or not due or refused or name in self.busy or env.in_flight \
                             or self.signing_in(name):
                         continue
