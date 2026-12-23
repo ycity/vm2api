@@ -107,7 +107,9 @@ def _usage(request, result):
 
 
 def _content(result):
-    content = [{'type': 'text', 'text': result.text}] if result.text or not result.tool_calls else []
+    content = [{'type': 'thinking', 'thinking': result.thought}] if result.thought else []
+    if result.text or not result.tool_calls:
+        content.append({'type': 'text', 'text': result.text})
     for call in result.tool_calls:
         try:
             arguments = json.loads(call['arguments'])
@@ -124,26 +126,40 @@ def reply(result, request, model, options):
 
 
 class Stream:
-    """Messages events: text deltas, then one tool_use block per call."""
+    """Messages events: optional thinking deltas, text deltas, then one tool_use block per call."""
 
     def __init__(self, request, model, options):
         self.request, self.model = request, model
         self.index = None
+        self.kind = None
         self.blocks = 0
 
+    def _open_thinking(self):
+        if self.kind == 'thinking' and self.index is not None:
+            return b''
+        data = self._close()
+        self.index = self.blocks
+        self.kind = 'thinking'
+        self.blocks += 1
+        return data + sse('content_block_start', {'type': 'content_block_start', 'index': self.index,
+                                                  'content_block': {'type': 'thinking', 'thinking': ''}})
+
     def _open_text(self):
-        if self.index is None:
-            self.index = self.blocks
-            self.blocks += 1
-            return sse('content_block_start', {'type': 'content_block_start', 'index': self.index,
-                                                'content_block': {'type': 'text', 'text': ''}})
-        return b''
+        if self.kind == 'text' and self.index is not None:
+            return b''
+        data = self._close()
+        self.index = self.blocks
+        self.kind = 'text'
+        self.blocks += 1
+        return data + sse('content_block_start', {'type': 'content_block_start', 'index': self.index,
+                                                  'content_block': {'type': 'text', 'text': ''}})
 
     def _close(self):
         if self.index is None:
             return b''
         data = sse('content_block_stop', {'type': 'content_block_stop', 'index': self.index})
         self.index = None
+        self.kind = None
         return data
 
     def start(self):
@@ -154,6 +170,11 @@ class Stream:
         return sse('message_start', {'type': 'message_start', 'message': message})
 
     def event(self, kind, value):
+        if kind == 'thought':
+            if not value:
+                return b''
+            return self._open_thinking() + sse('content_block_delta', {'type': 'content_block_delta', 'index': self.index,
+                                                                       'delta': {'type': 'thinking_delta', 'thinking': value}})
         if kind == 'text':
             return self._open_text() + sse('content_block_delta', {'type': 'content_block_delta', 'index': self.index,
                                                                     'delta': {'type': 'text_delta', 'text': value}})

@@ -622,6 +622,47 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
         check('%s wire: generateContent frames up to STOP, built-in tools tolerated' % wire, status == 200
               and ''.join(part.get('text') or '' for frame in frames[:-1] for part in frame['candidates'][0]['content']['parts'])
               == 'Hello from alpha.' and frames[-1]['candidates'][0]['finishReason'] == 'STOP', (status, raw[:400]))
+
+    # Live thought streaming through vmhost: first thought chunk flushes headers immediately before delayed text arrives.
+    said('alpha', 'THOUGHT_DELAY Reasoning step by step.\nDone.')
+    conn = http.client.HTTPConnection('localhost', timeout=30)
+    usock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    usock.settimeout(30)
+    usock.connect(str(control))
+    conn.sock = usock
+    t_req = time.monotonic()
+    conn.request('POST', found['message_path'],
+                 body=json.dumps({'request_id': 'req_thought_live', 'stream': True,
+                                  'body': dict(native, model='ag-fake-pro')}).encode(),
+                 headers={'Content-Type': 'application/json', 'X-Kin-Internal-Token': found['token'],
+                          'X-Craggemini-Wire-Protocol': 'gemini'})
+    resp = conn.getresponse()
+    first_thought_at = None
+    first_text_at = None
+    thought_buf, text_buf = [], []
+    while True:
+        line = resp.fp.readline()
+        if not line:
+            break
+        if line.startswith(b'data: '):
+            frame = json.loads(line[6:])
+            for part in (frame.get('candidates') or [{}])[0].get('content', {}).get('parts', []):
+                if part.get('thought') is True:
+                    if first_thought_at is None:
+                        first_thought_at = time.monotonic() - t_req
+                    thought_buf.append(part.get('text') or '')
+                elif 'text' in part:
+                    if first_text_at is None:
+                        first_text_at = time.monotonic() - t_req
+                    text_buf.append(part.get('text') or '')
+    conn.close()
+    check('vmhost gemini wire: flushes thought chunks immediately before delayed answer arrives',
+          resp.status == 200 and ''.join(thought_buf) == 'Reasoning step by step.'
+          and ''.join(text_buf) == 'Done.'
+          and first_thought_at is not None and first_text_at is not None
+          and (first_text_at - first_thought_at) >= 1.0,
+          (resp.status, thought_buf, text_buf, first_thought_at, first_text_at))
+    said('alpha', 'Hello from alpha.')
     # Turns make the quota be read again, but never sooner than the spacing after the read before.
     reads = settled('alpha')
     turn(found, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})

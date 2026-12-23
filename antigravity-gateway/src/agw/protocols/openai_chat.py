@@ -96,6 +96,8 @@ def _usage(request, result):
 
 def reply(result, request, model, options):
     message = {'role': 'assistant', 'content': result.text or None}
+    if result.thought:
+        message['reasoning_content'] = result.thought
     if result.tool_calls:
         message['tool_calls'] = [{'id': call['id'], 'type': 'function',
                                  'function': {'name': call['name'], 'arguments': call['arguments']}} for call in result.tool_calls]
@@ -120,6 +122,8 @@ class Stream:
         return _chunk(self.model, {'role': 'assistant', 'content': ''})
 
     def event(self, kind, value):
+        if kind == 'thought':
+            return _chunk(self.model, {'reasoning_content': value}) if value else b''
         if kind == 'text':
             return _chunk(self.model, {'content': value})
         if kind == 'tool_calls':

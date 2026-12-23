@@ -170,6 +170,15 @@ for line in sys.stdin:
             if reply.startswith('NOTICE'):
                 noted(session_id)
                 reply = reply[len('NOTICE'):].lstrip('\n')
+            if reply.startswith('THOUGHT_DELAY '):
+                head, _, reply = reply[len('THOUGHT_DELAY '):].partition('\n')
+                for index in range(0, len(head), 9):
+                    update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': head[index:index + 9]}})
+                time.sleep(1.5)
+            elif reply.startswith('THOUGHT '):
+                head, _, reply = reply[len('THOUGHT '):].partition('\n')
+                for index in range(0, len(head), 9):
+                    update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': head[index:index + 9]}})
             for index in range(0, len(reply), 9):
                 update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': reply[index:index + 9]}})
             update(session_id, {'sessionUpdate': 'usage_update', 'usage': {'inputTokens': 120, 'outputTokens': 34}})

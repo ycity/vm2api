@@ -565,7 +565,7 @@ class Gateway:
             native = {}
 
             def shape(item):
-                if live and item[0] in ('text', 'tool_calls'):
+                if live and item[0] in ('thought', 'text', 'tool_calls'):
                     shown[0] = True
                 if item[0] == 'unparsed':
                     had_unparsed[0] = True
@@ -585,6 +585,10 @@ class Gateway:
                     if case == 'agent_message_chunk' and (update.get('content') or {}).get('type') == 'text':
                         for item in parser.feed(update['content'].get('text') or ''):
                             shape(item)
+                    elif case == 'agent_thought_chunk' and (update.get('content') or {}).get('type') == 'text':
+                        thought_text = update['content'].get('text') or ''
+                        if thought_text:
+                            shape(('thought', thought_text))
                     elif case == 'usage_update':
                         usage = normalise_usage(update.get('usage'))
                         if usage:

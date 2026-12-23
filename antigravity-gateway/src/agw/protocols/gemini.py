@@ -37,6 +37,8 @@ def parse(body, params, query):
         parts, calls = [], []
         if role == 'model':
             for part in entry.get('parts') or []:
+                if isinstance(part, dict) and part.get('thought') is True:
+                    continue
                 call = part.get('functionCall') or part.get('function_call') or {} if isinstance(part, dict) else {}
                 if call:
                     calls.append({'id': call.get('id') or new_id('call'), 'name': call.get('name') or '',
@@ -103,7 +105,8 @@ def parse(body, params, query):
     request = {'model': params['model'], 'system_messages': system, 'messages': messages, 'tools': tools,
                'tool_choice': choice or ('auto' if tools else 'none'), 'effort': effort,
                'max_tokens': generation.get('maxOutputTokens')}
-    options = {'stream': mode == 'stream', 'sse': any(value == 'sse' for value in (query.get('alt') or []))}
+    options = {'stream': mode == 'stream', 'sse': any(value == 'sse' for value in (query.get('alt') or [])),
+               'include_thoughts': thinking.get('includeThoughts') is not False}
     return request, options
 
 
@@ -130,15 +133,18 @@ def _call_part(call):
     return {'functionCall': {'id': call['id'], 'name': call['name'], 'args': arguments if isinstance(arguments, dict) else {}}}
 
 
-def _parts(result):
-    parts = [{'text': result.text}] if result.text or not result.tool_calls else []
+def _parts(result, include_thoughts=True):
+    parts = [{'text': result.thought, 'thought': True}] if include_thoughts and result.thought else []
+    if result.text or not result.tool_calls:
+        parts.append({'text': result.text})
     parts.extend(_call_part(call) for call in result.tool_calls)
     return parts
 
 
 def reply(result, request, model, options):
-    return {'candidates': [{'content': {'role': 'model', 'parts': _parts(result)}, 'finishReason': FINISH.get(result.stop, 'STOP'),
-                            'index': 0}], 'usageMetadata': _usage(result, request), 'modelVersion': model, 'responseId': new_id('gem')}
+    return {'candidates': [{'content': {'role': 'model', 'parts': _parts(result, options.get('include_thoughts', True))},
+                            'finishReason': FINISH.get(result.stop, 'STOP'), 'index': 0}],
+            'usageMetadata': _usage(result, request), 'modelVersion': model, 'responseId': new_id('gem')}
 
 
 class Stream:
@@ -161,6 +167,11 @@ class Stream:
         return b''
 
     def event(self, kind, value):
+        if kind == 'thought':
+            if not self.options.get('include_thoughts', True) or not value:
+                return b''
+            return self._frame({'candidates': [{'content': {'role': 'model', 'parts': [{'text': value, 'thought': True}]}, 'index': 0}],
+                                'modelVersion': self.model, 'responseId': self.identifier})
         if kind == 'text':
             return self._frame({'candidates': [{'content': {'role': 'model', 'parts': [{'text': value}]}, 'index': 0}],
                                 'modelVersion': self.model, 'responseId': self.identifier})

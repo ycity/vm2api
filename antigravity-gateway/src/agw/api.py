@@ -22,6 +22,7 @@ class Reply:
 
     def __init__(self):
         self.text = ''
+        self.thought = ''
         self.tool_calls = []
         self.usage = None
         self.context = None
@@ -31,6 +32,8 @@ class Reply:
         kind, value = event
         if kind == 'text':
             self.text += value
+        elif kind == 'thought':
+            self.thought += value
         elif kind == 'tool_calls':
             self.tool_calls.extend(value)
         elif kind == 'usage':

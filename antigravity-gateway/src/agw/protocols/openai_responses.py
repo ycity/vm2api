@@ -459,6 +459,9 @@ def _call_item(request, call):
 
 def _items(request, result):
     items = []
+    if result.thought:
+        items.append({'id': new_id('rs'), 'type': 'reasoning', 'status': 'completed',
+                      'summary': [{'type': 'summary_text', 'text': result.thought}]})
     if result.text or not result.tool_calls:
         items.append({'id': new_id('msg'), 'type': 'message', 'status': 'completed', 'role': 'assistant',
                       'content': [{'type': 'output_text', 'text': result.text, 'annotations': [], 'logprobs': []}]})
@@ -493,7 +496,7 @@ def reply(result, request, model, options):
 
 
 class Stream:
-    """Responses events. One message item for text, then one call item per call."""
+    """Responses events. Optional reasoning item, one message item for text, then one call item per call."""
 
     def __init__(self, request, model, options):
         self.request, self.model = request, model
@@ -501,15 +504,43 @@ class Stream:
         self.snapshot = {'id': new_id('resp'), 'output': []}
         self.text = ''
         self.item = None
+        self.thought = ''
+        self.reasoning = None
 
     def _event(self, kind, **fields):
         self.sequence += 1
         return sse(kind, dict({'type': kind, 'sequence_number': self.sequence}, **fields))
 
+    def _open_reasoning(self):
+        item = {'id': new_id('rs'), 'type': 'reasoning', 'status': 'in_progress', 'summary': []}
+        self.snapshot['output'].append(item)
+        self.reasoning = (len(self.snapshot['output']) - 1, item['id'])
+        self.thought = ''
+        index, item_id = self.reasoning
+        return (self._event('response.output_item.added', output_index=index, item=item)
+                + self._event('response.reasoning_summary_part.added', item_id=item_id, output_index=index, summary_index=0,
+                              part={'type': 'summary_text', 'text': ''}))
+
+    def _close_reasoning(self):
+        if self.reasoning is None:
+            return b''
+        index, item_id = self.reasoning
+        self.reasoning = None
+        part = self.snapshot['output'][index]
+        summary_part = {'type': 'summary_text', 'text': self.thought}
+        part['summary'] = [summary_part]
+        part['status'] = 'completed'
+        text = self.thought
+        self.thought = ''
+        return (self._event('response.reasoning_summary_text.done', item_id=item_id, output_index=index, summary_index=0, text=text)
+                + self._event('response.reasoning_summary_part.done', item_id=item_id, output_index=index, summary_index=0, part=summary_part)
+                + self._event('response.output_item.done', output_index=index, item=part))
+
     def _message(self):
         item = {'id': new_id('msg'), 'type': 'message', 'status': 'in_progress', 'role': 'assistant', 'content': []}
         self.snapshot['output'].append(item)
         self.item = (len(self.snapshot['output']) - 1, item['id'])
+        self.text = ''
         index, item_id = self.item
         return (self._event('response.output_item.added', output_index=index, item=item)
                 + self._event('response.content_part.added', item_id=item_id, output_index=index, content_index=0,
@@ -521,15 +552,28 @@ class Stream:
         return self._event('response.created', **head) + self._event('response.in_progress', **head)
 
     def event(self, kind, value):
+        if kind == 'thought':
+            if not value:
+                return b''
+            data = self._close_message()
+            if self.reasoning is None:
+                data += self._open_reasoning()
+            self.thought += value
+            index, item_id = self.reasoning
+            self.snapshot['output'][index]['summary'] = [{'type': 'summary_text', 'text': self.thought}]
+            return data + self._event('response.reasoning_summary_text.delta', item_id=item_id, output_index=index,
+                                      summary_index=0, delta=value)
         if kind == 'text':
-            data = self._message() if self.item is None else b''
+            data = self._close_reasoning()
+            if self.item is None:
+                data += self._message()
             self.text += value
             index, item_id = self.item
             part = self.snapshot['output'][index]
             part['content'] = [{'type': 'output_text', 'text': self.text, 'annotations': []}]
             return data + self._event('response.output_text.delta', item_id=item_id, output_index=index, content_index=0, delta=value)
         if kind == 'tool_calls':
-            data = self._close_message()
+            data = self._close_reasoning() + self._close_message()
             for call in value:
                 item = _call_item(self.request, call)
                 self.snapshot['output'].append(item)
@@ -560,13 +604,15 @@ class Stream:
         self.item = None
         part = self.snapshot['output'][index]
         part['status'] = 'completed'
+        if not part['content']:
+            part['content'] = [{'type': 'output_text', 'text': self.text, 'annotations': []}]
         return (self._event('response.output_text.done', item_id=item_id, output_index=index, content_index=0, text=self.text)
                 + self._event('response.content_part.done', item_id=item_id, output_index=index, content_index=0, part=part['content'][0])
                 + self._event('response.output_item.done', output_index=index, item=part))
 
     def end(self, result):
-        data = self._close_message()
-        if not self.snapshot['output']:
+        data = self._close_reasoning() + self._close_message()
+        if not any(item.get('type') != 'reasoning' for item in self.snapshot['output']):
             data += self._message() + self._close_message()
         body = dict(self.snapshot, object='response', created_at=now(), status=STATUS.get(result.stop, 'completed'),
                     model=self.model, parallel_tool_calls=True, usage=_usage(self.request, result))

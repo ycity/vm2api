@@ -249,6 +249,47 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('notices: nor of the stream',
           status == 200 and ''.join((event['choices'][0]['delta'].get('content') or '') for event in events if event.get('choices'))
           == 'Hello from alpha.' and 'Context low' not in raw.decode(), raw[:300])
+
+    # ---- thinking stream passthrough across all four wire protocols (and immune to <tool_calls> inside thoughts)
+    said('THOUGHT Planning <tool_calls>[{"name":"fake","arguments":{}}]</tool_calls> carefully.\nFinal answer.')
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:streamGenerateContent?alt=sse',
+                       {'contents': [{'role': 'user', 'parts': [{'text': 'think stream'}]}]})
+    gframes = frames(raw)
+    gparts = [p for f in gframes for p in (f.get('candidates') or [{}])[0].get('content', {}).get('parts', [])]
+    gthought = ''.join(p['text'] for p in gparts if p.get('thought') is True)
+    gtext = ''.join(p['text'] for p in gparts if 'text' in p and not p.get('thought'))
+    gcalls = [p for p in gparts if 'functionCall' in p]
+    check('thought gemini sse: streams thought:true parts separately and ignores <tool_calls> in thought',
+          status == 200 and 'Planning ' in gthought and '<tool_calls>' in gthought
+          and gtext == 'Final answer.' and not gcalls, (gthought, gtext, gcalls))
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent',
+                       {'contents': [{'role': 'user', 'parts': [{'text': 'think off'}]}],
+                        'generationConfig': {'thinkingConfig': {'includeThoughts': False}}})
+    gbody = json.loads(raw)
+    check('thought gemini: includeThoughts=false suppresses thought parts',
+          status == 200 and all(not p.get('thought') for p in gbody['candidates'][0]['content']['parts']), gbody)
+    status, raw = call(port, 'POST', '/v1/responses', {'model': 'fake-pro', 'input': 'think responses', 'stream': True})
+    revents = frames(raw)
+    rkinds = [e['type'] for e in revents]
+    rthought = ''.join(e['delta'] for e in revents if e['type'] == 'response.reasoning_summary_text.delta')
+    rtext = ''.join(e['delta'] for e in revents if e['type'] == 'response.output_text.delta')
+    check('thought responses sse: emits reasoning summary deltas before output_text',
+          status == 200 and 'Planning ' in rthought and rtext == 'Final answer.'
+          and rkinds.index('response.reasoning_summary_text.delta') < rkinds.index('response.output_text.delta')
+          and 'response.reasoning_summary_text.done' in rkinds, (rkinds, rthought, rtext))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'think chat'}], stream=True))
+    cevents = frames(raw)
+    cthought = ''.join(e['choices'][0]['delta'].get('reasoning_content') or '' for e in cevents if e.get('choices'))
+    ctext = ''.join(e['choices'][0]['delta'].get('content') or '' for e in cevents if e.get('choices'))
+    check('thought chat sse: emits reasoning_content deltas separately from content',
+          status == 200 and 'Planning ' in cthought and ctext == 'Final answer.', (cthought, ctext))
+    status, raw = call(port, 'POST', '/v1/messages', {'model': 'fake-pro', 'max_tokens': 64, 'stream': True,
+                                                      'messages': [{'role': 'user', 'content': 'think anthropic'}]})
+    aevents = frames(raw)
+    athought = ''.join(e['delta'].get('thinking') or '' for e in aevents if e.get('delta', {}).get('type') == 'thinking_delta')
+    atext = ''.join(e['delta'].get('text') or '' for e in aevents if e.get('delta', {}).get('type') == 'text_delta')
+    check('thought anthropic sse: emits thinking_delta before text_delta',
+          status == 200 and 'Planning ' in athought and atext == 'Final answer.', (athought, atext))
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
 

@@ -1330,7 +1330,7 @@ class HostCalls:
                 data = stream.event(*item)
                 if data:
                     held.append(data)
-                if item[0] in ('text', 'tool_calls'):
+                if item[0] in ('text', 'tool_calls') or (item[0] == 'thought' and data):
                     return True
 
         def forward():
