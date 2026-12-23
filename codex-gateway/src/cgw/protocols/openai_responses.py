@@ -26,6 +26,7 @@ RESERVED_TOOL_NAMESPACES = frozenset({
     'terminal',
     'tool_search',
     'mcp',
+    'collaboration',
 })
 VALID_TOOL_IDENT_RE = re.compile(r'^[a-zA-Z0-9_-]+$')
 SEALED_AGENT_PAYLOAD_RE = re.compile(r'^gAAAAA[A-Za-z0-9_-]+={0,2}$')

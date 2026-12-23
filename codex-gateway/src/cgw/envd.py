@@ -214,6 +214,43 @@ def _extract_usage(token_usage):
     }
 
 
+def _extract_embedded_error(*texts):
+    """Parse an upstream JSON error embedded in a turn error message or details.
+
+    `codex app-server` surfaces some upstream HTTP/WS 4xx responses under `codexErrorInfo: "other"`
+    with the raw JSON body in `message` (for example `{"type":"error","error":{"type":"invalid_request_error",...},"status":400}`).
+    """
+    for raw in texts:
+        if not isinstance(raw, str):
+            continue
+        s = raw.strip()
+        if not s:
+            continue
+        candidates = [s]
+        brace = s.find('{')
+        if brace > 0:
+            candidates.append(s[brace:])
+        for cand in candidates:
+            try:
+                obj = json.loads(cand)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            err = obj.get('error') if isinstance(obj.get('error'), dict) else {}
+            status = obj.get('status')
+            if not (isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 600):
+                err_status = err.get('status')
+                status = (err_status if (isinstance(err_status, int) and not isinstance(err_status, bool)
+                                         and 400 <= err_status < 600) else None)
+            err_type = str(err.get('type') or '').strip()
+            raw_code = err.get('code')
+            err_code = str(raw_code).strip() if raw_code else ''
+            if status is not None or err_type or err_code:
+                return status, err_type, err_code
+    return None, '', ''
+
+
 def _classify_turn_error(turn_error):
     if not isinstance(turn_error, dict):
         return {'status': 502, 'code': 'codex_turn_failed', 'message': str(turn_error or 'turn failed')}
@@ -228,6 +265,9 @@ def _classify_turn_error(turn_error):
         sub = info.get(info_key)
         if isinstance(sub, dict) and isinstance(sub.get('httpStatusCode'), int):
             http_status = sub['httpStatusCode']
+    emb_status, emb_type, emb_code = _extract_embedded_error(message, turn_error.get('additionalDetails'))
+    if http_status is None and emb_status is not None:
+        http_status = emb_status
     lower_msg = message.lower()
     if info_key == 'unauthorized' or http_status == 401 or 'unauthorized' in lower_msg or 'token_revoked' in lower_msg or 'reauth' in lower_msg:
         return {'status': 401, 'code': 'reauth_required', 'message': message}
@@ -237,14 +277,14 @@ def _classify_turn_error(turn_error):
         return {'status': 400, 'code': 'context_length_exceeded', 'message': message}
     if info_key == 'modelNotFound' or 'not supported when using codex' in lower_msg or 'model_not_found' in lower_msg:
         return {'status': 400, 'code': 'model_not_found', 'message': message}
-    if info_key == 'badRequest' or http_status == 400:
-        return {'status': 400, 'code': 'invalid_request', 'message': message}
+    if info_key == 'badRequest' or http_status == 400 or emb_type == 'invalid_request_error':
+        return {'status': 400, 'code': emb_code or 'invalid_request', 'message': message}
     if info_key in ('httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected',
                     'responseTooManyFailedAttempts', 'serverOverloaded'):
         return {'status': http_status if http_status and http_status >= 400 else 502,
                 'code': 'upstream_transport', 'message': message}
     if http_status and http_status >= 400:
-        return {'status': http_status, 'code': info_key or ('http_%d' % http_status), 'message': message}
+        return {'status': http_status, 'code': emb_code or info_key or ('http_%d' % http_status), 'message': message}
     return {'status': 502, 'code': info_key or 'codex_turn_failed', 'message': message}
 
 

@@ -134,6 +134,35 @@ check(cat['models'][0]['slug'] == 'gpt-5.4' and cat['models'][0]['supported_reas
 # 7. Turn error classification & runtime helper extraction (codex-code-mode-host)
 err_mnf = envd._classify_turn_error({'message': "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.", 'codexErrorInfo': 'modelNotFound'})
 check(err_mnf['status'] == 400 and err_mnf['code'] == 'model_not_found', 'modelNotFound classifies as HTTP 400 model_not_found')
+err_emb_400 = envd._classify_turn_error({
+    'codexErrorInfo': 'other',
+    'message': json.dumps({
+        'type': 'error',
+        'error': {
+            'message': "Invalid Value: 'tools'. Function 'collaboration.followup_task' is reserved for use by this model.",
+            'type': 'invalid_request_error',
+            'param': 'tools',
+            'code': None,
+        },
+        'status': 400,
+    }),
+})
+check(err_emb_400['status'] == 400 and err_emb_400['code'] == 'invalid_request',
+      'embedded OpenAI 400 invalid_request_error under other classifies as HTTP 400 instead of 502')
+err_prefixed_400 = envd._classify_turn_error({
+    'codexErrorInfo': 'other',
+    'message': 'unexpected status 400 Bad Request: {"error":{"type":"invalid_request_error","code":"invalid_value","message":"bad param"}}',
+})
+check(err_prefixed_400['status'] == 400 and err_prefixed_400['code'] == 'invalid_value',
+      'prefixed embedded invalid_request_error preserves error code and returns HTTP 400')
+err_emb_503 = envd._classify_turn_error({
+    'codexErrorInfo': 'other',
+    'message': '{"type":"error","error":{"type":"server_error","message":"overloaded"},"status":503}',
+})
+check(err_emb_503['status'] == 503, 'embedded 503 error retains HTTP 503 status')
+err_plain_other = envd._classify_turn_error({'codexErrorInfo': 'other', 'message': 'stream closed unexpectedly'})
+check(err_plain_other['status'] == 502 and err_plain_other['code'] == 'other',
+      'non-JSON other error still classifies as HTTP 502')
 check(envd.DISABLED_BUILTIN_FEATURES.get('multi_agent') is False and envd.DISABLED_BUILTIN_FEATURES.get('plugins') is False,
       'multi_agent and plugins disabled in built-in features')
 
@@ -600,6 +629,18 @@ v2_task = openai_responses.parse({
                         },
                     },
                 },
+                {
+                    'type': 'function',
+                    'name': 'followup_task',
+                    'description': 'Send followup task to subagent',
+                    'parameters': {
+                        'type': 'object',
+                        'properties': {
+                            'target': {'type': 'string'},
+                            'message': {'type': 'string', 'encrypted': True},
+                        },
+                    },
+                },
             ],
         },
         {'type': 'function', 'name': 'exec_command', 'description': 'Exec', 'parameters': {'type': 'object'}},
@@ -621,7 +662,11 @@ check([p['text'] for p in v2_task['user_inputs']] == [
     'Compute 8 + 5 and reply with松塔=13',
 ] and v2_task['history_items'] == [],
       'trailing agent_message with plaintext encrypted_content maps to user_inputs instead of Continue.')
-collab_ns = [t for t in v2_task['dynamic_tools'] if t.get('type') == 'namespace' and t.get('name') == 'collaboration'][0]
+collab_wire_ns = v2_task['tool_maps']['ns_to_wire']['collaboration']
+check(collab_wire_ns == 'ns_collaboration'
+      and all(t.get('name') != 'collaboration' for t in v2_task['dynamic_tools'] if t.get('type') == 'namespace'),
+      'reserved collaboration namespace is aliased to ns_collaboration on the wire')
+collab_ns = [t for t in v2_task['dynamic_tools'] if t.get('type') == 'namespace' and t.get('name') == collab_wire_ns][0]
 spawn_props = collab_ns['tools'][0]['inputSchema']['properties']
 check('encrypted' not in spawn_props['message'] and spawn_props['encrypted'] == {'type': 'boolean'},
       'schema boolean encrypted flag is stripped while property named encrypted is preserved')
@@ -629,23 +674,37 @@ check('encrypted' not in spawn_props['message'] and spawn_props['encrypted'] == 
 v2_resp = openai_responses.format_json(v2_task, {
     'stop_reason': 'tool_use',
     'tool_calls': [
-        {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': 'collaboration', 'arguments': '{"message":"hi"}'},
+        {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': collab_wire_ns, 'arguments': '{"message":"hi"}'},
+        {'call_id': 'c_follow', 'name': 'followup_task', 'namespace': collab_wire_ns, 'arguments': '{"target":"/root/w","message":"next"}'},
         {'call_id': 'c_exec', 'name': 'exec_command', 'namespace': None, 'arguments': '{}'},
     ],
 })
 v2_outs = {o['call_id']: o for o in v2_resp['output']}
 check(v2_outs['c_spawn'].get('namespace') == 'collaboration' and v2_outs['c_spawn'].get('encrypted_function_args') == []
+      and v2_outs['c_follow'].get('namespace') == 'collaboration' and v2_outs['c_follow'].get('encrypted_function_args') == []
       and 'encrypted_function_args' not in v2_outs['c_exec'],
-      'namespaced function_call emits empty encrypted_function_args while top-level call omits it')
+      'aliased collaboration calls restore namespace=collaboration with empty encrypted_function_args while top-level omits it')
 v2_sse = b''.join(
     openai_responses.StreamEmitter(v2_task, response_id='resp_v2_1').on_event(
-        {'type': 'tool_call', 'call': {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': 'collaboration', 'arguments': '{"message":"hi"}'}}
+        {'type': 'tool_call', 'call': {'call_id': 'c_spawn', 'name': 'spawn_agent', 'namespace': collab_wire_ns, 'arguments': '{"message":"hi"}'}}
     )
 ).decode('utf-8')
-check('"encrypted_function_args":[]' in v2_sse, 'StreamEmitter preserves empty encrypted_function_args on namespaced function_call')
+check('"namespace":"collaboration"' in v2_sse and '"encrypted_function_args":[]' in v2_sse,
+      'StreamEmitter restores namespace=collaboration and preserves empty encrypted_function_args')
 
 v2_hist = openai_responses.parse({
     'model': 'gpt-6.3-astra',
+    'tools': [
+        {
+            'type': 'namespace',
+            'name': 'collaboration',
+            'description': 'Multi-agent collaboration tools',
+            'tools': [
+                {'type': 'function', 'name': 'followup_task', 'description': 'Follow up', 'parameters': {'type': 'object'}},
+            ],
+        },
+        {'type': 'function', 'name': 'exec_command', 'description': 'Exec', 'parameters': {'type': 'object'}},
+    ],
     'input': [
         {
             'type': 'agent_message',
@@ -653,16 +712,19 @@ v2_hist = openai_responses.parse({
             'recipient': '/root/w',
             'content': [{'type': 'input_text', 'text': 'Check status'}],
         },
+        {'type': 'function_call', 'call_id': 'fc_col', 'name': 'followup_task', 'namespace': 'collaboration', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'fc_col', 'output': 'sent'},
         {'type': 'function_call', 'call_id': 'fc1', 'name': 'exec_command', 'arguments': '{}'},
         {'type': 'function_call_output', 'call_id': 'fc1', 'output': 'done'},
     ],
 })
-check(len(v2_hist['history_items']) == 3
+check(len(v2_hist['history_items']) == 5
       and v2_hist['history_items'][0]['type'] == 'message'
       and v2_hist['history_items'][0]['role'] == 'user'
       and v2_hist['history_items'][0]['content'][0]['text'] == 'From /root to /root/w'
-      and v2_hist['history_items'][0]['content'][1]['text'] == 'Check status',
-      'historical agent_message without Message Type header is kept as user message with From/To prefix')
+      and v2_hist['history_items'][0]['content'][1]['text'] == 'Check status'
+      and v2_hist['history_items'][1].get('namespace') == 'ns_collaboration',
+      'historical agent_message keeps From/To prefix and collaboration function_call rewrites to wire alias')
 
 v2_sealed_msg = openai_responses.parse({
     'model': 'gpt-6.3-astra',
