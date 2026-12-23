@@ -538,11 +538,46 @@ def _normalize_service_tier(raw):
     return None
 
 
+def _compaction_to_user_message(item):
+    """Convert a Responses `compaction` / `compaction_summary` item carrying plaintext summary text
+    into a user `<conversation_summary>` message; skip opaque sealed `gAAAAA...` blobs."""
+    summary = item.get('summary')
+    parts = []
+    if isinstance(summary, str) and summary.strip():
+        parts.append(summary.strip())
+    elif isinstance(summary, list):
+        for p in summary:
+            if isinstance(p, dict):
+                t = str(p.get('text') or '').strip()
+                if t:
+                    parts.append(t)
+    if not parts:
+        for key in ('content', 'text'):
+            v = item.get(key)
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+                break
+    if not parts:
+        enc = str(item.get('encrypted_content') or '').strip()
+        if enc and not _is_sealed_agent_payload(enc) and ('<summary>' in enc or '\n' in enc or ' ' in enc):
+            parts.append(enc)
+    text = '\n'.join(parts).strip()
+    if not text:
+        return None
+    return {
+        'type': 'message',
+        'role': 'user',
+        'content': [{'type': 'input_text', 'text': '<conversation_summary>\n' + text + '\n</conversation_summary>'}],
+    }
+
+
 def _sanitize_history_item(item, tool_maps=None):
     """Convert a Responses input item into a clean raw ResponseItem suitable for `thread/inject_items`."""
     kind = item.get('type') or ('message' if 'role' in item else None)
     if kind == 'agent_message':
         return _agent_message_to_user_message(item)
+    if kind in ('compaction', 'compaction_summary'):
+        return _compaction_to_user_message(item)
     if kind == 'message':
         role = item.get('role')
         if role == 'system':

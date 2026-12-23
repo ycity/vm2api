@@ -766,5 +766,20 @@ except openai_responses.ApiError as err:
 check(sealed_task_err is not None and sealed_task_err.status == 400,
       'sealed NEW_TASK agent_message fails fast with 400 ApiError')
 
+# 16. Compaction / compaction_summary history replay in codex-gateway
+cmp_req = openai_responses.parse({
+    'model': 'gpt-6.3-astra',
+    'input': [
+        {'type': 'compaction', 'encrypted_content': '<summary>\n1. Primary Request: fix bug\n</summary>'},
+        {'type': 'compaction', 'encrypted_content': 'gAAAAABoOpaqueSealedCompaction_abc=='},
+        {'type': 'message', 'role': 'user', 'content': 'Continue'},
+    ],
+})
+check(len(cmp_req['history_items']) == 1
+      and cmp_req['history_items'][0]['role'] == 'user'
+      and '<conversation_summary>' in cmp_req['history_items'][0]['content'][0]['text']
+      and 'fix bug' in cmp_req['history_items'][0]['content'][0]['text'],
+      'plaintext compaction encrypted_content replays as conversation_summary while opaque sealed blob is skipped')
+
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)
