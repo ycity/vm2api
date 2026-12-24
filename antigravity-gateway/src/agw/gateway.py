@@ -46,6 +46,20 @@ REFUSALS = {'bad-request': (400, 'invalid_request_error'), 'bad-model': (404, 'm
 REQUEST_FAULT = ('agent_tool_use', 'context_too_long', 'model_not_found', 'invalid_request_error')
 QUOTA = re.compile(r'quota|rate.?limit|resource[ _-]?exhaust|too many requests|\b429\b|exhausted|out of credits|try again in', re.I)
 AUTH = re.compile(r'authenticat|sign[ -]?in|\blog[ -]?in\b|unauthori[sz]ed|credential|verification|permission denied|forbidden', re.I)
+# Official `agy 1.5.31` does not raise an ACP JSON-RPC error when its OAuth refresh token is
+# revoked (`invalid_grant`) and the cached access token expires: instead it finishes `session/prompt`
+# with `stopReason: "end_turn"`, zero usage (`usage` absent, `used: 0`), and a short synthetic text
+# chunk such as `⚠ Authentication expired. Please log back in.`. Catch it before flushing text so
+# neither the caller nor vm2api sees a bogus HTTP 200.
+AUTH_EXPIRED_REPLY = re.compile(
+    r'^\s*(?:⚠\s*)?(?:authentication\s+expired\.?\s*please\s+log\s+back\s+in\.?'
+    r'|please\s+sign\s+in\s+to\s+(?:continue|view\s+account|use\s+antigravity)\b[^\n]{0,120})$',
+    re.I,
+)
+_AUTH_EXPIRED_PREFIXES = (
+    'authentication expired. please log back in.',
+    'please sign in to ',
+)
 LIMIT = re.compile(r'prompt is too (?:long|large)|exceeds|too many tokens|context (?:length|window)', re.I)
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 GEMINI_MODES = {'generateContent': 'chat', 'streamGenerateContent': 'stream', 'countTokens': 'count'}
@@ -67,6 +81,29 @@ class NativeCall(Exception):
     def __init__(self, name, arguments, call_id=''):
         super().__init__(name)
         self.name, self.arguments, self.call_id = name, arguments, call_id
+
+
+def auth_expired_reply_state(buf):
+    """Classify a leading un-flushed assistant buffer:
+      'expired' — matches the CLI's synthetic auth-expired reply;
+      'maybe'   — still short enough to become one on the next chunk;
+      'normal'  — ordinary model output, flush immediately."""
+    stripped = buf.strip()
+    if not stripped:
+        return 'maybe'
+    if AUTH_EXPIRED_REPLY.match(stripped):
+        return 'expired'
+    if len(stripped) > 96 or '\n' in stripped:
+        return 'normal'
+    lower = stripped.lower()
+    if lower == '⚠':
+        return 'maybe'
+    cleaned = lower.lstrip('⚠').lstrip()
+    if not cleaned:
+        return 'maybe'
+    if any(prefix.startswith(cleaned) or cleaned.startswith(prefix) for prefix in _AUTH_EXPIRED_PREFIXES):
+        return 'maybe'
+    return 'normal'
 
 
 def said_text(value):
@@ -307,6 +344,7 @@ class Pool:
             env.hold('cooldown', env.cooldown, str(problem))
         elif problem.kind == 'environment_needs_login':
             env.failed += 1
+            env.sessions.clear()
             env.hold('needs_login', 365 * 24 * 3600, str(problem))
         elif problem.kind == 'environment_unreachable':
             # Not a streak: trying again costs one refused connection, and a daemon that was only
@@ -563,6 +601,17 @@ class Gateway:
             stop = {'stopReason': 'end_turn'}
             had_unparsed = [False]
             native = {}
+            auth_buf = ['']
+            auth_checked = [False]
+
+            def flush_auth_buf():
+                if not auth_checked[0]:
+                    auth_checked[0] = True
+                    held = auth_buf[0]
+                    auth_buf[0] = ''
+                    if held:
+                        for item in parser.feed(held):
+                            shape(item)
 
             def shape(item):
                 if live and item[0] in ('thought', 'text', 'tool_calls'):
@@ -583,11 +632,23 @@ class Gateway:
                     update = event.get('update') or {}
                     case = update.get('sessionUpdate')
                     if case == 'agent_message_chunk' and (update.get('content') or {}).get('type') == 'text':
-                        for item in parser.feed(update['content'].get('text') or ''):
+                        chunk = update['content'].get('text') or ''
+                        if not auth_checked[0]:
+                            if reply.thought:
+                                auth_checked[0] = True
+                            else:
+                                auth_buf[0] += chunk
+                                if auth_expired_reply_state(auth_buf[0]) != 'normal':
+                                    return
+                                auth_checked[0] = True
+                                chunk = auth_buf[0]
+                                auth_buf[0] = ''
+                        for item in parser.feed(chunk):
                             shape(item)
                     elif case == 'agent_thought_chunk' and (update.get('content') or {}).get('type') == 'text':
                         thought_text = update['content'].get('text') or ''
                         if thought_text:
+                            flush_auth_buf()
                             shape(('thought', thought_text))
                     elif case == 'usage_update':
                         usage = normalise_usage(update.get('usage'))
@@ -668,6 +729,7 @@ class Gateway:
                 # is stopped. Its session is closed by the environment and cannot be continued.
                 await asyncio.shield(self._cancel(env, run_id))
                 active_run_id[0] = None
+                flush_auth_buf()
                 for item in parser.finish():
                     shape(item)
                 shape(('tool_calls', [{'id': new_id('call'), 'name': taken.name, 'arguments': taken.arguments}]))
@@ -679,6 +741,18 @@ class Gateway:
             # only estimates from how full the context window is. Taken before the reply is completed,
             # which is when protocols that report usage do so.
             measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
+            if not auth_checked[0]:
+                held_text = auth_buf[0]
+                auth_buf[0] = ''
+                auth_checked[0] = True
+                if held_text and auth_expired_reply_state(held_text) == 'expired' and measured is None and not reply.thought:
+                    log('gateway', '%s: intercepted synthetic auth-expired reply as environment_needs_login (%s)' % (
+                        env.name, acp.scrub(held_text, 120)))
+                    raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
+                                   'environment_needs_login')
+                if held_text:
+                    for item in parser.feed(held_text):
+                        shape(item)
             if measured:
                 shape(('usage', measured))
             for item in parser.finish():

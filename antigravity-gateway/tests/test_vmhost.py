@@ -7,6 +7,7 @@ its vm2api socket in a temporary directory, then plays the control plane: every 
 sign-in flow, and turns in the four wire protocols on the environment the control plane names.
 Everything stays in a temporary directory."""
 import asyncio
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -27,7 +28,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 SRC = os.environ.get('AGW_SRC') or str(HERE.parent / 'src')
 sys.path.insert(0, SRC)
 
-from agw import envs, hostadmin, rpc, vmcheck  # noqa: E402
+from agw import envs, gateway as gw_mod, hostadmin, rpc, vmcheck, vmhost as vmhost_mod  # noqa: E402
 from agw.common import vm2api_id  # noqa: E402
 
 failures = []
@@ -912,6 +913,97 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, body = op('complete', {'id': other, 'attempt_id': body['attempt_id'], 'code': 'wrong'})
     check('complete: a sign-in the CLI did not accept is refused', status == 400 and body['code'] == 'gemini_oauth_required'
           and 'Wrong code' in body['message'], body)
+
+    # ---- synthetic auth-expired reply, usage sign-in expiry, and WebUI login-only terminal -------------------------
+
+    check('auth_expired_reply_state: detects exact and prefix forms without delaying normal text',
+          gw_mod.auth_expired_reply_state('\n⚠ Authentication expired. Please log back in.\n') == 'expired'
+          and gw_mod.auth_expired_reply_state('⚠') == 'maybe'
+          and gw_mod.auth_expired_reply_state('⚠ Authentication ') == 'maybe'
+          and gw_mod.auth_expired_reply_state('Hello from model') == 'normal'
+          and gw_mod.auth_expired_reply_state('⚠ disk full') == 'normal')
+    check('extract_oauth_code: normalizes bare codes and callback URLs while rejecting authorize/error URLs',
+          vmhost_mod.extract_oauth_code('4/0AtestCode123') == '4/0AtestCode123'
+          and vmhost_mod.extract_oauth_code('https://antigravity.google/oauth-callback?code=4%2F0Aweb123&state=s1') == '4/0Aweb123'
+          and vmhost_mod.extract_oauth_code('https://antigravity.google/oauth-callback?error=access_denied') == ''
+          and vmhost_mod.extract_oauth_code('https://accounts.google.com/o/oauth2/auth?code=4%2Fbad') == '')
+
+    # 1) Synthetic auth-expired text with zero usage (official agy 1.5.31 behavior on revoked refresh token)
+    #    must be intercepted as 503 gemini_oauth_required and mark the slot reauth_required.
+    found_made = target(made)
+    said(fresh, '\n⚠ Authentication expired. Please log back in.\n')
+    status, kind, raw = turn(found_made, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    body = json.loads(raw)
+    check('synthetic auth-expired reply (no usage): intercepted as 503 gemini_oauth_required, never 200',
+          status == 503 and not kind.startswith('text/event-stream') and body['code'] == 'gemini_oauth_required', (status, raw[:300]))
+    check('synthetic auth-expired reply: panel immediately shows reauth_required and infer-admit blocks',
+          op('get', {'id': made})[1].get('auth_state') == 'reauth_required'
+          and op('infer-admit', {'id': made})[1].get('allowed') is False, op('get', {'id': made})[1])
+
+    # Contrast: a real model reply echoing that text WITH real measured token usage is NOT falsely blocked.
+    said('alpha', '⚠ Authentication expired. Please log back in.')
+    found_alpha = target(alpha)
+    counted_msg = [{'role': 'user', 'content': 'COUNTED echo'}]
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': counted_msg})
+    check('synthetic auth-expired guard: real turn with measured usage still returns 200',
+          status == 200 and 'Authentication expired' in chat_text(raw), (status, raw[:300]))
+    said('alpha', 'Hello from alpha.')
+
+    # 2) WebUI login-only virtual terminal: login!=True still refused 400; login=True drives OAuth end-to-end.
+    status, body = op('terminal-start', {'id': made, 'session_id': 'ts-no', 'login': False})
+    check('terminal-start: non-login interactive terminal is still refused',
+          status == 400 and body['code'] == 'gemini_terminal_start_unsupported', (status, body))
+    said(fresh, 'Hello after WebUI login.')
+    status, body = op('terminal-start', {'id': made, 'session_id': 'ts-1', 'login': True, 'proxy_id': 'px-test', 'proxy_url': PROXY})
+    check('terminal-start(login=true): starts login terminal', status == 200 and body.get('ok') is True, (status, body))
+    status, io1 = op('terminal-io', {'id': made, 'session_id': 'ts-1'})
+    out1 = base64.b64decode(io1.get('data') or '').decode('utf-8', 'replace')
+    check('terminal-io: emits Google OAuth URL in standard base64',
+          status == 200 and io1.get('closed') is False and 'https://accounts.google.com/o/oauth2/auth?' in out1, (status, io1))
+    status, io_bad = op('terminal-io', {'id': made, 'session_id': 'ts-1',
+                                        'input': 'https://accounts.google.com/o/oauth2/auth?client_id=bad\r'})
+    out_bad = base64.b64decode(io_bad.get('data') or '').decode('utf-8', 'replace')
+    check('terminal-io: rejects pasted authorize URL and keeps waiting',
+          status == 200 and io_bad.get('closed') is False and 'Invalid' in out_bad, (status, out_bad))
+    status, io_sub = op('terminal-io', {'id': made, 'session_id': 'ts-1',
+                                        'input': '\x1b[200~https://antigravity.google/oauth-callback?code=4%2F0AwebCode99&state=s1\x1b[201~\r'})
+    check('terminal-io: accepts bracketed-paste callback URL', status == 200, (status, io_sub))
+    done_frame = [None]
+
+    def poll_complete():
+        st_p, fr = op('terminal-io', {'id': made, 'session_id': 'ts-1'})
+        if st_p == 200 and fr.get('login_complete') is True:
+            done_frame[0] = fr
+            return True
+        return False
+
+    check('terminal-io: completes login with login_complete=true and refreshed environment/models',
+          until(poll_complete, 10)
+          and (done_frame[0].get('environment') or {}).get('auth_state') == 'authorized'
+          and bool((done_frame[0].get('environment') or {}).get('models')), done_frame[0])
+    login_inputs = [hit.get('input') for hit in hits(fresh) if hit.get('op') == 'login']
+    check('terminal-io: extracted exact code from callback URL', login_inputs[-1:] == ['4/0AwebCode99'], login_inputs)
+    check('terminal-io: post-login turn succeeds immediately',
+          turn(target(made), 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})[0] == 200)
+
+    # 3) terminal-stop cleanly cancels an open login terminal.
+    status, body = op('terminal-start', {'id': made, 'session_id': 'ts-2', 'login': True, 'proxy_id': 'px-test', 'proxy_url': PROXY})
+    check('terminal-start(second): starts cancelable login terminal', status == 200 and body.get('ok') is True, (status, body))
+    status, body = op('terminal-stop', {'id': made, 'session_id': 'ts-2'})
+    check('terminal-stop: stops login terminal cleanly', status == 200 and body.get('ok') is True, (status, body))
+    status, io_after = op('terminal-io', {'id': made, 'session_id': 'ts-2'})
+    check('terminal-io after stop: reports closed', status == 200 and io_after.get('closed') is True, (status, io_after))
+
+    # 4) `agy usage --json` failing with `usage_failed` + `Please sign in` immediately flags reauth_required.
+    cue(fresh, 'usage', json.dumps({'ok': False, 'code': 'usage_failed',
+                                    'message': 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'}))
+    time.sleep(1.3)
+    status, body = op('usage-probe', {'id': made, 'proxy_url': PROXY, 'timeout_ms': 20000})
+    check('usage-probe: explicit CLI sign-in failure immediately marks slot reauth_required',
+          status == 502 and body['code'] == 'gemini_usage_probe_failed'
+          and op('get', {'id': made})[1].get('auth_state') == 'reauth_required'
+          and op('infer-admit', {'id': made})[1].get('allowed') is False, (status, body, op('get', {'id': made})[1]))
+    cue(fresh, 'usage', None)
 
     for identifier, name in ((made, fresh), (other, refused)):
         found = target(identifier)

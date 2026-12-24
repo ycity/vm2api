@@ -1220,6 +1220,13 @@ class Daemon:
             self.login_running = False
             self.last_login = time.time()
         send({'type': 'exit', 'code': code})
+        if code == 0:
+            # Retire pre-login idle workers so the post-login auth check and model discovery start a
+            # fresh `agy acp` process with the newly saved OAuth token (a worker started while signed
+            # out keeps an empty model catalog in memory).
+            for worker in list(self.workers):
+                if not worker.busy and not worker.starting:
+                    await self._retire(worker)
         auth = await self._auth_state()
         send({'type': 'auth', 'auth': auth})
         return {'exit_code': code, 'auth': auth}

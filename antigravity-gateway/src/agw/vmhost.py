@@ -21,6 +21,7 @@ every request, because the control plane asks every minute by default. No profil
 anywhere below. `tests/test_vmhost.py` pins this against a fake; `agw vm2api check` pins the other
 side, the installed vm2api, after one of its upgrades."""
 import asyncio
+import base64
 import contextlib
 import functools
 import hashlib
@@ -35,7 +36,7 @@ import time
 from concurrent import futures
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import VERSION, protocols, rpc
 from .api import ApiError
@@ -72,9 +73,6 @@ UNSUPPORTED = {
     'license-activate': 'no seat is needed for these environments',
     'license-status': 'no seat is needed for these environments',
     'license-clear': 'no seat is needed for these environments',
-    'terminal-start': 'terminals into an environment are not provided',
-    'terminal-io': 'terminals into an environment are not provided',
-    'terminal-stop': 'terminals into an environment are not provided',
     'ensure-payload': 'the runtime is managed with: agw runtime',
     'install-payload': 'the runtime is managed with: agw runtime',
     'logout': 'to remove a sign-in, delete the environment',
@@ -103,6 +101,52 @@ REASONS = (('TOS_VIOLATION', 'ineligible', 'gemini_account_ineligible'),
            ('VALIDATION_REQUIRED', 'verification_required', 'gemini_account_verification_required'),
            ('LOCATION_INELIGIBLE', 'location_unsupported', 'gemini_location_unsupported'),
            ('UNSUPPORTED_CLIENT', 'client_unsupported', 'gemini_client_unsupported'))
+USAGE_AUTH_EXPIRED = re.compile(
+    r'please\s+sign\s+in|authentication\s+expired|not\s+signed\s+in|invalid_grant|token\s+has\s+been\s+expired|log\s+back\s+in|re-?authenticate',
+    re.I,
+)
+MAX_TERMINAL_OUTPUT = 16 * 1024
+TERMINAL_IDLE_SECONDS = 600
+ANSI_PASTE = re.compile(r'\x1b\[20[01]~')
+CODE_PART = re.compile(r'^[A-Za-z0-9._~+/%=-]+$')
+
+
+def extract_oauth_code(raw):
+    """Normalize an authorization code or full callback URL pasted into `/complete` or the WebUI
+    login terminal. Rejects accidentally pasted Google authorize URLs and callback error URLs."""
+    text = str(raw or '').strip()
+    if not text or len(text) > 3500 or '\n' in text or '\r' in text:
+        return ''
+    if re.match(r'^https?://', text, re.I):
+        if any(ch.isspace() for ch in text):
+            return ''
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return ''
+        if parsed.username or parsed.password:
+            return ''
+        if parsed.hostname == 'accounts.google.com' and parsed.path == '/o/oauth2/auth':
+            return ''
+        params = parse_qs(parsed.query, keep_blank_values=False)
+        if 'error' in params or len(params.get('code') or []) != 1:
+            return ''
+        code = params['code'][0].strip()
+        return code if 4 <= len(code) <= 2048 and CODE_PART.match(code) else ''
+    if 'code=' in text:
+        query = text.split('?', 1)[1] if '?' in text else text
+        params = parse_qs(query, keep_blank_values=False)
+        if 'error' in params or len(params.get('code') or []) != 1:
+            return ''
+        code = params['code'][0].strip()
+        return code if 4 <= len(code) <= 2048 and CODE_PART.match(code) else ''
+    return text if 4 <= len(text) <= 2048 and CODE_PART.match(text) else ''
+
+
+def usage_auth_expired(answer):
+    """True when `agy usage --json` explicitly failed because the account sign-in is gone."""
+    return bool(isinstance(answer, dict) and not answer.get('ok') and answer.get('code') == 'usage_failed'
+                and USAGE_AUTH_EXPIRED.search(str(answer.get('message') or '')))
 
 
 class Problem(Exception):
@@ -173,6 +217,32 @@ class Login:
         self.ready = asyncio.Event()
 
 
+class TerminalLogin:
+    """Virtual login-only terminal session backing vm2api's WebUI `agy CLI` OAuth modal.
+    Never spawns a shell: it bridges `terminal-start(login=true)` / `terminal-io` / `terminal-stop`
+    directly onto the environment daemon's official `login` RPC (`agy acp --login`)."""
+
+    def __init__(self, session_id, name, client, inputs):
+        self.session_id, self.name, self.client, self.inputs = session_id, name, client, inputs
+        self.task, self.link, self.email, self.tail = None, None, None, []
+        self.ready = asyncio.Event()
+        self.out = bytearray()
+        self.in_buf = ''
+        self.submitted = False
+        self.last_io = time.monotonic()
+
+    def push(self, text):
+        if text:
+            self.out.extend(text.encode('utf-8', errors='replace'))
+
+    def pop_chunk(self):
+        if not self.out:
+            return ''
+        chunk = bytes(self.out[:MAX_TERMINAL_OUTPUT])
+        del self.out[:len(chunk)]
+        return base64.b64encode(chunk).decode('ascii')
+
+
 class Host:
     """Answers the host operations; keeps in memory what vm2api is told between two calls."""
 
@@ -202,6 +272,7 @@ class Host:
         self.last = {}        # name -> the environment's last turn, as the panel shows it
         self.next_check = {}  # name -> when the background check may run again
         self.logins = {}      # attempt id -> Login
+        self.terminals = {}   # session id -> TerminalLogin (WebUI login-only virtual terminal)
         self.tokens = {}      # token -> [name, expires]
         self.pool_token = secrets.token_urlsafe(32)
         self._manifest_ids = None
@@ -246,7 +317,8 @@ class Host:
         return env
 
     def signing_in(self, name):
-        return any(login.name == name for login in self.logins.values())
+        return (any(login.name == name and (login.task is None or not login.task.done()) for login in self.logins.values())
+                or any(term.name == name and (term.task is None or not term.task.done()) for term in self.terminals.values()))
 
     def identity(self, name):
         try:
@@ -393,24 +465,55 @@ class Host:
 
     # ---- state that outlives a call ---------------------------------------------------------------------------
 
-    def prove(self, name):
+    def prove(self, name, force_record=False):
         """A turn or a sign-in check showed that the environment is signed in."""
         with self.lock:
             self.auth[name] = {'signed_in': True, 'at': time.time(), 'eligibility': None, 'reason': ''}
             email = self.emails.get(name)
-        if not ((self.entries().get(name) or {}).get('vm2api') or {}).get('signed_in_at'):
+        if force_record or not ((self.entries().get(name) or {}).get('vm2api') or {}).get('signed_in_at'):
             # Kept in the registry, so that the panel need not wait for a check after a gateway restart.
             self.loop.call_soon_threadsafe(lambda: self.loop.create_task(
                 self.quietly('record', name=name, signed_in_at=now(), email=email)))
+
+    def mark_signed_out(self, name, reason):
+        """Mark an environment as signed out / reauth-required immediately across both vmhost and pool."""
+        text = str(reason or 'sign-in required')[:240]
+        found = reason_in(text)
+        with self.lock:
+            self.auth[name] = {'signed_in': False, 'at': time.time(), 'eligibility': found[1] if found else None, 'reason': text}
+        env = self.gateway.pool.envs.get(name)
+        if env is not None:
+            env.sessions.clear()
+            env.hold('needs_login', 365 * 24 * 3600, text)
 
     def blame(self, name, problem):
         """A turn failed because the account is not usable as it is."""
         if problem.kind != 'environment_needs_login':
             return
-        text = str(problem)
-        found = reason_in(text)
+        self.mark_signed_out(name, str(problem))
+
+    async def _finish_signin(self, name, email=None):
+        """Post-login convergence shared by `/complete` and WebUI `terminal-io`: record sign-in,
+        clear stale quota/sessions, and refresh the environment's model catalog immediately."""
+        if email:
+            with self.lock:
+                self.emails[name] = email
+        self.prove(name, force_record=True)
+        env = self.gateway.pool.envs.get(name)
+        if env is not None:
+            if env.state in ('needs_login', 'cooldown', 'offline'):
+                env.state, env.reason = 'idle', ''
+            env.sessions.clear()
+            env.knowledge, env.known_at = None, 0.0
+            try:
+                await asyncio.wait_for(self.gateway.knowledge(env), 20)
+            except Exception as failure:
+                log('vmhost', 'post-login model refresh of %s failed: %s' % (name, failure))
         with self.lock:
-            self.auth[name] = {'signed_in': False, 'at': time.time(), 'eligibility': found[1] if found else None, 'reason': text[:240]}
+            # Signed in again, whether to the same account or another: what was read of the quota before
+            # says nothing about it now. T3 Code forgets it on a sign-in, and so is it read anew here.
+            self.quotas.pop(name, None)
+        log('vmhost', 'environment %s: signed in' % name)
 
     def forget(self, name):
         with self.lock:
@@ -610,6 +713,11 @@ class Host:
         name = self.env(body)
         for login in [login for login in self.logins.values() if login.name == name]:
             login.task.cancel()
+        for sid, term in [(sid, term) for sid, term in self.terminals.items() if term.name == name]:
+            self.terminals.pop(sid, None)
+            if term.task:
+                term.task.cancel()
+            term.client.close()
         self.forget(name)
         await self.ask('remove', name=name)
         self.gateway.refresh()
@@ -718,8 +826,8 @@ class Host:
         login = self.logins.get(str(body.get('attempt_id') or ''))
         if login is None or login.name != name:
             raise Problem(409, 'gemini_environment_conflict', 'that sign-in attempt has ended; start it again')
-        code = str(body.get('code') or '').strip()
-        if not code or len(code) > 3500 or '\n' in code:
+        code = extract_oauth_code(body.get('code'))
+        if not code:
             raise Problem(400, 'gemini_invalid_request', 'the authorization code is missing')
         login.inputs.put_nowait(code)
         try:
@@ -733,16 +841,137 @@ class Host:
             with self.lock:
                 self.auth[name] = {'signed_in': False, 'at': time.time(), 'eligibility': None, 'reason': 'the sign-in was not completed'}
             raise Problem(400, 'gemini_oauth_required', (login.tail or ['the sign-in was not completed'])[-1][:240])
-        if login.email:
-            with self.lock:
-                self.emails[name] = login.email
-        self.prove(name)
-        with self.lock:
-            # Signed in again, whether to the same account or another: what was read of the quota before
-            # says nothing about it now. T3 Code forgets it on a sign-in, and so is it read anew here.
-            self.quotas.pop(name, None)
-        log('vmhost', 'environment %s: signed in' % name)
+        await self._finish_signin(name, login.email)
         return self.view(name)
+
+    async def op_terminal_start(self, body):
+        if body.get('login') is not True:
+            raise Problem(400, 'gemini_terminal_start_unsupported',
+                          'interactive terminals into an environment are not provided; only login terminals are supported')
+        name = self.env(body)
+        session_id = str(body.get('session_id') or '').strip()
+        if not session_id or len(session_id) > 128:
+            raise Problem(400, 'gemini_invalid_request', 'session_id is required')
+        await self.follow(name, body)
+        env = self.daemon(name)
+        # Allow WebUI "restart terminal" to replace an existing login terminal for the same environment.
+        for old_sid, old_term in [(s, t) for s, t in self.terminals.items() if t.name == name]:
+            self.terminals.pop(old_sid, None)
+            if old_term.task:
+                old_term.task.cancel()
+            old_term.client.close()
+        if any(login.name == name and (login.task is None or not login.task.done()) for login in self.logins.values()):
+            raise Problem(409, 'gemini_environment_conflict', 'a sign-in is already under way for this environment')
+        try:
+            client = await rpc.Client.connect(env.path, timeout=10)
+        except (OSError, asyncio.TimeoutError) as failure:
+            raise Problem(503, 'native_unavailable', 'environment %s cannot be reached (%s)' % (name, failure)) from None
+        inputs = asyncio.Queue()
+        term = TerminalLogin(session_id, name, client, inputs)
+
+        def on_event(event):
+            kind = event.get('type')
+            if kind == 'url' and term.link is None:
+                term.link = str(event.get('url') or '')
+                term.push('\r\nOpen the following URL in your browser to authorize:\r\n'
+                          + term.link
+                          + '\r\n\r\nPaste the authorization code or callback URL and press Enter:\r\n')
+                term.ready.set()
+            elif kind == 'account' and term.email is None:
+                term.email = str(event.get('email') or '')[:254]
+            elif kind == 'line':
+                text = str(event.get('text') or '').strip()
+                if text:
+                    term.tail = (term.tail + [text])[-6:]
+
+        async def sign_in():
+            try:
+                return await client.call('login', {}, on_event=on_event, inputs=inputs, exclusive=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as failure:
+                return {'failure': str(failure)}
+            finally:
+                client.close()
+
+        term.task = asyncio.create_task(sign_in())
+        self.terminals[session_id] = term
+        ready_wait = asyncio.create_task(term.ready.wait())
+        try:
+            await asyncio.wait({ready_wait, term.task}, timeout=24, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready_wait.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ready_wait
+        if not term.link:
+            self.terminals.pop(session_id, None)
+            if not term.task.done():
+                term.task.cancel()
+            client.close()
+            reason = (term.tail or ['the official CLI printed no sign-in link in time'])[-1][:240]
+            raise Problem(503, 'gemini_host_failed', reason)
+        log('vmhost', 'environment %s: WebUI login terminal started' % name)
+        return {'ok': True}
+
+    async def op_terminal_io(self, body):
+        name = self.env(body)
+        session_id = str(body.get('session_id') or '').strip()
+        term = self.terminals.get(session_id)
+        if term is None or term.name != name:
+            return {'data': '', 'closed': True}
+        term.last_io = time.monotonic()
+        raw_input = body.get('input')
+        if isinstance(raw_input, str) and raw_input:
+            cleaned = ANSI_PASTE.sub('', raw_input)
+            if '\x03' in cleaned or '\x04' in cleaned:
+                self.terminals.pop(session_id, None)
+                if term.task and not term.task.done():
+                    term.task.cancel()
+                term.client.close()
+                term.push('\r\nCancelled.\r\n')
+                return {'data': term.pop_chunk(), 'closed': True}
+            for ch in cleaned:
+                if ch in ('\r', '\n'):
+                    line = term.in_buf
+                    term.in_buf = ''
+                    if not line.strip() or term.submitted:
+                        continue
+                    code = extract_oauth_code(line)
+                    if code:
+                        term.submitted = True
+                        term.inputs.put_nowait(code)
+                        term.push('\r\nAuthorization code received. Completing sign-in...\r\n')
+                    else:
+                        term.push('\r\nInvalid authorization code or callback URL. Please paste again:\r\n')
+                elif ch in ('\x7f', '\x08'):
+                    term.in_buf = term.in_buf[:-1]
+                elif ch >= ' ' and len(term.in_buf) < 4096:
+                    term.in_buf += ch
+        if term.task.done():
+            self.terminals.pop(session_id, None)
+            try:
+                result = term.task.result()
+            except (asyncio.CancelledError, Exception) as failure:
+                result = {'failure': str(failure)}
+            if ((result or {}).get('auth') or {}).get('signed_in') is True:
+                await self._finish_signin(name, term.email)
+                term.push('\r\nSign-in completed.\r\n')
+                return {'login_complete': True, 'data': term.pop_chunk(), 'environment': self.view(name)}
+            reason = (term.tail or [str((result or {}).get('failure') or 'the sign-in was not completed')])[-1][:240]
+            with self.lock:
+                self.auth[name] = {'signed_in': False, 'at': time.time(), 'eligibility': None, 'reason': reason}
+            term.push('\r\nSign-in failed: %s\r\n' % reason)
+            return {'data': term.pop_chunk(), 'closed': True}
+        return {'data': term.pop_chunk(), 'closed': False}
+
+    async def op_terminal_stop(self, body):
+        session_id = str(body.get('session_id') or '').strip()
+        term = self.terminals.pop(session_id, None)
+        if term is not None:
+            if term.task and not term.task.done():
+                term.task.cancel()
+            term.client.close()
+        return {'ok': True}
 
     async def op_proxy_bind(self, body):
         name = self.env(body)
@@ -826,6 +1055,10 @@ class Host:
             if answer.get('code') == 'busy':
                 # A turn was still open; the next call in a minute asks again rather than waiting the full spacing.
                 quota['tried'] -= max(0, self.settings['usage_spacing'] - BUSY_RETRY_SECONDS)
+            if usage_auth_expired(answer):
+                self.mark_signed_out(name, answer.get('message'))
+                log('vmhost', 'environment %s: sign-in expired (detected by usage-probe: %s)' % (
+                    name, str(answer.get('message') or '')[:160]))
             with self.lock:
                 self.quotas[name] = quota
         # A query that is not due is not run: the last answer stands, with its true time.
@@ -907,8 +1140,14 @@ class Host:
             if answer.get('ok'):
                 log('vmhost', 'usage of %s read by the background loop%s: %d group(s)' % (
                     name, ' after a turn ran out of quota' if urged else '', len(quota['groups'])))
+            elif usage_auth_expired(answer):
+                if kept and self.logins_done.get(name, 0) <= started:
+                    self.mark_signed_out(name, answer.get('message'))
+                log('vmhost', 'environment %s: sign-in expired (detected by usage: %s)' % (
+                    name, str(answer.get('message') or '')[:160]))
             else:
-                log('vmhost', 'usage of %s: the background loop was not told (%s)' % (name, quota['message'][:120]))
+                reason = str(answer.get('message') or quota.get('message') or '')[:120]
+                log('vmhost', 'usage of %s: the background loop was not told (%s)' % (name, reason))
         except BaseException:
             with self.lock:
                 self.reading.pop(name, None)
@@ -1129,6 +1368,14 @@ class Host:
                 for attempt, login in list(self.logins.items()):
                     if login.task.done():
                         self.logins.pop(attempt, None)
+                now_mono = time.monotonic()
+                for sid, term in list(self.terminals.items()):
+                    stale = now_mono - term.last_io > (60 if term.task and term.task.done() else TERMINAL_IDLE_SECONDS)
+                    if stale:
+                        self.terminals.pop(sid, None)
+                        if term.task and not term.task.done():
+                            term.task.cancel()
+                        term.client.close()
                 with self.lock:
                     for token, (_, expires) in list(self.tokens.items()):
                         if expires < time.time():
