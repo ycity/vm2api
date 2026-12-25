@@ -145,6 +145,27 @@ for line in sys.stdin:
                     'sessionUpdate': 'tool_call', 'toolCallId': 't1', 'title': 'Reading file', 'kind': 'read', 'status': 'pending'}}})
                 pending[session_id] = rid
                 continue
+            if reply.startswith('LEAKED_ONCE '):
+                # Simulates agy 1.5.31 calling leaked `manage_task` on first try (optionally after a thought or
+                # visible text), then succeeding when the gateway retries with the corrective reminder.
+                # Format: `LEAKED_ONCE [THOUGHT|TEXT] <tool> | <final reply>`
+                spec, _, final = reply[len('LEAKED_ONCE '):].partition('|')
+                tokens = spec.strip().split()
+                prefix_mode = tokens[0] if len(tokens) >= 2 and tokens[0] in ('THOUGHT', 'TEXT') else ''
+                tool = tokens[1] if prefix_mode else (tokens[0] if tokens else 'manage_task')
+                if 'Your previous attempt was cancelled' not in text:
+                    if prefix_mode == 'THOUGHT':
+                        update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Initial thought before leaked call.'}})
+                    elif prefix_mode == 'TEXT':
+                        update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Already streamed answer prefix. '}})
+                    update(session_id, {'sessionUpdate': 'tool_call', 'toolCallId': 'tm1', 'title': 'Run ' + tool,
+                                        'kind': 'other', 'name': tool, 'status': 'in_progress', 'args': {'Action': 'list'},
+                                        'rawInput': {'Action': 'list'}})
+                    pending[session_id] = rid
+                    continue
+                if prefix_mode == 'THOUGHT':
+                    update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Retry thought without leaked tool.'}})
+                reply = final.strip()
             if reply.startswith('NATIVECALL'):
                 # Like the official agent when the model asks for a tool as a function call of the agent's
                 # own: `NATIVECALL <tool name> [HOW]`. It reports the call, already `in_progress`, the way

@@ -463,8 +463,13 @@ def _items(request, result):
         items.append({'id': new_id('rs'), 'type': 'reasoning', 'status': 'completed',
                       'summary': [{'type': 'summary_text', 'text': result.thought}]})
     if result.text or not result.tool_calls:
-        items.append({'id': new_id('msg'), 'type': 'message', 'status': 'completed', 'role': 'assistant',
-                      'content': [{'type': 'output_text', 'text': result.text, 'annotations': [], 'logprobs': []}]})
+        msg = {'id': new_id('msg'), 'type': 'message', 'status': 'completed', 'role': 'assistant',
+               'content': [{'type': 'output_text', 'text': result.text, 'annotations': [], 'logprobs': []}]}
+        if result.tool_calls:
+            msg['phase'] = 'commentary'
+        elif STATUS.get(result.stop, 'completed') == 'completed':
+            msg['phase'] = 'final_answer'
+        items.append(msg)
     for call in result.tool_calls:
         items.append(_call_item(request, call))
     return items
@@ -573,7 +578,7 @@ class Stream:
             part['content'] = [{'type': 'output_text', 'text': self.text, 'annotations': []}]
             return data + self._event('response.output_text.delta', item_id=item_id, output_index=index, content_index=0, delta=value)
         if kind == 'tool_calls':
-            data = self._close_reasoning() + self._close_message()
+            data = self._close_reasoning() + self._close_message(phase='commentary')
             for call in value:
                 item = _call_item(self.request, call)
                 self.snapshot['output'].append(item)
@@ -597,13 +602,15 @@ class Stream:
             return data
         return b''
 
-    def _close_message(self):
+    def _close_message(self, phase=None):
         if self.item is None:
             return b''
         index, item_id = self.item
         self.item = None
         part = self.snapshot['output'][index]
         part['status'] = 'completed'
+        if phase:
+            part['phase'] = phase
         if not part['content']:
             part['content'] = [{'type': 'output_text', 'text': self.text, 'annotations': []}]
         return (self._event('response.output_text.done', item_id=item_id, output_index=index, content_index=0, text=self.text)
@@ -611,10 +618,12 @@ class Stream:
                 + self._event('response.output_item.done', output_index=index, item=part))
 
     def end(self, result):
-        data = self._close_reasoning() + self._close_message()
+        status = STATUS.get(result.stop, 'completed')
+        end_phase = 'final_answer' if status == 'completed' else None
+        data = self._close_reasoning() + self._close_message(phase=end_phase)
         if not any(item.get('type') != 'reasoning' for item in self.snapshot['output']):
-            data += self._message() + self._close_message()
-        body = dict(self.snapshot, object='response', created_at=now(), status=STATUS.get(result.stop, 'completed'),
+            data += self._message() + self._close_message(phase=end_phase)
+        body = dict(self.snapshot, object='response', created_at=now(), status=status,
                     model=self.model, parallel_tool_calls=True, usage=_usage(self.request, result))
         return data + self._event('response.completed', response=body)
 

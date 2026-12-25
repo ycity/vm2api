@@ -779,6 +779,89 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     check('a native call with no verdict, then an answer: the answer is returned and nothing is stopped',
           status == 200 and answer_of(raw) == 'The sun is out.'
           and not json.loads(raw)['choices'][0]['message'].get('tool_calls') and cancels() == before, (raw[:300], cancels(), before))
+
+    # ---- leaked runtime built-in tool (`manage_task`): auto-retry once with corrective reminder
+    def run_hits(name):
+        return [hit for hit in hits(name) if hit.get('op') == 'run']
+
+    enabled(beta=False)
+    said('LEAKED_ONCE manage_task | Recovered after manage_task.')
+    before_c = cancels()
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'check background status'}]), timeout=90)
+    time.sleep(0.3)
+    h_after = run_hits('alpha')
+    retry_prompt = h_after[-1]['blocks'][0]['text'] if h_after else ''
+    check('leaked manage_task (non-stream): cancelled and retried once with corrective reminder',
+          status == 200 and answer_of(raw) == 'Recovered after manage_task.'
+          and cancels() == before_c + 1 and len(h_after) == before_h + 2
+          and 'Your previous attempt was cancelled' in retry_prompt and 'manage_task' in retry_prompt,
+          (status, raw[:200], cancels() - before_c, len(h_after) - before_h))
+
+    # Exact production pattern: thoughts already streamed in SSE, THEN leaked `manage_task` fires before any answer text!
+    said('LEAKED_ONCE THOUGHT manage_task | Streamed answer after thought retry.')
+    before_c = cancels()
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'stream thought then manage_task'}], stream=True), timeout=90)
+    time.sleep(0.3)
+    evts = frames(raw)
+    r_text = ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in evts if e.get('choices'))
+    c_text = ''.join(e['choices'][0]['delta'].get('content', '') for e in evts if e.get('choices'))
+    errs = [e.get('error') for e in evts if e.get('error')]
+    check('leaked manage_task (stream after thought): recovers cleanly in-stream without error',
+          status == 200 and not errs and c_text == 'Streamed answer after thought retry.'
+          and 'Initial thought before leaked call.' in r_text and 'Retry thought without leaked tool.' in r_text
+          and '\n\n' in r_text and cancels() == before_c + 1 and len(run_hits('alpha')) == before_h + 2,
+          (status, errs, c_text, r_text, cancels() - before_c, len(run_hits('alpha')) - before_h))
+
+    # Once visible answer text has already streamed live, do NOT retry (would duplicate/corrupt output).
+    said('LEAKED_ONCE TEXT manage_task | Should never appear.')
+    before_c = cancels()
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'stream text then manage_task'}], stream=True), timeout=90)
+    time.sleep(0.3)
+    evts = frames(raw)
+    errs = [e['error']['type'] for e in evts if e.get('error')]
+    check('leaked manage_task (stream after answer text): does NOT retry once answer text is shown',
+          status == 200 and errs == ['agent_tool_use'] and cancels() == before_c + 1 and len(run_hits('alpha')) == before_h + 1,
+          (errs, cancels() - before_c, len(run_hits('alpha')) - before_h))
+
+    # Retry cap: if both attempt 1 and attempt 2 call `manage_task`, stop after 1 retry and return 502.
+    said('NATIVECALL manage_task')
+    before_c = cancels()
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'stubborn manage_task'}]), timeout=90)
+    time.sleep(0.3)
+    check('leaked manage_task (persistent): caps at 1 retry and returns 502 agent_tool_use',
+          status == 502 and json.loads(raw)['error']['type'] == 'agent_tool_use'
+          and cancels() == before_c + 2 and len(run_hits('alpha')) == before_h + 2,
+          (status, raw[:200], cancels() - before_c, len(run_hits('alpha')) - before_h))
+
+    # ---- commentary text before <tool_calls> across Responses (phase=commentary) and Chat Completions
+    said('Checking repository status first.<tool_calls>[{"name":"exec_command","arguments":{"cmd":"git status"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Check git status'}]}],
+    }, timeout=90)
+    evts = frames(raw)
+    msg_dones = [e for e in evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    fc_dones = [e for e in evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    comp = [e for e in evts if e.get('type') == 'response.completed']
+    check('commentary before tool_calls (responses stream): message tagged phase=commentary alongside function_call',
+          status == 200 and len(msg_dones) == 1 and msg_dones[0]['item'].get('phase') == 'commentary'
+          and msg_dones[0]['item']['content'][0]['text'] == 'Checking repository status first.'
+          and len(fc_dones) == 1 and fc_dones[0]['item']['name'] == 'exec_command'
+          and len(comp) == 1 and comp[0]['response']['output'][0].get('phase') == 'commentary',
+          (status, msg_dones, fc_dones))
+    status, raw = call(port, 'POST', '/v1/chat/completions', chat([{'role': 'user', 'content': 'Check git status'}], tools=shell), timeout=90)
+    body = json.loads(raw) if status == 200 else {}
+    msg = (body.get('choices') or [{}])[0].get('message') or {}
+    check('commentary before tool_calls (chat completions): preserves both content and tool_calls',
+          status == 200 and msg.get('content') == 'Checking repository status first.'
+          and len(msg.get('tool_calls') or []) == 1 and msg['tool_calls'][0]['function']['name'] == 'exec_command',
+          body)
+    enabled()
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
 

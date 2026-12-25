@@ -424,9 +424,9 @@ def test_parsing():
           and 'Claude Code' not in under_cap['system_append']
           and 'OpenCode' not in under_cap['system_append'], (under_cap['text'][:200], under_cap['system_append'][:200]))
 
-    over_cap = emulate.render(harness_req, appendix=True, prompt_limit=360)
+    over_cap = emulate.render(harness_req, appendix=True, prompt_limit=460)
     check('emulate harness overflow: over prompt_limit, system_context and prior messages overflow in order and are shielded',
-          len(over_cap['text'].encode('utf-8')) <= 360
+          len(over_cap['text'].encode('utf-8')) <= 460
           and 'You are [Codex], an agent based on GPT-6.' in over_cap['system_append']
           and 'You are [Claude Code]' in over_cap['system_append']
           and 'You are [OpenCode]' in over_cap['system_append']
@@ -757,6 +757,52 @@ def test_native_call():
     check('native call: other wordings of the same verdict are known, a failed tool is not one',
           gateway.UNKNOWN_TOOL.search('tool foo is not registered') is not None
           and gateway.UNKNOWN_TOOL.search('Command failed with exit code 1: file not found') is None)
+    check('leaked builtin: native_tool_name extracts from name or Run title',
+          gateway.native_tool_name({'name': 'manage_task', 'title': 'Something'}) == 'manage_task'
+          and gateway.native_tool_name({'title': 'Run manage_task'}) == 'manage_task'
+          and 'manage_task' in gateway.LEAKED_BUILTIN_TOOLS)
+    from agw import emulate
+    check('emulate: RULES and TOOL_REMINDER explicitly forbid manage_task',
+          'manage_task' in emulate.RULES and 'manage_task' in emulate.TOOL_REMINDER)
+    rem = emulate.native_tool_retry_reminder('manage_task')
+    req_rem = {'system_messages': [], 'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 'hello'}]}], 'tools': []}
+    rendered_plain = emulate.render(req_rem, appendix=False, extra_reminder=rem)
+    rendered_app = emulate.render(req_rem, appendix=True, prompt_limit=1000, extra_reminder=rem)
+    check('emulate: retry reminder is included in both plain and appendix renders',
+          rem in rendered_plain['text'] and rem in rendered_app['text'] and 'manage_task' in rem, (rendered_plain['text'][-120:], rendered_app['text'][-120:]))
+
+    from agw.api import Reply
+    from agw.protocols import openai_responses as oai_resp
+    # Responses phase tagging: commentary before tool_calls, final_answer when ending completed without tool_calls.
+    r_comm = Reply()
+    r_comm.text = 'Checking files now.'
+    r_comm.tool_calls = [{'id': 'call_1', 'name': 'exec_command', 'arguments': '{"cmd":"ls"}'}]
+    r_comm.stop = 'tool_use'
+    base_resp_req = {'messages': [], 'tool_kinds': {}, 'tool_namespaces': {}}
+    non_stream_comm = oai_resp.reply(r_comm, base_resp_req, 'm1', {})
+    check('responses phase: non-stream message before tool_call is tagged commentary',
+          non_stream_comm['output'][0].get('phase') == 'commentary' and non_stream_comm['output'][1]['type'] == 'function_call',
+          non_stream_comm['output'])
+    r_final = Reply()
+    r_final.text = 'All done.'
+    r_final.stop = 'end_turn'
+    non_stream_final = oai_resp.reply(r_final, base_resp_req, 'm1', {})
+    check('responses phase: non-stream completed final message is tagged final_answer',
+          non_stream_final['output'][0].get('phase') == 'final_answer', non_stream_final['output'])
+    st_comm = oai_resp.Stream(base_resp_req, 'm1', {})
+    raw_comm = st_comm.start() + st_comm.event('text', 'Checking files now.') + st_comm.event('tool_calls', r_comm.tool_calls) + st_comm.end(r_comm)
+    ev_comm = [json.loads(line[6:]) for block in raw_comm.decode().split('\n\n') for line in block.splitlines() if line.startswith('data: ')]
+    done_comm = [e for e in ev_comm if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    comp_comm = [e for e in ev_comm if e.get('type') == 'response.completed'][0]
+    check('responses phase: stream tags commentary on output_item.done and response.completed',
+          len(done_comm) == 1 and done_comm[0]['item'].get('phase') == 'commentary'
+          and comp_comm['response']['output'][0].get('phase') == 'commentary', done_comm)
+    st_final = oai_resp.Stream(base_resp_req, 'm1', {})
+    raw_final = st_final.start() + st_final.event('text', 'All done.') + st_final.end(r_final)
+    ev_final = [json.loads(line[6:]) for block in raw_final.decode().split('\n\n') for line in block.splitlines() if line.startswith('data: ')]
+    done_final = [e for e in ev_final if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    check('responses phase: stream tags final_answer on completed message',
+          len(done_final) == 1 and done_final[0]['item'].get('phase') == 'final_answer', done_final)
 
 
 async def main():

@@ -67,7 +67,7 @@ disallowedTools:
 excludeDefaultComponents: true
 ---
 
-Follow the system and conversation instructions provided in each session accurately and directly.
+Follow the system and conversation instructions provided in each session accurately and directly. Never invoke `manage_task` or any other built-in agent tool: this endpoint has no background tasks and calling any built-in tool immediately fails the request.
 """
 USAGE_MIN_VERSION = (1, 5, 22)    # the first release with `agy usage`, the command T3 Code runs
 # The CLI's quota command keeps what it writes under these names of the profile's data directory: one

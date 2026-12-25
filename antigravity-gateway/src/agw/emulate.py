@@ -15,9 +15,22 @@ ROLE_OPEN, ROLE_CLOSE = '<message role="', '">'
 MESSAGE_CLOSE = '</message>'
 OVERFLOW_TRIGGER = 'Answer the last message in <conversation> in the system instructions above.'
 TOOL_REMINDER = (
-    '<gateway_reminder>If a tool from <tools> is needed, reply ONLY with a plain-text '
-    '<tool_calls>[...]</tool_calls> JSON block and nothing else. Never invoke any built-in agent tool.</gateway_reminder>'
+    '<gateway_reminder>If a tool from <tools> is needed, output a plain-text '
+    '<tool_calls>[...]</tool_calls> JSON block (you may write brief user-facing progress text '
+    'before <tool_calls> if the conversation instructions ask for it, and nothing after </tool_calls>). '
+    'Never invoke manage_task or any built-in agent tool.</gateway_reminder>'
 )
+
+
+def native_tool_retry_reminder(tool_name):
+    """Corrective reminder appended when retrying after a leaked runtime built-in tool call."""
+    return (
+        '<gateway_reminder>Your previous attempt was cancelled because you called the forbidden built-in '
+        'tool %r. There are NO background tasks in this environment — NEVER invoke %r or any other '
+        'built-in agent tool. Answer the last message directly in plain text, or if a tool from <tools> '
+        'is needed, output a plain-text <tool_calls>[...]</tool_calls> JSON block (nothing after </tool_calls>).</gateway_reminder>'
+        % (tool_name, tool_name)
+    )
 # Google's upstream cloudcode-pa backend rejects `systemInstruction` containing third-party coding CLI
 # identity headers with a misleading HTTP 429 RESOURCE_EXHAUSTED (which `agy` retries past the 90s
 # timeout -> 504), and strips invisible/zero-width characters before matching (Magpie codeassist.go).
@@ -54,13 +67,13 @@ How to answer
 - Answer the LAST message of the conversation; the earlier messages are context.
 - Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
 - Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
-- NEVER invoke any native/built-in agent tool (such as search_web, run_command, read_file, write_file, edit_file, invoke_subagent, etc.) — calling any built-in tool immediately aborts and fails this request.
+- NEVER invoke any native/built-in agent tool (such as manage_task, search_web, run_command, read_file, write_file, edit_file, invoke_subagent, etc.) — there are NO background tasks in this environment, and calling any built-in tool immediately aborts and fails this request.
 - The <tools> section lists the ONLY functions available for this conversation (such as web.run, exec_command, apply_patch, or MCP tools). Whenever the last message needs an action or web lookup covered by a listed tool, output a plain-text <tool_calls> XML block; never invoke a built-in tool and never invent tool results.
-- A listed tool is requested ONLY by writing that plain-text block, nothing else: not as JSON outside the block, not inside a code block, not in any other form. Anything else never reaches the application and fails the request.
+- A listed tool is requested ONLY by writing that plain-text <tool_calls> block (not as JSON outside the block, not inside a code block, not as a native tool call). Anything else never reaches the application and fails the request.
 
 When to call a tool
 - Ask for a tool when the last message needs something a listed tool does and the information is not already in the conversation.
-- Then reply with exactly one plain-text block and nothing else (do NOT make a native tool call):
+- If the conversation instructions ask for a brief user-facing progress update before acting, you may write a short plain-text sentence immediately before <tool_calls>. Otherwise write just the block. Write NOTHING after </tool_calls>, and do NOT make a native tool call:
 <tool_calls>[{"name": "<tool name>", "arguments": {<arguments matching the tool's schema>}}]</tool_calls>
 - Use several entries for several calls, in the order they should run.
 - Never ask for a tool when <tool_choice> is none.
@@ -114,6 +127,11 @@ def _tool_reminder(request):
     return TOOL_REMINDER
 
 
+def _turn_reminders(request, extra_reminder=''):
+    parts = [part for part in (_tool_reminder(request), extra_reminder or '') if part]
+    return '\n'.join(parts)
+
+
 def _format_message(message, attach_images=False):
     role = message.get('role')
     parts = message.get('content') or []
@@ -135,7 +153,7 @@ def _format_message(message, attach_images=False):
     return '%s%s"%s>\n%s\n%s\n' % (ROLE_OPEN, role, name, body, MESSAGE_CLOSE), images
 
 
-def transcript(request):
+def transcript(request, extra_reminder=''):
     """The conversation as the agent reads it: tools, then every message in order."""
     pieces = []
     tools = request.get('tools') or []
@@ -153,7 +171,7 @@ def transcript(request):
             pieces.append(formatted)
             images.extend(attached)
     pieces.append('</conversation>')
-    reminder = _tool_reminder(request)
+    reminder = _turn_reminders(request, extra_reminder)
     if reminder:
         pieces.append(reminder)
     return '\n'.join(pieces), images
@@ -177,7 +195,7 @@ def _shield_system_append(text):
     return _SYS_HARNESS_IDENTITY.sub(r'\1[\2]', text)
 
 
-def render(request, appendix=False, prompt_limit=None):
+def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
     """One ACP prompt for the request.
 
     Without `appendix`, everything travels in `session/prompt` (bounded by the CLI's prompt byte limit).
@@ -187,7 +205,7 @@ def render(request, appendix=False, prompt_limit=None):
     byte-for-byte untouched). Only when `session/prompt` would exceed `prompt_limit` do `<system_context>`
     and then the oldest messages overflow into `systemPrompt.append` in strict chronological order."""
     if not appendix:
-        text, images = transcript(request)
+        text, images = transcript(request, extra_reminder=extra_reminder)
         return {'text': _shield_prompt_text(RULES + '\n' + text), 'images': images, 'system_append': None, 'require_system_append': False}
 
     sys_pieces = [RULES.rstrip()]
@@ -204,7 +222,7 @@ def render(request, appendix=False, prompt_limit=None):
     messages = request.get('messages') or []
     last_user = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=-1)
     choice_line = _tool_choice_tag(request)
-    reminder = _tool_reminder(request)
+    reminder = _turn_reminders(request, extra_reminder)
     suffix = ('\n' + reminder) if reminder else ''
 
     def format_turn(start, include_sys):

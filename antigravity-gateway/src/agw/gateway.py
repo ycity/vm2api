@@ -22,7 +22,7 @@ from . import VERSION, acp, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
 from .emulate import (ReplyParser, assistant_message, config_fingerprint, message_fingerprint,
-                      render, render_delta)
+                      native_tool_retry_reminder, render, render_delta)
 
 CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
 # The official CLI (1.5.28) silently truncates any single `session/prompt` user input past 191,588 bytes.
@@ -71,6 +71,11 @@ FAILOVER = ('environment_needs_login', 'quota_exhausted', 'environment_failed', 
 NATIVE_TITLE = re.compile(r'^Run\s+(\S+)\s*$')
 UNKNOWN_TOOL = re.compile(r'unknown tool|invalid tool call|no such tool|unrecogni[sz]ed tool|tool (?:\S+ )?(?:is )?not (?:defined|registered|supported|available)', re.I)
 NATIVE_WAIT = 3.0     # seconds a call to a caller's tool may go without a verdict before it is taken as things stand
+# Official agy 1.5.31 still injects `manage_task` into the model's function schema even under
+# `--agent gateway --include-default-customizations=false` with `tools: []` and `disallowedTools`.
+# When invoked before any visible answer text/tool call is streamed, cancel and retry once on a
+# fresh session with an explicit corrective reminder.
+LEAKED_BUILTIN_TOOLS = frozenset({'manage_task'})
 
 
 class NativeCall(Exception):
@@ -81,6 +86,27 @@ class NativeCall(Exception):
     def __init__(self, name, arguments, call_id=''):
         super().__init__(name)
         self.name, self.arguments, self.call_id = name, arguments, call_id
+
+
+class LeakedToolRetry(Exception):
+    """The model invoked a leaked runtime built-in tool (such as `manage_task`) before any visible
+    answer text or tool call was streamed; cancel the turn and retry once in a fresh session."""
+
+    def __init__(self, tool_name, problem):
+        super().__init__(tool_name)
+        self.tool_name, self.problem = tool_name, problem
+
+
+def native_tool_name(update, entry=None):
+    """Identify the tool name from a native ACP `tool_call` / `tool_call_update` payload."""
+    update = update or {}
+    entry = entry or {}
+    name = str(update.get('name') or entry.get('name') or '').strip()
+    if name:
+        return name
+    title = str(update.get('title') or entry.get('title') or '')
+    found = NATIVE_TITLE.match(title)
+    return found.group(1) if found else ''
 
 
 def auth_expired_reply_state(buf):
@@ -592,9 +618,11 @@ class Gateway:
         active_run_id = [None]
         active_parser = [None]
         shown = [False]
+        answer_shown = [False]
+        streamed_thought = ['']
         names = {str(tool.get('name') or '') for tool in request.get('tools') or []}
 
-        async def execute(run_id, params):
+        async def execute(run_id, params, allow_leaked_retry=False):
             active_run_id[0] = run_id
             parser, reply = ReplyParser(), Reply()
             active_parser[0] = parser
@@ -616,6 +644,15 @@ class Gateway:
             def shape(item):
                 if live and item[0] in ('thought', 'text', 'tool_calls'):
                     shown[0] = True
+                if live and item[0] in ('text', 'tool_calls'):
+                    answer_shown[0] = True
+                if live and item[0] == 'thought':
+                    if (streamed_thought[0] and not reply.thought
+                            and not streamed_thought[0].endswith('\n\n') and not item[1].startswith('\n')):
+                        sep = '\n' if streamed_thought[0].endswith('\n') else '\n\n'
+                        emit('thought', sep)
+                        streamed_thought[0] += sep
+                    streamed_thought[0] += item[1]
                 if item[0] == 'unparsed':
                     had_unparsed[0] = True
                 if item[0] == 'tool_calls':
@@ -686,8 +723,12 @@ class Gateway:
                     env.name, case or 'call', acp.scrub(str(update.get('name') or ''), 60), sorted(update.keys()),
                     update.get('status'), type(update.get('rawInput')).__name__ if update.get('rawInput') is not None else None,
                     type(update.get('rawOutput')).__name__ if update.get('rawOutput') is not None else None, said))
-                raise ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
-                               'agent_tool_use')
+                problem = ApiError(502, 'the environment started using its own tools instead of answering; the request was cancelled',
+                                   'agent_tool_use')
+                tool_name = native_tool_name(update, entry)
+                if allow_leaked_retry and tool_name in LEAKED_BUILTIN_TOOLS and (not live or not answer_shown[0]):
+                    raise LeakedToolRetry(tool_name, problem)
+                raise problem
 
             def take(verdict, case, how):
                 """A call to one of the caller's tools that the agent does not have: the caller gets it."""
@@ -724,6 +765,10 @@ class Gateway:
                     if task.done() and not task.cancelled() and task.exception() is not None:
                         raise task.exception()
                 outcome = running.result()
+            except LeakedToolRetry:
+                await asyncio.shield(self._cancel(env, run_id))
+                active_run_id[0] = None
+                raise
             except NativeCall as taken:
                 # The agent is still on a tool it does not have; the caller has the call now, so the turn
                 # is stopped. Its session is closed by the environment and cannot be continued.
@@ -760,6 +805,8 @@ class Gateway:
             reason = stop.get('stopReason') or 'end_turn'
             reply.stop = ('tool_use' if reply.tool_calls else
                           reason if reason in ('max_tokens', 'cancelled', 'refusal') else 'end_turn')
+            if live and len(streamed_thought[0]) > len(reply.thought):
+                reply.thought = streamed_thought[0]
             return reply, outcome, had_unparsed[0]
 
         try:
@@ -770,6 +817,7 @@ class Gateway:
             skey = conversation_session_key(request, cfg_hash, msg_hashes)
             stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey)
             close_sid = None
+            retry_tool = None
 
             try:
                 # 1) Try reusing an open ACP session when the conversation is an exact append-only continuation.
@@ -797,7 +845,15 @@ class Gateway:
                             if thought:
                                 warm_params['thought'] = thought
                             try:
-                                reply, outcome, had_unparsed = await execute(warm_params['run_id'], warm_params)
+                                reply, outcome, had_unparsed = await execute(
+                                    warm_params['run_id'], warm_params, allow_leaked_retry=True)
+                            except LeakedToolRetry as retry:
+                                if env.sessions.get(skey) is cached:
+                                    env.sessions.pop(skey, None)
+                                cached['in_use'] = False
+                                retry_tool = retry.tool_name
+                                log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
+                                    env.name, retry_tool, bool(streamed_thought[0])))
                             except rpc.RpcError as failure:
                                 if env.sessions.get(skey) is cached:
                                     env.sessions.pop(skey, None)
@@ -827,10 +883,13 @@ class Gateway:
                         close_sid = cached['session_id']
                         env.sessions.pop(skey, None)
 
-                # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, or non-appendix agent).
+                # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, leaked-tool retry, or non-appendix agent).
                 use_appendix = bool(knowledge['appendix'])
-                for attempt in (1, 2):
-                    prompt = render(request, appendix=use_appendix, prompt_limit=settings['prompt_limit'])
+                appendix_retried = False
+                while True:
+                    extra_reminder = native_tool_retry_reminder(retry_tool) if retry_tool else ''
+                    prompt = render(request, appendix=use_appendix, prompt_limit=settings['prompt_limit'],
+                                    extra_reminder=extra_reminder)
                     prompt_bytes = len(prompt['text'].encode('utf-8'))
                     total_bytes = prompt_bytes + len((prompt['system_append'] or '').encode('utf-8'))
                     if prompt_bytes > settings['prompt_limit']:
@@ -861,9 +920,16 @@ class Gateway:
                     if thought:
                         cold_params['thought'] = thought
                     try:
-                        reply, outcome, had_unparsed = await execute(cold_params['run_id'], cold_params)
+                        reply, outcome, had_unparsed = await execute(
+                            cold_params['run_id'], cold_params, allow_leaked_retry=(retry_tool is None))
+                    except LeakedToolRetry as retry:
+                        retry_tool = retry.tool_name
+                        log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
+                            env.name, retry_tool, bool(streamed_thought[0])))
+                        continue
                     except rpc.RpcError as failure:
-                        if failure.code == 'appendix-refused' and attempt == 1 and use_appendix and not shown[0]:
+                        if failure.code == 'appendix-refused' and not appendix_retried and use_appendix and not shown[0]:
+                            appendix_retried = True
                             knowledge['appendix'] = False
                             use_appendix = False
                             continue
