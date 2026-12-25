@@ -38,7 +38,13 @@ DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queu
             'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
             'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
             'disable_built_in_tools': True}
-EFFORTS = {'low': 'low', 'medium': 'medium', 'high': 'high'}
+EFFORTS = {
+    'minimal': 'minimal', 'min': 'minimal', 'none': 'minimal', 'off': 'minimal',
+    'low': 'low',
+    'medium': 'medium', 'med': 'medium',
+    'high': 'high',
+    'xhigh': 'xhigh', 'extra_high': 'xhigh', 'extra-high': 'xhigh', 'max': 'xhigh', 'ultra': 'xhigh',
+}
 THOUGHT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh']
 COMBINED = re.compile(r'^(?P<base>.+)-(?P<effort>minimal|low|medium|high|xhigh)$')
 REFUSALS = {'bad-request': (400, 'invalid_request_error'), 'bad-model': (404, 'model_not_found')}
@@ -536,12 +542,13 @@ class Gateway:
         if knowledge['models'] and model not in knowledge['models']:
             raise ApiError(404, 'model %r is not offered; see /v1/models' % asked, 'model_not_found')
         wanted = str(alias.get('effort') or request.get('effort') or level or self.config.get('default_effort') or 'medium').lower()
-        thought = (self.config.get('effort') or EFFORTS).get(wanted)
+        efforts = {**EFFORTS, **(self.config.get('effort') or {})}
+        thought = efforts.get(wanted)
         # Levels the model itself offers when the agent says so, else the agent's list for all models.
         offered = (knowledge['levels'].get(model) or []) if knowledge['levels'] else knowledge['thoughts']
         if offered and thought not in offered:
             rank = lambda value: THOUGHT_ORDER.index(value) if value in THOUGHT_ORDER else len(THOUGHT_ORDER)  # noqa: E731
-            wanted_rank = rank(wanted)
+            wanted_rank = rank(thought or wanted)
             thought = min(offered, key=lambda value: abs(rank(value) - wanted_rank))
         return (model or None), (thought if offered else None)
 
@@ -815,7 +822,8 @@ class Gateway:
             cfg_hash = config_fingerprint(request, model)
             msg_hashes = [message_fingerprint(message) for message in request['messages']]
             skey = conversation_session_key(request, cfg_hash, msg_hashes)
-            stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey)
+            ephemeral = bool(request.get('ephemeral'))
+            stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey and not ephemeral)
             close_sid = None
             retry_tool = None
 
@@ -898,7 +906,7 @@ class Gateway:
                     if total_bytes > settings['context_limit']:
                         raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
                                            'shorten or compact the history' % (total_bytes, settings['context_limit']), 'context_too_long')
-                    keep = bool(use_appendix and settings.get('session_reuse', True) and skey)
+                    keep = bool(use_appendix and settings.get('session_reuse', True) and skey and not ephemeral)
                     cold_params = {
                         'blocks': [{'type': 'text', 'text': prompt['text']}, *prompt['images']],
                         'run_id': new_id('run'),

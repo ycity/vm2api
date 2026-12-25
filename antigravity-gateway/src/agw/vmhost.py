@@ -1479,8 +1479,9 @@ class HostCalls:
             if name is None:
                 return self._refuse(404, 'gemini_environment_not_found', 'no environment has the id %s' % body.get('id'))
             self.host.note(name, body)
+            ephemeral = bool(body.get('compact') or body.get('ephemeral'))
             return self._turn(name, {'request_id': body.get('request_id'), 'stream': True, 'body': body['body']},
-                             body.get('wire_protocol'))
+                             body.get('wire_protocol'), ephemeral=ephemeral)
         try:
             payload = asyncio.run_coroutine_threadsafe(self.host.handle(operation, body), self.host.loop).result(290)
         except futures.TimeoutError:
@@ -1510,7 +1511,7 @@ class HostCalls:
             return self._refuse(400, 'invalid_envelope', 'request_id is missing')
         if action == 'cancel':
             return self._send(*self._json(200, {'ok': True, 'cancelled': host.cancel(envelope['request_id'])}))
-        if action != 'messages' or self.headers.get('X-Craggemini-Compact'):
+        if action not in ('messages', 'responses/compact'):
             return self._refuse(400, 'gemini_unsupported_turn', 'only whole turns are served here')
         if not isinstance(envelope.get('body'), dict):
             return self._refuse(400, 'invalid_envelope', 'body is missing')
@@ -1519,9 +1520,13 @@ class HostCalls:
         if not wire:
             wire = next((name for name, key in (('openai-responses', 'input'), ('gemini', 'contents')) if key in body),
                         'anthropic' if 'system' in body or 'max_tokens' in body else 'openai-chat')
-        self._turn(name, envelope, wire)
+        compact = (action == 'responses/compact'
+                   or str(self.headers.get('X-Craggemini-Compact') or '').strip().lower() in ('1', 'true'))
+        ephemeral = (compact
+                     or str(self.headers.get('X-Craggemini-Session-Ephemeral') or '').strip().lower() in ('1', 'true'))
+        self._turn(name, envelope, wire, ephemeral=ephemeral)
 
-    def _turn(self, name, envelope, wire):
+    def _turn(self, name, envelope, wire, ephemeral=False):
         wire = str(wire or '').strip().lower()
         module, body = WIRE_MODULE.get(wire), envelope.get('body')
         if module is None or not isinstance(body, dict) or WIRE_KEYS.get(wire) not in body:
@@ -1542,6 +1547,8 @@ class HostCalls:
             return self._refuse(*told(problem), wording(problem))
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as problem:
             return self._refuse(400, 'invalid_request', 'malformed request: %s' % problem)
+        if ephemeral:
+            request['ephemeral'] = True
         self.pinned, self.turn = name, (name, envelope.get('request_id') or '', request.get('model') or '')
         self._relay(module.Stream(request, request.get('model') or '', options), request)
 

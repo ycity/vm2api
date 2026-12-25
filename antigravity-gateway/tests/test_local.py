@@ -804,6 +804,58 @@ def test_native_call():
     check('responses phase: stream tags final_answer on completed message',
           len(done_final) == 1 and done_final[0]['item'].get('phase') == 'final_answer', done_final)
 
+    from agw.protocols import gemini as gemini_proto
+    # Gemini thinkingConfig effort mapping: minimal/low/medium/high/xhigh, THINKING_LEVEL_*, snake_case & thinkingBudget.
+    def _gparse(tc, snake=False):
+        gc_key = 'generation_config' if snake else 'generationConfig'
+        tc_key = 'thinking_config' if snake else 'thinkingConfig'
+        req, opts = gemini_proto.parse(
+            {'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}], gc_key: {tc_key: tc}},
+            {'mode': 'stream', 'model': 'gemini-4-neon'},
+            {'alt': ['sse']},
+        )
+        return req['effort'], opts['include_thoughts']
+
+    check('gemini thinkingLevel: minimal/low/medium/high/xhigh and THINKING_LEVEL_* prefix',
+          _gparse({'thinkingLevel': 'minimal'}) == ('minimal', True)
+          and _gparse({'thinkingLevel': 'THINKING_LEVEL_MINIMAL'}) == ('minimal', True)
+          and _gparse({'thinkingLevel': 'low'}) == ('low', True)
+          and _gparse({'thinkingLevel': 'medium'}) == ('medium', True)
+          and _gparse({'thinkingLevel': 'high'}) == ('high', True)
+          and _gparse({'thinkingLevel': 'xhigh'}) == ('xhigh', True)
+          and _gparse({'thinkingLevel': 'THINKING_LEVEL_XHIGH'}) == ('xhigh', True)
+          and _gparse({'thinkingLevel': 'extra_high'}) == ('xhigh', True)
+          and _gparse({'thinkingLevel': 'none', 'includeThoughts': False}) == ('minimal', False)
+          and _gparse({'thinking_level': 'xhigh', 'include_thoughts': False}, snake=True) == ('xhigh', False))
+    check('gemini thinkingBudget: maps 0/1024/4096/8192/24576/32768 and ignores -1 auto',
+          _gparse({'thinkingBudget': 0})[0] == 'minimal'
+          and _gparse({'thinkingBudget': 1024})[0] == 'minimal'
+          and _gparse({'thinkingBudget': 4096})[0] == 'low'
+          and _gparse({'thinkingBudget': 8192})[0] == 'medium'
+          and _gparse({'thinkingBudget': 16384})[0] == 'high'
+          and _gparse({'thinkingBudget': 32768})[0] == 'xhigh'
+          and _gparse({'thinkingBudget': -1})[0] is None)
+
+    class _DummyGw:
+        config = {'models': {}, 'effort': {}}
+    _resolve = gateway.Gateway.resolve
+    know = {
+        'models': {'gemini-4-neon': {}, 'gemini-4-carbon': {}, 'gemini-helium': {}},
+        'levels': {
+            'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+            'gemini-4-carbon': ['low', 'medium', 'high'],
+            'gemini-helium': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+        },
+        'thoughts': ['low', 'medium', 'high'],
+    }
+    check('gateway resolve: preserves minimal and xhigh and snaps aliases cleanly to offered levels',
+          _resolve(_DummyGw(), {'model': 'gemini-4-neon', 'effort': 'xhigh'}, know) == ('gemini-4-neon', 'xhigh')
+          and _resolve(_DummyGw(), {'model': 'gemini-4-neon', 'effort': 'minimal'}, know) == ('gemini-4-neon', 'low')
+          and _resolve(_DummyGw(), {'model': 'gemini-4-carbon', 'effort': 'xhigh'}, know) == ('gemini-4-carbon', 'high')
+          and _resolve(_DummyGw(), {'model': 'gemini-4-carbon', 'effort': 'none'}, know) == ('gemini-4-carbon', 'low')
+          and _resolve(_DummyGw(), {'model': 'gemini-helium', 'effort': 'minimal'}, know) == ('gemini-helium', 'minimal')
+          and _resolve(_DummyGw(), {'model': 'gemini-helium', 'effort': 'max'}, know) == ('gemini-helium', 'xhigh'))
+
 
 async def main():
     await test_plain()

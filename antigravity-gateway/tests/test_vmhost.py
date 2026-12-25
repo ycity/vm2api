@@ -591,9 +591,41 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, kind, raw = ask('POST', found['message_path'], {'stream': True, 'body': message}, control,
                             headers={'X-Kin-Internal-Token': found['token'], 'X-Craggemini-Wire-Protocol': 'anthropic'})
     check('a turn without a request id is refused', status == 400, raw[:200])
-    status, kind, raw = ask('POST', '/internal/%s/responses/compact' % alpha, {'request_id': 'x', 'stream': True, 'body': {}}, control,
+    status, kind, raw = ask('POST', '/internal/%s/images/generate' % alpha, {'request_id': 'x', 'stream': True, 'body': {}}, control,
                             headers={'X-Kin-Internal-Token': found['token']})
-    check('only whole turns are served', status == 400, raw[:200])
+    check('non-turn internal endpoints (images) are still refused', status == 400 and json.loads(raw).get('code') == 'gemini_unsupported_turn', raw[:200])
+    # vm2api v2.0.237 sets X-Craggemini-Compact: 1 + X-Craggemini-Session-Ephemeral: 1 on compaction turns
+    # (both on /messages for checkpoint compaction and on /responses/compact). Both must be served cleanly.
+    compact_body = {
+        'model': 'ag-fake-pro',
+        'contents': [{'role': 'user', 'parts': [{'text': 'You are performing a CONTEXT CHECKPOINT COMPACTION. Summarize.'}]}],
+    }
+    status, kind, raw = ask('POST', '/internal/v1/accounts/%s/messages' % alpha,
+                            {'request_id': 'req_compact_msg', 'stream': True, 'body': compact_body},
+                            pool_sock,
+                            headers={'X-Kin-Internal-Token': pool_manifest['internal_token'],
+                                     'X-Craggemini-Wire-Protocol': 'gemini',
+                                     'X-Craggemini-Compact': '1',
+                                     'X-Craggemini-Session-Ephemeral': '1',
+                                     'Host': 'localhost'})
+    compact_frames = json_events(raw)
+    check('compact turn on /messages with X-Craggemini-Compact: 1 is served cleanly',
+          status == 200 and kind.startswith('text/event-stream')
+          and ''.join(p.get('text') or '' for f in compact_frames[:-1] for p in f['candidates'][0]['content']['parts']) == 'Hello from alpha.'
+          and compact_frames[-1]['candidates'][0]['finishReason'] == 'STOP', (status, raw[:300]))
+    status, kind, raw = ask('POST', '/internal/v1/accounts/%s/responses/compact' % alpha,
+                            {'request_id': 'req_compact_ep', 'stream': True, 'body': compact_body},
+                            pool_sock,
+                            headers={'X-Kin-Internal-Token': pool_manifest['internal_token'],
+                                     'X-Craggemini-Wire-Protocol': 'gemini',
+                                     'X-Craggemini-Compact': '1',
+                                     'X-Craggemini-Session-Ephemeral': '1',
+                                     'Host': 'localhost'})
+    compact_ep_frames = json_events(raw)
+    check('compact turn on /responses/compact is served cleanly',
+          status == 200 and kind.startswith('text/event-stream')
+          and ''.join(p.get('text') or '' for f in compact_ep_frames[:-1] for p in f['candidates'][0]['content']['parts']) == 'Hello from alpha.'
+          and compact_ep_frames[-1]['candidates'][0]['finishReason'] == 'STOP', (status, raw[:300]))
 
     # A caller that asked for a whole answer still gets the stream the control plane wants.
     status, kind, raw = turn(found, 'anthropic', {'model': 'ag-fake-pro', 'max_tokens': 64, 'stream': False, 'messages': message})

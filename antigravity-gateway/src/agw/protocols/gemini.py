@@ -96,17 +96,40 @@ def parse(body, params, query):
         raise ApiError(400, 'unsupported functionCallingConfig mode', param='toolConfig')
     if calling.get('name'):
         choice = {'name': calling['name']}
-    generation = body.get('generationConfig') or {}
-    thinking = generation.get('thinkingConfig') or {}
-    effort = {'LOW': 'low', 'MEDIUM': 'medium', 'HIGH': 'high'}.get(str(thinking.get('thinkingLevel') or '').upper())
-    if effort is None and thinking.get('thinkingBudget') is not None:
-        budget = thinking['thinkingBudget']
-        effort = 'low' if budget <= 2048 else 'medium' if budget <= 8192 else 'high'
+    generation = body.get('generationConfig') or body.get('generation_config') or {}
+    thinking = generation.get('thinkingConfig') or generation.get('thinking_config') or {}
+    raw_level = str(thinking.get('thinkingLevel') or thinking.get('thinking_level') or '').strip().upper()
+    if raw_level.startswith('THINKING_LEVEL_'):
+        raw_level = raw_level[len('THINKING_LEVEL_'):]
+    effort = {
+        'MINIMAL': 'minimal', 'MIN': 'minimal', 'NONE': 'minimal', 'OFF': 'minimal', 'DISABLED': 'minimal',
+        'LOW': 'low',
+        'MEDIUM': 'medium', 'MED': 'medium',
+        'HIGH': 'high',
+        'XHIGH': 'xhigh', 'EXTRA_HIGH': 'xhigh', 'EXTRA-HIGH': 'xhigh', 'MAX': 'xhigh', 'ULTRA': 'xhigh',
+    }.get(raw_level)
+    raw_budget = thinking.get('thinkingBudget')
+    if raw_budget is None:
+        raw_budget = thinking.get('thinking_budget')
+    if effort is None and raw_budget is not None and not isinstance(raw_budget, bool):
+        try:
+            budget = int(raw_budget)
+        except (TypeError, ValueError):
+            budget = None
+        if budget is not None and budget >= 0:
+            effort = ('minimal' if budget <= 1024 else
+                      'low' if budget <= 4096 else
+                      'medium' if budget <= 8192 else
+                      'high' if budget <= 24576 else
+                      'xhigh')
+    inc_thoughts = thinking.get('includeThoughts')
+    if inc_thoughts is None:
+        inc_thoughts = thinking.get('include_thoughts')
     request = {'model': params['model'], 'system_messages': system, 'messages': messages, 'tools': tools,
                'tool_choice': choice or ('auto' if tools else 'none'), 'effort': effort,
-               'max_tokens': generation.get('maxOutputTokens')}
+               'max_tokens': generation.get('maxOutputTokens') or generation.get('max_output_tokens')}
     options = {'stream': mode == 'stream', 'sse': any(value == 'sse' for value in (query.get('alt') or [])),
-               'include_thoughts': thinking.get('includeThoughts') is not False}
+               'include_thoughts': inc_thoughts is not False}
     return request, options
 
 
