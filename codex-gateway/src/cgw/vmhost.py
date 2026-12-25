@@ -732,11 +732,37 @@ class VmHost:
         entry = self._require_account(ref, env_generation=env_gen)
         env_name = entry['env_name']
 
-        if op in ('search', 'images_generate', 'images_edit'):
+        if op in ('images_generate', 'images_edit'):
             raise ApiError(501, 'CLI-driven codex-gateway does not support direct %s endpoint' % op,
                            'unsupported_operation', headers={'x-kin-upstream-sent': '0'})
 
         try:
+            if op == 'search':
+                inner = (body or {}).get('body')
+                if not isinstance(inner, dict):
+                    raise ApiError(400, 'search op requires a JSON object body', 'invalid_request',
+                                   headers={'x-kin-upstream-sent': '0'})
+                req_hdrs = (body or {}).get('headers') or {}
+                res = self._run_coro(
+                    self.gateway.call_env(env_name, 'search', {'body': inner, 'headers': req_hdrs, 'timeout': 45}, timeout=55),
+                    timeout=60)
+                status = int((res or {}).get('status') or 502)
+                payload = (res or {}).get('body')
+                hdrs = dict((res or {}).get('headers') or {})
+                hdrs['x-kin-upstream-sent'] = '1' if (res or {}).get('upstream_sent', True) else '0'
+                hdrs.setdefault('x-codex-upstream-transport', 'ws')
+                if status == 401 and (res or {}).get('reauth_required'):
+                    with self.lock:
+                        if ref in self.accounts:
+                            self.accounts[ref]['reauth_required'] = True
+                            self._save_state()
+                if (res or {}).get('refreshed') and entry.get('credential_path'):
+                    try:
+                        self._call_admin('sync_auth_to_file', name=env_name, credential_path=entry['credential_path'])
+                    except Exception:
+                        pass
+                return status, payload, hdrs
+
             if op == 'usage':
                 rl = self._run_coro(self.gateway.call_env(env_name, 'rate_limits', {}, timeout=35), timeout=40)
                 acct = {}

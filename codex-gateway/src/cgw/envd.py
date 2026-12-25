@@ -9,18 +9,22 @@ Runs inside `PrivateNetwork=yes` under `cgw-<name>`:
 5. Manages resident `codex app-server --stdio` workers with stateful thread + parked tool-call
    reuse, clean cancellation, interactive login, quota/model queries, and credential reload."""
 import asyncio
+import base64
 import contextlib
 import ctypes
 import hashlib
+import http.client
 import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import codex_rpc, model_catalog, relay, rpc, runtime
 from .common import (GW_GROUP, GW_USER, MAX_WORKERS_LIMIT, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT,
@@ -40,6 +44,56 @@ TOOL_BATCH_MS = max(10, int(os.environ.get('CGW_TOOL_BATCH_MS', '60')))
 TOOL_USAGE_GRACE_MS = max(0, int(os.environ.get('CGW_TOOL_USAGE_GRACE_MS', '250')))
 PRESERVE_OFFICIAL_BASE = os.environ.get('CGW_PRESERVE_OFFICIAL_BASE', '1').strip().lower() not in ('0', 'false', 'no', 'off')
 LOGIN_TIMEOUT = 15 * 60
+CODEX_SEARCH_HOST = 'chatgpt.com'
+CODEX_SEARCH_PORT = 443
+CODEX_SEARCH_PATH = '/backend-api/codex/alpha/search'
+CODEX_SEARCH_TIMEOUT = 45
+MAX_SEARCH_RESPONSE_BYTES = 16 * 1024 * 1024
+_SEARCH_FWD_REQ_HEADERS = frozenset({'x-codex-turn-metadata', 'x-codex-beta-features'})
+_SEARCH_FWD_RESP_HEADERS = frozenset({
+    'retry-after',
+    'x-request-id',
+    'openai-processing-ms',
+    'x-codex-plan-type',
+    'x-codex-primary-used-percent',
+    'x-codex-primary-window-minutes',
+    'x-codex-primary-reset-after-seconds',
+    'x-codex-secondary-used-percent',
+    'x-codex-secondary-window-minutes',
+    'x-codex-secondary-reset-after-seconds',
+    'x-codex-credits-has-credits',
+    'x-codex-credits-unlimited',
+    'x-codex-credits-balance',
+    'x-codex-safety-buffering-enabled',
+})
+_REVOKED_RE = re.compile(
+    r'token_revoked|oauth_revoked|refresh_token_reused|invalidated oauth token|account_deactivated|invalid_grant',
+    re.I,
+)
+
+
+def _decode_jwt_account_id(token):
+    parts = str(token or '').split('.')
+    if len(parts) < 2:
+        return ''
+    try:
+        pad = '=' * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode('utf-8'))
+        auth_ns = claims.get('https://api.openai.com/auth') if isinstance(claims, dict) else None
+        if isinstance(auth_ns, dict) and auth_ns.get('chatgpt_account_id'):
+            return str(auth_ns['chatgpt_account_id']).strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _codex_cli_version(runtime_info):
+    for key in ('version', 'banner'):
+        raw = str((runtime_info or {}).get(key) or '').strip()
+        m = re.search(r'(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)', raw)
+        if m:
+            return m.group(1)
+    return '0.177.3'
 
 
 def _looks_like_official_codex_base(text):
@@ -1165,6 +1219,179 @@ class Daemon:
             'exit_error': None if (rc2 == 0 and out2) else (err2 or 'unreachable')[:180],
         }
 
+    def _read_auth_tokens(self):
+        """Read access_token and account_id from this environment's private `$CODEX_HOME/auth.json`.
+        Tokens stay strictly inside `envd` and are never logged or returned over RPC."""
+        path = self.codex_dir / 'auth.json'
+        try:
+            doc = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return '', '', False
+        tokens = doc.get('tokens') if isinstance(doc, dict) else None
+        if not isinstance(tokens, dict):
+            return '', '', False
+        access = str(tokens.get('access_token') or '').strip()
+        refresh = bool(str(tokens.get('refresh_token') or '').strip())
+        account_id = str(tokens.get('account_id') or '').strip()
+        if not account_id:
+            for tok in (access, tokens.get('id_token')):
+                account_id = _decode_jwt_account_id(tok)
+                if account_id:
+                    break
+        return access, account_id, refresh
+
+    def _search_http_sync(self, payload, req_headers, access, account_id, timeout):
+        ver = _codex_cli_version(self.runtime_info)
+        headers = {
+            'Authorization': 'Bearer ' + access,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+            'Accept-Encoding': 'identity',
+            'originator': codex_rpc.DEFAULT_CLIENT_NAME,
+            'User-Agent': '%s/%s (Ubuntu 24.4.0; x86_64) xterm-256color (%s; %s)' % (
+                codex_rpc.DEFAULT_CLIENT_NAME, ver, codex_rpc.DEFAULT_CLIENT_NAME, ver),
+            'version': ver,
+        }
+        if account_id:
+            headers['chatgpt-account-id'] = account_id
+        if isinstance(req_headers, dict):
+            for k, v in req_headers.items():
+                lk = str(k or '').strip().lower()
+                if lk in _SEARCH_FWD_REQ_HEADERS and v is not None:
+                    sv = str(v).strip()
+                    if sv and '\r' not in sv and '\n' not in sv:
+                        headers[lk] = sv
+        body_bytes = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        override = str(os.environ.get('CGW_SEARCH_UPSTREAM_URL') or '').strip() if self.test_mode else ''
+        conn = None
+        sent = False
+        try:
+            if override:
+                parsed = urlsplit(override)
+                host = parsed.hostname or '127.0.0.1'
+                port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+                path = (parsed.path or CODEX_SEARCH_PATH) + (('?' + parsed.query) if parsed.query else '')
+                if parsed.scheme == 'https':
+                    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl.create_default_context())
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            else:
+                path = CODEX_SEARCH_PATH
+                conn = http.client.HTTPSConnection(
+                    '127.0.0.1', self.http_port, timeout=timeout, context=ssl.create_default_context())
+                conn.set_tunnel(CODEX_SEARCH_HOST, CODEX_SEARCH_PORT)
+            conn.request('POST', path, body=body_bytes, headers=headers)
+            sent = True
+            resp = conn.getresponse()
+            raw = resp.read(MAX_SEARCH_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_SEARCH_RESPONSE_BYTES:
+                return {
+                    'status': 502,
+                    'body': {'error': {'type': 'api_error', 'code': 'upstream_response_too_large',
+                                       'message': 'codex search response exceeded size limit'}},
+                    'headers': {},
+                    'upstream_sent': True,
+                    'reauth_required': False,
+                }
+            fwd_hdrs = {}
+            for k, v in resp.getheaders():
+                lk = k.lower()
+                if lk in _SEARCH_FWD_RESP_HEADERS:
+                    fwd_hdrs[lk] = v
+            raw_text = raw.decode('utf-8', 'replace')
+            try:
+                parsed_body = json.loads(raw_text) if raw_text.strip() else {}
+            except ValueError:
+                parsed_body = {'error': {'type': 'api_error', 'code': 'upstream_invalid_body',
+                                         'message': raw_text.strip()[:300] or ('upstream HTTP %d' % resp.status)}}
+            return {
+                'status': int(resp.status),
+                'body': parsed_body,
+                'headers': fwd_hdrs,
+                'upstream_sent': True,
+                'reauth_required': False,
+            }
+        except (TimeoutError, socket.timeout):
+            return {
+                'status': 504,
+                'body': {'error': {'type': 'api_error', 'code': 'worker_timeout',
+                                   'message': 'codex search upstream timed out'}},
+                'headers': {},
+                'upstream_sent': sent,
+                'reauth_required': False,
+            }
+        except (OSError, http.client.HTTPException) as err:
+            return {
+                'status': 502,
+                'body': {'error': {'type': 'api_error', 'code': 'upstream_transport',
+                                   'message': 'codex search transport error: %s' % str(err)[:200]}},
+                'headers': {},
+                'upstream_sent': sent,
+                'reauth_required': False,
+            }
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+    async def _do_search(self, params):
+        payload = params.get('body')
+        if not isinstance(payload, dict):
+            return {
+                'status': 400,
+                'body': {'error': {'type': 'invalid_request_error', 'code': 'invalid_request',
+                                   'message': 'search body must be a JSON object'}},
+                'headers': {},
+                'upstream_sent': False,
+                'reauth_required': False,
+            }
+        req_headers = params.get('headers') or {}
+        timeout = max(5, min(90, int(params.get('timeout') or CODEX_SEARCH_TIMEOUT)))
+        loop = asyncio.get_running_loop()
+        refreshed = False
+
+        access, account_id, has_refresh = self._read_auth_tokens()
+        if not access and has_refresh:
+            try:
+                await self._quick_rpc(lambda c: c.account_read(refresh_token=True, timeout=25))
+                refreshed = True
+                access, account_id, _ = self._read_auth_tokens()
+            except Exception:
+                pass
+        if not access:
+            return {
+                'status': 401,
+                'body': {'error': {'type': 'authentication_error', 'code': 'reauth_required',
+                                   'message': 'no ChatGPT access token available in environment'}},
+                'headers': {},
+                'upstream_sent': False,
+                'reauth_required': True,
+            }
+
+        result = await loop.run_in_executor(
+            None, self._search_http_sync, payload, req_headers, access, account_id, timeout)
+        if result['status'] == 401:
+            body_text = json.dumps(result.get('body') or '', ensure_ascii=False)
+            if _REVOKED_RE.search(body_text):
+                result['reauth_required'] = True
+            elif not refreshed:
+                try:
+                    await self._quick_rpc(lambda c: c.account_read(refresh_token=True, timeout=25))
+                    new_access, new_account_id, _ = self._read_auth_tokens()
+                    if new_access and new_access != access:
+                        refreshed = True
+                        result = await loop.run_in_executor(
+                            None, self._search_http_sync, payload, req_headers, new_access, new_account_id, timeout)
+                except Exception:
+                    pass
+                if result['status'] == 401:
+                    result['reauth_required'] = True
+            else:
+                result['reauth_required'] = True
+        if refreshed:
+            result['refreshed'] = True
+        return result
+
     async def dispatch(self, _connection, request, emit):
         op = request.get('op')
         params = request.get('params') or {}
@@ -1192,6 +1419,8 @@ class Daemon:
             return out
         if op == 'probe':
             return await self._probe()
+        if op == 'search':
+            return await self._do_search(params)
         if op == 'account_read':
             return await self._quick_rpc(
                 lambda c: c.account_read(refresh_token=bool(params.get('refresh_token', False)), timeout=30))

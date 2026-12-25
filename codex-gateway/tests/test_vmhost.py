@@ -2,6 +2,7 @@
 """vm2api Codex ABI 2 shared-kernel integration & live JS client contract tests."""
 import asyncio
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -122,6 +124,17 @@ async def main():
             if op == 'write_auth':
                 cred = fields.get('credential') or {}
                 fake_auth[name] = {'present': True, 'email': cred.get('email') or 'tester@example.com', 'plan_type': 'pro'}
+                daemon.codex_dir.mkdir(parents=True, exist_ok=True)
+                (daemon.codex_dir / 'auth.json').write_text(json.dumps({
+                    'auth_mode': 'chatgpt',
+                    'OPENAI_API_KEY': None,
+                    'tokens': {
+                        'access_token': cred.get('access_token') or '',
+                        'refresh_token': cred.get('refresh_token') or '',
+                        'id_token': cred.get('id_token') or '',
+                        'account_id': cred.get('chatgpt_account_id') or cred.get('account_id') or 'acct-test-1',
+                    },
+                }), encoding='utf-8')
                 return fake_auth[name]
             if op == 'read_auth_meta':
                 return fake_auth.get(name, {'present': False, 'email': None, 'plan_type': None})
@@ -199,7 +212,7 @@ async def main():
                                                      'credential': {'access_token': 'at2', 'refresh_token': 'rt2'}}, tok)
             check(st == 409 and err['error']['code'] == 'generation_conflict', 'PUT /credential enforces CAS')
 
-            # 6. Ops: refresh, usage, reset_credits, consume_credit, models, unsupported search -> 501
+            # 6. Ops: refresh, usage, reset_credits, consume_credit, models, search, unsupported images -> 501
             st, ref_res, _ = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/refresh',
                                                         {'env_generation': 1}, tok)
             check(st == 200 and ref_res['email'] == 'tester@example.com', 'POST /ops/refresh queries codex CLI')
@@ -221,9 +234,90 @@ async def main():
                                                    {'env_generation': 1}, tok)
             check(st == 200 and any(m['slug'] == 'gpt-5.4' for m in md['models']), 'POST /ops/models returns catalog')
 
-            st, srch, sh = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/search',
-                                                      {'env_generation': 1, 'body': {'q': 'x'}}, tok)
-            check(st == 501 and sh.get('x-kin-upstream-sent') == '0', 'POST /ops/search returns clean 501')
+            # Mock upstream for /ops/search (isolated inside envd using test_mode CGW_SEARCH_UPSTREAM_URL)
+            search_seen = []
+
+            class _MockSearch(BaseHTTPRequestHandler):
+                def log_message(self, _fmt, *_args):
+                    pass
+
+                def do_POST(self):
+                    raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                    body_obj = json.loads(raw.decode('utf-8'))
+                    hdrs = {k.lower(): v for k, v in self.headers.items()}
+                    search_seen.append((self.path, body_obj, hdrs))
+                    mode = body_obj.get('_mock_mode')
+                    if mode == '429':
+                        out = json.dumps({'error': {'code': 'rate_limit_exceeded', 'message': 'slow down'}}).encode()
+                        self.send_response(429)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Retry-After', '9')
+                        self.send_header('Content-Length', str(len(out)))
+                        self.end_headers()
+                        self.wfile.write(out)
+                        return
+                    if mode == '401_revoked':
+                        out = json.dumps({'error': {'code': 'token_revoked', 'message': 'Encountered invalidated oauth token'}}).encode()
+                        self.send_response(401)
+                        self.send_header('Content-Type', 'application/json')
+                        self.send_header('Content-Length', str(len(out)))
+                        self.end_headers()
+                        self.wfile.write(out)
+                        return
+                    out = json.dumps({
+                        'output': 'Result for test query',
+                        'encrypted_output': 'gAAAAAB_mock_enc',
+                        'results': [{'type': 'text_result', 'url': 'https://example.com', 'title': 'Example'}],
+                    }).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('x-request-id', 'req_mock_search_1')
+                    self.send_header('Content-Length', str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            mock_srv = ThreadingHTTPServer(('127.0.0.1', 0), _MockSearch)
+            threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+            os.environ['CGW_SEARCH_UPSTREAM_URL'] = 'http://127.0.0.1:%d/backend-api/codex/alpha/search' % mock_srv.server_port
+            try:
+                st, srch, sh = await loop.run_in_executor(
+                    None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/search',
+                    {'env_generation': 1,
+                     'headers': {'x-codex-turn-metadata': '{"turn":1}', 'authorization': 'Bearer SPOOFED'},
+                     'body': {'id': 's1', 'model': 'gpt-5.6-luna', 'commands': {'search_query': [{'q': 'hello'}]}}}, tok)
+                check(st == 200 and srch.get('encrypted_output') == 'gAAAAAB_mock_enc'
+                      and sh.get('x-kin-upstream-sent') == '1'
+                      and sh.get('x-codex-upstream-transport') == 'ws'
+                      and sh.get('x-request-id') == 'req_mock_search_1'
+                      and search_seen[-1][0] == '/backend-api/codex/alpha/search'
+                      and search_seen[-1][2].get('authorization') == 'Bearer at1'
+                      and search_seen[-1][2].get('chatgpt-account-id') == 'acct-test-1'
+                      and search_seen[-1][2].get('originator') == 'codex_cli_rs'
+                      and search_seen[-1][2].get('x-codex-turn-metadata') == '{"turn":1}',
+                      'POST /ops/search forwards via isolated env with official headers and returns JSON', (st, srch, sh))
+
+                st, srch429, sh429 = await loop.run_in_executor(
+                    None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/search',
+                    {'env_generation': 1, 'body': {'id': 's2', 'model': 'gpt-5.6-luna', '_mock_mode': '429'}}, tok)
+                check(st == 429 and sh429.get('retry-after') == '9' and sh429.get('x-kin-upstream-sent') == '1',
+                      'POST /ops/search preserves 429 and Retry-After header', (st, srch429, sh429))
+
+                st, srch401, sh401 = await loop.run_in_executor(
+                    None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/search',
+                    {'env_generation': 1, 'body': {'id': 's3', 'model': 'gpt-5.6-luna', '_mock_mode': '401_revoked'}}, tok)
+                check(st == 401 and sh401.get('x-kin-upstream-sent') == '1',
+                      'POST /ops/search surfaces 401 revoked', (st, srch401, sh401))
+                # Clear reauth_required via refresh so subsequent tests keep slot ready
+                await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/refresh',
+                                           {'env_generation': 1}, tok)
+            finally:
+                os.environ.pop('CGW_SEARCH_UPSTREAM_URL', None)
+                mock_srv.shutdown()
+                mock_srv.server_close()
+
+            st, img, ih = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/accounts/gpt-01/ops/images_generate',
+                                                     {'env_generation': 1, 'body': {'prompt': 'x'}}, tok)
+            check(st == 501 and ih.get('x-kin-upstream-sent') == '0', 'POST /ops/images_generate still returns clean 501')
 
             # 7. Responses streaming + generation mismatch safety + pre-stream 401/429 error status
             st, bad_gen, bh = await loop.run_in_executor(None, uds_call, vm_sock, 'POST', '/internal/v1/codex/responses', {
