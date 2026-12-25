@@ -856,6 +856,78 @@ def test_native_call():
           and _resolve(_DummyGw(), {'model': 'gemini-helium', 'effort': 'minimal'}, know) == ('gemini-helium', 'minimal')
           and _resolve(_DummyGw(), {'model': 'gemini-helium', 'effort': 'max'}, know) == ('gemini-helium', 'xhigh'))
 
+    # Multi-image preservation across consecutive user/tool messages (cold render, overflow, delta, and Gemini nested parts).
+    multi_gem_req, _ = gemini_proto.parse({
+        'contents': [
+            {'role': 'user', 'parts': [{'text': 'Check UI'}, {'inlineData': {'mimeType': 'image/png', 'data': 'IMG0'}}]},
+            {'role': 'model', 'parts': [
+                {'functionCall': {'name': 'shot_a', 'args': {}}},
+                {'functionCall': {'name': 'shot_b', 'args': {}}},
+            ]},
+            {'role': 'user', 'parts': [
+                {'functionResponse': {'name': 'shot_a', 'response': {'ok': True},
+                                      'parts': [{'inlineData': {'mimeType': 'image/png', 'data': 'IMG1'}}]}},
+                {'inlineData': {'mimeType': 'image/jpeg', 'data': 'IMG2'}},
+                {'functionResponse': {'name': 'shot_b', 'response': {'ok': True},
+                                      'parts': [{'inline_data': {'mime_type': 'image/webp', 'data': 'IMG3'}}]}},
+                {'text': 'Compare all screenshots.'},
+            ]},
+        ]
+    }, {'mode': 'chat', 'model': 'gemini-4-neon'}, {})
+    cold_multi = emulate.render(multi_gem_req, appendix=True, prompt_limit=4000)
+    check('emulate multi-image cold: preserves earlier user image + all trailing tool/user screenshots in order',
+          [img['data'] for img in cold_multi['images']] == ['IMG0', 'IMG1', 'IMG2', 'IMG3']
+          and [img['mimeType'] for img in cold_multi['images']] == ['image/png', 'image/png', 'image/jpeg', 'image/webp']
+          and cold_multi['text'].count('[image attached]') == 4
+          and '[image omitted]' not in cold_multi['text'], (cold_multi['images'], cold_multi['text']))
+    inline_multi = emulate.render(multi_gem_req, appendix=False)
+    check('emulate multi-image inline: preserves all screenshots in order',
+          [img['data'] for img in inline_multi['images']] == ['IMG0', 'IMG1', 'IMG2', 'IMG3'], inline_multi['images'])
+    delta_multi = emulate.render_delta(multi_gem_req, 2)
+    check('emulate multi-image delta: preserves tool and user screenshots in warm continuation',
+          [img['data'] for img in delta_multi['images']] == ['IMG1', 'IMG2', 'IMG3']
+          and delta_multi['text'].count('[image attached]') == 3, (delta_multi['images'], delta_multi['text']))
+    # Overflow ordering: image in overflowed prior message comes before image in turn prompt.
+    overflow_multi_req = {'system_messages': [], 'tools': [], 'messages': [
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'A' * 800}, {'type': 'image', 'data': 'EARLY', 'mime': 'image/png'}]},
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Seen.'}]},
+        {'role': 'tool', 'name': 'screenshot', 'content': [{'type': 'text', 'text': 'ok'}, {'type': 'image', 'data': 'LATE', 'mime': 'image/png'}]},
+    ]}
+    overflow_multi = emulate.render(overflow_multi_req, appendix=True, prompt_limit=450)
+    check('emulate multi-image overflow: keeps chronological order across system_append and prompt',
+          [img['data'] for img in overflow_multi['images']] == ['EARLY', 'LATE']
+          and '[image attached]' in overflow_multi['system_append']
+          and '[image attached]' in overflow_multi['text'], overflow_multi)
+    # History cap: trailing turn always kept, oldest history images omitted past MAX_ATTACHED_IMAGES.
+    many_msgs = []
+    for idx in range(emulate.MAX_ATTACHED_IMAGES + 3):
+        many_msgs.append({'role': 'user', 'content': [{'type': 'text', 'text': 'u%d' % idx}, {'type': 'image', 'data': 'H%d' % idx, 'mime': 'image/png'}]})
+        many_msgs.append({'role': 'assistant', 'content': [{'type': 'text', 'text': 'a%d' % idx}]})
+    many_msgs.append({'role': 'tool', 'name': 'cap', 'content': [{'type': 'text', 'text': 't'}, {'type': 'image', 'data': 'CUR1', 'mime': 'image/png'}]})
+    many_msgs.append({'role': 'user', 'content': [{'type': 'text', 'text': 'u'}, {'type': 'image', 'data': 'CUR2', 'mime': 'image/png'}]})
+    capped = emulate.render({'system_messages': [], 'messages': many_msgs, 'tools': []}, appendix=True, prompt_limit=100000)
+    capped_data = [img['data'] for img in capped['images']]
+    check('emulate multi-image cap: always attaches trailing turn and caps oldest history at MAX_ATTACHED_IMAGES',
+          len(capped_data) == emulate.MAX_ATTACHED_IMAGES
+          and capped_data[-2:] == ['CUR1', 'CUR2']
+          and 'H0' not in capped_data and '[image omitted]' in capped['text'], (len(capped_data), capped_data[:3], capped_data[-3:]))
+    from agw.protocols import anthropic as anthropic_proto
+    anth_tool_img_req, _ = anthropic_proto.parse({
+        'model': 'ag-claude-sonnet-5-5', 'max_tokens': 64,
+        'messages': [
+            {'role': 'user', 'content': 'shot'},
+            {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'tu_1', 'name': 'snap', 'input': {}}]},
+            {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'tu_1', 'content': [
+                {'type': 'text', 'text': 'captured'},
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'ANTHIMG'}},
+            ]}]},
+        ],
+    }, {}, {})
+    anth_rendered = emulate.render(anth_tool_img_req, appendix=True, prompt_limit=4000)
+    check('anthropic tool_result image: preserved through emulate render',
+          [img['data'] for img in anth_rendered['images']] == ['ANTHIMG']
+          and '[image attached]' in anth_rendered['text'], anth_rendered['images'])
+
 
 async def main():
     await test_plain()

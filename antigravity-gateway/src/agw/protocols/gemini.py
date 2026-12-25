@@ -73,8 +73,17 @@ def parse(body, params, query):
                 # A result is its own turn: the model must see who said what.
                 response = part.get('functionResponse') or part.get('function_response') or {}
                 flush()
-                messages.append({'role': 'tool', 'name': response.get('name') or '',
-                                 'content': [{'type': 'text', 'text': json.dumps(response.get('response'), ensure_ascii=False)}]})
+                tool_parts = [{'type': 'text', 'text': json.dumps(response.get('response'), ensure_ascii=False)}]
+                for nested in response.get('parts') or []:
+                    if not isinstance(nested, dict):
+                        continue
+                    if 'inlineData' in nested or 'inline_data' in nested:
+                        data = nested.get('inlineData') or nested.get('inline_data') or {}
+                        tool_parts.append({'type': 'image', 'data': data.get('data') or '',
+                                           'mime': data.get('mimeType') or data.get('mime_type') or 'image/png'})
+                    elif 'text' in nested:
+                        tool_parts.append({'type': 'text', 'text': nested.get('text') or ''})
+                messages.append({'role': 'tool', 'name': response.get('name') or '', 'content': tool_parts})
             elif 'thought' in part or 'thoughtSignature' in part or 'thought_signature' in part:
                 continue
             else:

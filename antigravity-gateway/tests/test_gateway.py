@@ -440,10 +440,27 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
         {'role': 'model', 'parts': [{'functionCall': {'name': 'get_weather', 'args': {'city': 'Kyiv'}}}]},
         {'role': 'user', 'parts': [{'functionResponse': {'name': 'get_weather', 'response': {'temp': 9}}}]}]})
     check('gemini: function call history and response reach the prompt', status == 200 and '"temp": 9' in all_hits()[-1]['blocks'][0]['text'], raw[:200])
-    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:countTokens', {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}]})
-    check('gemini: countTokens', status == 200 and json.loads(raw)['totalTokens'] > 0, raw[:200])
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:generateContent', {'contents': [
+        {'role': 'user', 'parts': [{'text': 'Compare screenshots.'}]},
+        {'role': 'model', 'parts': [
+            {'functionCall': {'name': 'snap_a', 'args': {}}},
+            {'functionCall': {'name': 'snap_b', 'args': {}}},
+        ]},
+        {'role': 'user', 'parts': [
+            {'functionResponse': {'name': 'snap_a', 'response': {'ok': True},
+                                  'parts': [{'inlineData': {'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}}]}},
+            {'inlineData': {'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}},
+            {'functionResponse': {'name': 'snap_b', 'response': {'ok': True},
+                                  'parts': [{'inlineData': {'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}}]}},
+        ]}]})
+    multi_blocks = all_hits()[-1]['blocks']
+    check('gemini: multi-screenshot tool responses attach all image blocks',
+          status == 200 and len(multi_blocks) == 4 and all(b['type'] == 'image' for b in multi_blocks[1:])
+          and multi_blocks[0]['text'].count('[image attached]') == 3, multi_blocks)
+    status, raw = call(port, 'POST', '/v1beta/models/fake-pro:countTokens', {'contents': [{'role': 'user', 'parts': [{'text': 'hello'}]}]})
+    check('gemini: countTokens', status == 200 and json.loads(raw)['totalTokens'] > 0, raw[:200])
 
     # ---- model lists and admin
     listing = json.loads(call(port, 'GET', '/v1/models')[1])

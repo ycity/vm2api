@@ -132,6 +132,38 @@ def _turn_reminders(request, extra_reminder=''):
     return '\n'.join(parts)
 
 
+MAX_ATTACHED_IMAGES = 16
+
+
+def _image_attach_indices(messages, max_images=MAX_ATTACHED_IMAGES):
+    """Pick which user/tool messages keep their image payloads on a cold render.
+
+    Every user/tool message in the trailing turn (after the last assistant turn) always keeps its
+    images so multi-screenshot tool turns never drop earlier attachments. Earlier turns also keep
+    their images walking backwards from newest to oldest while total attached images stay within
+    `max_images`."""
+    last_assistant = max((i for i, m in enumerate(messages) if m.get('role') == 'assistant'), default=-1)
+    attached = set()
+    count = 0
+    for i in range(last_assistant + 1, len(messages)):
+        msg = messages[i]
+        if msg.get('role') not in ('user', 'tool'):
+            continue
+        n_img = sum(1 for part in (msg.get('content') or []) if part.get('type') == 'image')
+        if n_img:
+            attached.add(i)
+            count += n_img
+    for i in range(last_assistant, -1, -1):
+        msg = messages[i]
+        if msg.get('role') not in ('user', 'tool'):
+            continue
+        n_img = sum(1 for part in (msg.get('content') or []) if part.get('type') == 'image')
+        if n_img and count + n_img <= max_images:
+            attached.add(i)
+            count += n_img
+    return attached
+
+
 def _format_message(message, attach_images=False):
     role = message.get('role')
     parts = message.get('content') or []
@@ -147,7 +179,13 @@ def _format_message(message, attach_images=False):
                     images.append({'type': 'image', 'data': part['data'], 'mimeType': part['mime']})
         name = ' name="%s"' % message['name'].replace('"', '') if message.get('name') else ''
     elif role == 'tool':
-        body, name = _clean(_texts(parts)), ' name="%s"' % (message.get('name') or '').replace('"', '')
+        body = _clean(_texts(parts))
+        for part in parts:
+            if part.get('type') == 'image':
+                body += '\n[image attached]' if attach_images else '\n[image omitted]'
+                if attach_images:
+                    images.append({'type': 'image', 'data': part['data'], 'mimeType': part['mime']})
+        name = ' name="%s"' % (message.get('name') or '').replace('"', '')
     else:
         return None, []
     return '%s%s"%s>\n%s\n%s\n' % (ROLE_OPEN, role, name, body, MESSAGE_CLOSE), images
@@ -162,11 +200,11 @@ def transcript(request, extra_reminder=''):
     pieces.append(_tool_choice_tag(request) + '\n')
     pieces.append('<conversation>\n')
     images = []
-    last_user = max((index for index, message in enumerate(request['messages']) if message.get('role') == 'user'),
-                    default=-1)
+    attach_set = _image_attach_indices(request['messages'])
     system_count = len(request['system_messages'])
     for index, message in enumerate(request['system_messages'] + request['messages']):
-        formatted, attached = _format_message(message, attach_images=(index == system_count + last_user))
+        msg_index = index - system_count
+        formatted, attached = _format_message(message, attach_images=(msg_index in attach_set))
         if formatted is not None:
             pieces.append(formatted)
             images.extend(attached)
@@ -220,7 +258,7 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
     sys_block = ('<system_context>\n' + '\n'.join(sys_msgs) + '</system_context>') if sys_msgs else ''
 
     messages = request.get('messages') or []
-    last_user = max((index for index, message in enumerate(messages) if message.get('role') == 'user'), default=-1)
+    attach_set = _image_attach_indices(messages)
     choice_line = _tool_choice_tag(request)
     reminder = _turn_reminders(request, extra_reminder)
     suffix = ('\n' + reminder) if reminder else ''
@@ -231,7 +269,7 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
             return prefix + choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
         body, attached = [], []
         for idx in range(start, len(messages)):
-            formatted, imgs = _format_message(messages[idx], attach_images=(idx == last_user))
+            formatted, imgs = _format_message(messages[idx], attach_images=(idx in attach_set))
             if formatted is not None:
                 body.append(formatted)
                 attached.extend(imgs)
@@ -254,20 +292,20 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
     if overflow_sys:
         sys_pieces.append(sys_block)
 
-    prior_formatted = []
+    prior_formatted, prior_images = [], []
     for idx in range(split):
-        attach = (split >= len(messages) and idx == last_user)
+        attach = (idx in attach_set)
         formatted, imgs = _format_message(messages[idx], attach_images=attach)
         if formatted is not None:
             prior_formatted.append(formatted)
             if attach:
-                images.extend(imgs)
+                prior_images.extend(imgs)
     if prior_formatted:
         sys_pieces.append('<conversation>\n' + '\n'.join(prior_formatted) + '</conversation>')
 
     system_append = _shield_system_append('\n\n'.join(sys_pieces))
     require = bool(tools or overflow_sys or prior_formatted)
-    return {'text': _shield_prompt_text(turn_text), 'images': images, 'system_append': system_append, 'require_system_append': require}
+    return {'text': _shield_prompt_text(turn_text), 'images': prior_images + images, 'system_append': system_append, 'require_system_append': require}
 
 
 def render_delta(request, start_index):
@@ -275,7 +313,7 @@ def render_delta(request, start_index):
     delta = (request.get('messages') or [])[start_index:]
     body, images = [], []
     for message in delta:
-        formatted, attached = _format_message(message, attach_images=(message.get('role') == 'user'))
+        formatted, attached = _format_message(message, attach_images=(message.get('role') in ('user', 'tool')))
         if formatted is not None:
             body.append(formatted)
             images.extend(attached)

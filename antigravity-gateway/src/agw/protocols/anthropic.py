@@ -22,12 +22,26 @@ def _tool_choice(value):
     raise ApiError(400, 'unsupported tool_choice', param='tool_choice')
 
 
-def _result_text(block):
+def _result_parts(block):
     inner = block.get('content')
     if isinstance(inner, str):
-        return inner
-    text = '\n'.join(part.get('text') or '' for part in inner or [] if isinstance(part, dict) and part.get('type') == 'text')
-    return ('[error] ' + text) if block.get('is_error') else text
+        text = ('[error] ' + inner) if block.get('is_error') else inner
+        return [{'type': 'text', 'text': text}]
+    texts, images = [], []
+    for part in inner or []:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get('type')
+        if kind == 'text':
+            texts.append(part.get('text') or '')
+        elif kind == 'image':
+            from ..protocols import image_part
+            images.append(image_part(part.get('source')))
+    text = '\n'.join(texts)
+    if block.get('is_error'):
+        text = '[error] ' + text
+    parts = [{'type': 'text', 'text': text}] if (text or not images) else []
+    return parts + images
 
 
 def parse(body, params, query):
@@ -81,7 +95,7 @@ def parse(body, params, query):
                     # A result is its own turn: the model must see who said what.
                     flush()
                     messages.append({'role': 'tool', 'name': names.get(block.get('tool_use_id'), ''),
-                                     'content': [{'type': 'text', 'text': _result_text(block)}]})
+                                     'content': _result_parts(block)})
                 else:
                     raise ApiError(400, 'unsupported content block type %r' % kind, param='messages')
             flush()
