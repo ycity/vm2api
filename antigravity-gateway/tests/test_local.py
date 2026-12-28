@@ -7,6 +7,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 import types
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -928,8 +929,7 @@ def test_native_call():
           [img['data'] for img in anth_rendered['images']] == ['ANTHIMG']
           and '[image attached]' in anth_rendered['text'], anth_rendered['images'])
 
-    # parse_calls: non-standard JS/Python escapes (\x27, \', regex \| / \d), valid \\x27 preservation,
-    # raw newlines inside strings, trailing garbage after JSON array, and multi bare-object preservation.
+    # parse_calls / _repair_json_strings / _strip_trailing_commas / ReplyParser edge cases.
     hex_block = r'[{"name": "exec_command", "arguments": {"cmd": "python3 -c \"print(m[\x27Name\x27])\""}}, {"name": "exec_command", "arguments": {"cmd": "ls"}}]'
     hex_calls = emulate.parse_calls(hex_block)
     check('parse_calls: repairs \\x27 hex escape inside JSON string without dropping sibling calls',
@@ -937,16 +937,42 @@ def test_native_call():
           and hex_calls[0]['arguments']['cmd'] == 'python3 -c "print(m[\'Name\'])"'
           and hex_calls[1]['arguments']['cmd'] == 'ls', hex_calls)
 
-    valid_esc_block = r'[{"name": "exec_command", "arguments": {"cmd": "echo \\x27keep\\x27"}}]'
-    valid_esc_calls = emulate.parse_calls(valid_esc_block)
-    check('parse_calls: preserves already-valid \\\\x27 verbatim',
-          valid_esc_calls is not None and valid_esc_calls[0]['arguments']['cmd'] == r'echo \x27keep\x27', valid_esc_calls)
+    # Directly verify _repair_json_strings AND a mixed block (valid \\x27 alongside invalid \x27) so
+    # the repair path actually executes and proves valid \\x27 is preserved verbatim.
+    mixed_esc_block = r'[{"name": "exec_command", "arguments": {"cmd": "echo \\x27keep\\x27 and \x27fix\x27"}}]'
+    check('_repair_json_strings: preserves already-valid \\\\x27 while converting \\x27',
+          r'\\x27keep\\x27' in emulate._repair_json_strings(mixed_esc_block)
+          and r'\u0027fix\u0027' in emulate._repair_json_strings(mixed_esc_block),
+          emulate._repair_json_strings(mixed_esc_block))
+    mixed_esc_calls = emulate.parse_calls(mixed_esc_block)
+    check('parse_calls: mixed \\\\x27 and \\x27 preserves valid literal and fixes hex escape',
+          mixed_esc_calls is not None and mixed_esc_calls[0]['arguments']['cmd'] == r"echo \x27keep\x27 and 'fix'",
+          mixed_esc_calls)
+
+    # Backslash immediately followed by raw control char (e.g. shell line continuation `\<LF>`).
+    bs_lf_block = '[{"name": "exec_command", "arguments": {"cmd": "curl -s \\\nhttps://example.com"}}]'
+    bs_lf_calls = emulate.parse_calls(bs_lf_block)
+    check('parse_calls: repairs backslash followed by raw newline inside JSON string',
+          bs_lf_calls is not None and bs_lf_calls[0]['arguments']['cmd'] == 'curl -s \\\nhttps://example.com',
+          bs_lf_calls)
+
+    # Outer trailing comma combined with `, ]` / `,}` inside a string value must NOT corrupt the string.
+    tc_in_str = '[{"name": "exec_command", "arguments": {"cmd": "python3 -c \'a = [1, ]; d = {1: 2, }\'"},},]'
+    tc_calls = emulate.parse_calls(tc_in_str)
+    check('parse_calls: strips outer trailing commas without corrupting , ] or , } inside strings',
+          tc_calls is not None and tc_calls[0]['arguments']['cmd'] == "python3 -c 'a = [1, ]; d = {1: 2, }'",
+          tc_calls)
 
     regex_esc_block = r'[{"name": "exec_command", "arguments": {"cmd": "rg -n \'foo\|bar\d+\' C:\Users\demo"}}]'
     regex_esc_calls = emulate.parse_calls(regex_esc_block)
     check('parse_calls: repairs \\\' and unescaped regex/path backslashes',
           regex_esc_calls is not None
           and regex_esc_calls[0]['arguments']['cmd'] == r"rg -n 'foo\|bar\d+' C:\Users\demo", regex_esc_calls)
+
+    nonhex_ux = r'[{"name": "exec_command", "arguments": {"cmd": "C:\users\xdoc \u0041 \x27ok\x27"}}]'
+    nonhex_calls = emulate.parse_calls(nonhex_ux)
+    check('parse_calls: falls back to literal \\u/\\x when non-hex while keeping valid \\uXXXX and \\xHH',
+          nonhex_calls is not None and nonhex_calls[0]['arguments']['cmd'] == r"C:\users\xdoc A 'ok'", nonhex_calls)
 
     trailing_garbage = '[{"name": "exec_command", "arguments": {"cmd": "ps -ef | head -15"}}] absolut'
     trailing_calls = emulate.parse_calls(trailing_garbage)
@@ -959,18 +985,85 @@ def test_native_call():
     check('parse_calls: repairs both invalid escape and trailing text together',
           combined_calls is not None and combined_calls[0]['arguments']['cmd'] == "echo 'hi'", combined_calls)
 
-    bare_multi = '{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {"x": 2}}'
+    # Multi bare objects: comma-separated (including trailing comma), newline-separated, with trailing prose,
+    # and refusal when a 2nd bare object is truncated instead of silently dropping it.
+    bare_multi = '{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {"x": 2}},'
     bare_multi_calls = emulate.parse_calls(bare_multi)
-    check('parse_calls: keeps all comma-separated bare call objects',
+    check('parse_calls: keeps all comma-separated bare call objects even with trailing comma',
           bare_multi_calls is not None and [c['name'] for c in bare_multi_calls] == ['a', 'b'], bare_multi_calls)
+
+    nl_bare = '{"name": "a", "arguments": {"x": 1}}\n{"name": "b", "arguments": {"x": 2}} extra'
+    nl_bare_calls = emulate.parse_calls(nl_bare)
+    check('parse_calls: decodes newline-separated bare call objects with trailing prose',
+          nl_bare_calls is not None and [c['name'] for c in nl_bare_calls] == ['a', 'b'], nl_bare_calls)
+
+    trunc_bare = '{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {"cmd": "trunc'
+    trunc_nl = '{"name": "a", "arguments": {"x": 1}}\n{"name": "b", "arguments": {"cmd": "trunc'
+    check('parse_calls: refuses truncated 2nd bare object instead of silently dropping it',
+          emulate.parse_calls(trunc_bare) is None and emulate.parse_calls(trunc_nl) is None,
+          (emulate.parse_calls(trunc_bare), emulate.parse_calls(trunc_nl)))
 
     raw_nl_block = '[{"name": "exec_command", "arguments": {"cmd": "echo a\necho b"}}]'
     raw_nl_calls = emulate.parse_calls(raw_nl_block)
     check('parse_calls: repairs raw newline inside JSON string',
           raw_nl_calls is not None and raw_nl_calls[0]['arguments']['cmd'] == 'echo a\necho b', raw_nl_calls)
 
+    # Schema hygiene: reject empty [], empty/whitespace name, and normalize explicit arguments: null -> {}.
+    null_args = emulate.parse_calls('[{"name": "ls", "arguments": null}]')
+    check('parse_calls: rejects empty [], blank name, and normalizes null arguments to {}',
+          emulate.parse_calls('[]') is None
+          and emulate.parse_calls('[] extra') is None
+          and emulate.parse_calls('[{"name": "  ", "arguments": {}}]') is None
+          and null_args == [{'name': 'ls', 'arguments': {}}], null_args)
+
     check('parse_calls: still rejects genuinely unparseable garbage',
           emulate.parse_calls('not json at all') is None and emulate.parse_calls('[{"broken": 1}]') is None)
+
+    # ReplyParser: `</tool_calls>` inside a JSON string argument must NOT prematurely close the block,
+    # even when streamed 1 byte at a time across `\"`, `\\`, `<<`, and `</tool_calls>` boundaries.
+    rp = emulate.ReplyParser()
+    nested_close = 'Note.<tool_calls>[{"name":"apply_patch","arguments":{"input":"if \'</tool_calls>\' in s: pass"}},{"name":"exec_command","arguments":{"cmd":"echo \\"</tool_calls>\\" <<</tool_calls>"}}]</tool_calls>ignored'
+    rp_events = []
+    for ch in nested_close:
+        rp_events.extend(rp.feed(ch))
+    rp_events.extend(rp.finish())
+    rp_tc = [v for k, v in rp_events if k == 'tool_calls']
+    check('ReplyParser: ignores </tool_calls> inside JSON string arguments across 1-char streamed chunks',
+          len(rp_tc) == 1 and len(rp_tc[0]) == 2
+          and rp_tc[0][0]['arguments']['input'] == "if '</tool_calls>' in s: pass"
+          and rp_tc[0][1]['arguments']['cmd'] == 'echo "</tool_calls>" <<</tool_calls>', rp_events)
+
+    # ReplyParser.finish: unclosed quote inside malformed block still strips trailing </tool_calls>,
+    # and dangling unclosed empty <tool_calls> emits ('unparsed', '') to evict warm sessions.
+    rp_bad = emulate.ReplyParser()
+    bad_evts = rp_bad.feed('<tool_calls>[{"name":"a","arguments":{"x":"unclosed}]</tool_calls>  ') + rp_bad.finish()
+    check('ReplyParser.finish: strips trailing </tool_calls> on malformed unclosed-quote block',
+          bad_evts == [('unparsed', '[{"name":"a","arguments":{"x":"unclosed}]')], bad_evts)
+
+    rp_empty = emulate.ReplyParser()
+    empty_evts = rp_empty.feed('Lead.<tool_calls>   ') + rp_empty.finish()
+    check('ReplyParser.finish: dangling unclosed empty <tool_calls> emits empty unparsed event',
+          ('unparsed', '') in empty_evts, empty_evts)
+
+    # ReplyParser: linear O(N) streaming performance on a 120 KB <tool_calls> fed in 8-char chunks.
+    big_payload = '<tool_calls>[{"name":"apply_patch","arguments":{"input":"' + ('line of code\\n' * 9500) + '"}}]</tool_calls>'
+    rp_big = emulate.ReplyParser()
+    t0 = time.monotonic()
+    big_evts = []
+    for step in range(0, len(big_payload), 8):
+        big_evts.extend(rp_big.feed(big_payload[step:step + 8]))
+    big_evts.extend(rp_big.finish())
+    big_dt = time.monotonic() - t0
+    big_tc = [v for k, v in big_evts if k == 'tool_calls']
+    check('ReplyParser: streams 120 KB <tool_calls> in 8-char chunks in linear time',
+          len(big_tc) == 1 and len(big_tc[0][0]['arguments']['input']) == 13 * 9500 and big_dt < 1.0,
+          (len(big_tc), round(big_dt, 3)))
+
+    # describe_parse_failure never echoes sensitive input content.
+    secret_garbage = '{"cmd":"curl -u admin:S3cr3tPass! http://x"}'
+    fail_desc = emulate.describe_parse_failure(secret_garbage)
+    check('describe_parse_failure: returns concise non-secret diagnostic without raw content',
+          'S3cr3tPass' not in fail_desc and 'admin' not in fail_desc and len(fail_desc) > 0, fail_desc)
 
 
 async def main():

@@ -21,8 +21,8 @@ from urllib.parse import parse_qs, urlsplit
 from . import VERSION, acp, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
-from .emulate import (ReplyParser, assistant_message, config_fingerprint, message_fingerprint,
-                      native_tool_retry_reminder, render, render_delta)
+from .emulate import (ReplyParser, assistant_message, config_fingerprint, describe_parse_failure,
+                      message_fingerprint, native_tool_retry_reminder, render, render_delta)
 
 CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
 # The official CLI (1.5.28) silently truncates any single `session/prompt` user input past 191,588 bytes.
@@ -649,6 +649,13 @@ class Gateway:
                             shape(item)
 
             def shape(item):
+                if item[0] == 'unparsed':
+                    had_unparsed[0] = True
+                    log('gateway', '%s: unparsed <tool_calls> block (%d bytes, %s)' % (
+                        env.name, len(item[1].encode('utf-8')), describe_parse_failure(item[1])))
+                    if not item[1]:
+                        return
+                    item = ('text', item[1])
                 if live and item[0] in ('thought', 'text', 'tool_calls'):
                     shown[0] = True
                 if live and item[0] in ('text', 'tool_calls'):
@@ -660,10 +667,6 @@ class Gateway:
                         emit('thought', sep)
                         streamed_thought[0] += sep
                     streamed_thought[0] += item[1]
-                if item[0] == 'unparsed':
-                    had_unparsed[0] = True
-                    log('gateway', '%s: unparsed <tool_calls> block (%d bytes): %s' % (
-                        env.name, len(item[1]), acp.scrub(item[1], 160)))
                 if item[0] == 'tool_calls':
                     item = ('tool_calls', [{'id': new_id('call'), 'name': call['name'],
                                             'arguments': call['arguments'] if isinstance(call['arguments'], str)

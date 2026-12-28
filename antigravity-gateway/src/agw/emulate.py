@@ -392,6 +392,42 @@ _HEX = frozenset('0123456789abcdefABCDEF')
 _VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
 
 
+def _strip_trailing_commas(text):
+    """Remove trailing commas before `}` or `]` outside JSON string literals."""
+    out = []
+    in_string = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif ch == ',':
+            j = i + 1
+            while j < n and text[j] in ' \t\r\n':
+                j += 1
+            if j < n and text[j] in '}]':
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
 def _repair_json_strings(text):
     """Repair common non-standard escapes and raw control chars inside JSON string literals.
 
@@ -442,9 +478,11 @@ def _repair_json_strings(text):
                 out.append("'")
                 i += 2
             else:
+                # Escape only the lone backslash; leave `nxt` for the next loop step so raw
+                # control characters right after `\` (e.g. shell line continuation `\<LF>`) are
+                # still properly JSON-escaped instead of passed through verbatim.
                 out.append('\\\\')
-                out.append(nxt)
-                i += 2
+                i += 1
         elif ch == '\n':
             out.append('\\n')
             i += 1
@@ -466,9 +504,76 @@ def _repair_json_strings(text):
 def _normalize_calls(value):
     if isinstance(value, dict):
         value = [value]
-    if isinstance(value, list) and all(isinstance(item, dict) and isinstance(item.get('name'), str) for item in value):
-        return [{'name': item['name'], 'arguments': item.get('arguments', {})} for item in value]
+    if (isinstance(value, list) and value
+            and all(isinstance(item, dict) and isinstance(item.get('name'), str) and item['name'].strip()
+                    for item in value)):
+        return [{'name': item['name'].strip(),
+                 'arguments': {} if item.get('arguments') is None else item['arguments']}
+                for item in value]
     return None
+
+
+def _wrap_candidates(raw):
+    no_tc = _strip_trailing_commas(raw)
+    out = [raw, no_tc]
+    if raw.startswith('{'):
+        # Strip trailing commas AFTER wrapping `[...]` too so `{"name":"a"}, {"name":"b"},` parses.
+        wrapped = '[' + raw + ']'
+        out += [wrapped, _strip_trailing_commas(wrapped)]
+    return out
+
+
+def _decode_sequence(text):
+    """Decode one or more JSON call arrays/objects from the start of `text`, tolerating stray
+    non-JSON trailing text while refusing truncated or corrupted follow-up JSON items."""
+    decoder = json.JSONDecoder()
+    s = text.lstrip()
+    if not s.startswith(('[', '{')):
+        return None
+    calls = []
+    pos, n = 0, len(s)
+    while pos < n:
+        try:
+            value, end = decoder.raw_decode(s, pos)
+        except ValueError:
+            return None
+        batch = _normalize_calls(value)
+        if batch is None:
+            return None
+        calls.extend(batch)
+        pos = end
+        while pos < n and s[pos] in ' \t\r\n':
+            pos += 1
+        if pos >= n:
+            break
+        if s[pos] == ',':
+            pos += 1
+            while pos < n and s[pos] in ' \t\r\n':
+                pos += 1
+            if pos >= n:
+                break
+            continue
+        if s[pos] in '{[':
+            continue
+        break
+    return calls or None
+
+
+def describe_parse_failure(block):
+    """Short, content-free reason why `parse_calls(block)` returned None (safe for logs)."""
+    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', (block or '').strip())
+    if not text:
+        return 'empty'
+    repaired = _strip_trailing_commas(_repair_json_strings(text))
+    try:
+        value = json.loads(repaired)
+    except ValueError as err:
+        msg = getattr(err, 'msg', type(err).__name__)
+        pos = getattr(err, 'pos', None)
+        return '%s at char %s' % (msg, pos) if pos is not None else str(msg)
+    if isinstance(value, list) and not value:
+        return 'empty call list'
+    return 'invalid call schema (%s)' % type(value).__name__
 
 
 def parse_calls(block):
@@ -476,18 +581,11 @@ def parse_calls(block):
     text = re.sub(r'^```(?:json)?\s*|\s*```$', '', block.strip())
     if not text:
         return None
-    without_trailing_commas = re.sub(r',\s*([}\]])', r'\1', text)
     repaired = _repair_json_strings(text)
-    repaired_no_tc = re.sub(r',\s*([}\]])', r'\1', repaired)
 
-    full_candidates = [text, without_trailing_commas]
-    if text.startswith('{'):
-        # A single call (or comma-separated calls) written as bare object(s) instead of an array.
-        full_candidates += ['[' + text + ']', '[' + without_trailing_commas + ']']
+    full_candidates = _wrap_candidates(text)
     if repaired != text:
-        full_candidates += [repaired, repaired_no_tc]
-        if repaired.startswith('{'):
-            full_candidates += ['[' + repaired + ']', '[' + repaired_no_tc + ']']
+        full_candidates += _wrap_candidates(repaired)
 
     seen = set()
     for candidate in full_candidates:
@@ -502,17 +600,13 @@ def parse_calls(block):
         if calls is not None:
             return calls
 
-    # Fallback: tolerate stray trailing text after a valid JSON array/object (e.g. `[...}] extra`).
-    decoder = json.JSONDecoder()
-    for candidate in (text, without_trailing_commas, repaired, repaired_no_tc):
-        s = candidate.lstrip()
-        if not s.startswith(('[', '{')):
+    # Fallback: tolerate stray trailing text or newline-separated bare calls without dropping items.
+    seq_seen = set()
+    for candidate in (text, _strip_trailing_commas(text), repaired, _strip_trailing_commas(repaired)):
+        if candidate in seq_seen:
             continue
-        try:
-            value, _ = decoder.raw_decode(s)
-        except ValueError:
-            continue
-        calls = _normalize_calls(value)
+        seq_seen.add(candidate)
+        calls = _decode_sequence(candidate)
         if calls is not None:
             return calls
     return None
@@ -528,30 +622,73 @@ class ReplyParser:
         self.pending = ''
         self.inside = False
         self.finished = False
+        self._parts = []
+        self._tail = ''
+        self._in_string = False
+        self._escaped = False
+
+    def _feed_inside(self, chunk):
+        data = self._tail + chunk
+        self._tail = ''
+        i, n = 0, len(data)
+        close_len = len(CLOSE)
+        while i < n:
+            ch = data[i]
+            if self._in_string:
+                if self._escaped:
+                    self._escaped = False
+                elif ch == '\\':
+                    self._escaped = True
+                elif ch == '"':
+                    self._in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                self._in_string = True
+                i += 1
+            elif ch == '<':
+                if data.startswith(CLOSE, i):
+                    if i:
+                        self._parts.append(data[:i])
+                    block = ''.join(self._parts)
+                    self._parts, self._tail, self.inside, self.finished = [], '', False, True
+                    return [self._block(block)]
+                rem = n - i
+                if rem < close_len and CLOSE.startswith(data[i:]):
+                    if i:
+                        self._parts.append(data[:i])
+                    self._tail = data[i:]
+                    return []
+                i += 1
+            else:
+                i += 1
+        if data:
+            self._parts.append(data)
+        return []
 
     def feed(self, chunk):
         if self.finished:
             return []
+        if self.inside:
+            return self._feed_inside(chunk)
         self.pending += chunk
         events = []
-        if not self.inside:
-            start = self.pending.find(OPEN)
-            if start < 0:
-                # Hold back what could still grow into the opening marker.
-                keep = len(OPEN) - 1
-                if len(self.pending) > keep:
-                    events.append(('text', self.pending[:-keep]))
-                    self.pending = self.pending[-keep:]
-            else:
-                if start:
-                    events.append(('text', self.pending[:start]))
-                self.pending = self.pending[start + len(OPEN):]
-                self.inside = True
-        if self.inside:
-            end = self.pending.find(CLOSE)
-            if end >= 0:
-                events.append(self._block(self.pending[:end]))
-                self.pending, self.inside, self.finished = '', False, True
+        start = self.pending.find(OPEN)
+        if start < 0:
+            # Hold back what could still grow into the opening marker.
+            keep = len(OPEN) - 1
+            if len(self.pending) > keep:
+                events.append(('text', self.pending[:-keep]))
+                self.pending = self.pending[-keep:]
+            return events
+        if start:
+            events.append(('text', self.pending[:start]))
+        initial = self.pending[start + len(OPEN):]
+        self.pending = ''
+        self.inside = True
+        self._parts, self._tail, self._in_string, self._escaped = [], '', False, False
+        if initial:
+            events.extend(self._feed_inside(initial))
         return events
 
     def _block(self, block):
@@ -565,14 +702,23 @@ class ReplyParser:
         if self.finished:
             return []
         self.finished = True
-        left, self.pending = self.pending, ''
         if self.inside:
-            return [self._block(left)] if left.strip() else []
+            left = ''.join(self._parts) + self._tail
+            self._parts, self._tail, self.inside = [], '', False
+            if CLOSE in left:
+                # Unclosed quote inside a malformed block: strip a trailing closing tag if present.
+                tail = left.rfind(CLOSE)
+                if not left[tail + len(CLOSE):].strip():
+                    left = left[:tail]
+            return [self._block(left)] if left.strip() else [('unparsed', '')]
+        left, self.pending = self.pending, ''
         return [('text', left)] if left else []
 
     def abandon(self):
         """The agent gave out before it stopped: text held back is still text, while a half-written
         tool call is no call at all."""
         self.finished = True
-        left, self.pending = self.pending, ''
-        return [] if self.inside or not left else [('text', left)]
+        was_inside = self.inside
+        left = self.pending
+        self.pending, self._parts, self._tail, self.inside = '', [], '', False
+        return [] if was_inside or not left else [('text', left)]

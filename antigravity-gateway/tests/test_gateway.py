@@ -908,6 +908,41 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and len(ext_calls) == 1 and json.loads(ext_calls[0]['arguments']) == {'cmd': 'pwd'},
           (status, ext_calls))
 
+    # Truly unparseable <tool_calls> in streaming mode falls back to text consistently (never silently drops)
+    # and never leaks raw block secrets into the gateway log.
+    said('<tool_calls>not valid json secret_pw_98765</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'broken tool call'}]}],
+    }, timeout=90)
+    unp_evts = frames(raw)
+    unp_msgs = [e['item'] for e in unp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    unp_calls = [e['item'] for e in unp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    check('responses stream: unparsed <tool_calls> falls back to text consistently instead of empty 200',
+          status == 200 and len(unp_calls) == 0 and len(unp_msgs) == 1
+          and 'not valid json secret_pw_98765' in unp_msgs[0]['content'][0]['text'],
+          (status, unp_msgs, unp_calls))
+    gw_log_text = (root / 'gateway.out').read_text(encoding='utf-8', errors='replace') if (root / 'gateway.out').exists() else ''
+    check('gateway log: unparsed diagnostic logs byte count/reason without leaking raw block content',
+          'unparsed <tool_calls> block' in gw_log_text and 'secret_pw_98765' not in gw_log_text,
+          gw_log_text[-400:])
+
+    # Empty [] inside <tool_calls> is rejected as unparsed rather than emitting empty tool_calls.
+    said('Thinking done.<tool_calls>[]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'empty list'}]}],
+    }, timeout=90)
+    emp_evts = frames(raw)
+    emp_msgs = [e['item'] for e in emp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    emp_calls = [e['item'] for e in emp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    check('responses stream: rejects empty <tool_calls>[]</tool_calls> without false commentary phase',
+          status == 200 and len(emp_calls) == 0 and len(emp_msgs) == 1
+          and emp_msgs[0].get('phase') == 'final_answer',
+          (status, emp_msgs, emp_calls))
+
     enabled()
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
