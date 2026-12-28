@@ -928,6 +928,50 @@ def test_native_call():
           [img['data'] for img in anth_rendered['images']] == ['ANTHIMG']
           and '[image attached]' in anth_rendered['text'], anth_rendered['images'])
 
+    # parse_calls: non-standard JS/Python escapes (\x27, \', regex \| / \d), valid \\x27 preservation,
+    # raw newlines inside strings, trailing garbage after JSON array, and multi bare-object preservation.
+    hex_block = r'[{"name": "exec_command", "arguments": {"cmd": "python3 -c \"print(m[\x27Name\x27])\""}}, {"name": "exec_command", "arguments": {"cmd": "ls"}}]'
+    hex_calls = emulate.parse_calls(hex_block)
+    check('parse_calls: repairs \\x27 hex escape inside JSON string without dropping sibling calls',
+          hex_calls is not None and len(hex_calls) == 2
+          and hex_calls[0]['arguments']['cmd'] == 'python3 -c "print(m[\'Name\'])"'
+          and hex_calls[1]['arguments']['cmd'] == 'ls', hex_calls)
+
+    valid_esc_block = r'[{"name": "exec_command", "arguments": {"cmd": "echo \\x27keep\\x27"}}]'
+    valid_esc_calls = emulate.parse_calls(valid_esc_block)
+    check('parse_calls: preserves already-valid \\\\x27 verbatim',
+          valid_esc_calls is not None and valid_esc_calls[0]['arguments']['cmd'] == r'echo \x27keep\x27', valid_esc_calls)
+
+    regex_esc_block = r'[{"name": "exec_command", "arguments": {"cmd": "rg -n \'foo\|bar\d+\' C:\Users\demo"}}]'
+    regex_esc_calls = emulate.parse_calls(regex_esc_block)
+    check('parse_calls: repairs \\\' and unescaped regex/path backslashes',
+          regex_esc_calls is not None
+          and regex_esc_calls[0]['arguments']['cmd'] == r"rg -n 'foo\|bar\d+' C:\Users\demo", regex_esc_calls)
+
+    trailing_garbage = '[{"name": "exec_command", "arguments": {"cmd": "ps -ef | head -15"}}] absolut'
+    trailing_calls = emulate.parse_calls(trailing_garbage)
+    check('parse_calls: recovers valid JSON array with stray trailing text',
+          trailing_calls is not None and len(trailing_calls) == 1
+          and trailing_calls[0]['arguments']['cmd'] == 'ps -ef | head -15', trailing_calls)
+
+    combined_bad = r'[{"name": "exec_command", "arguments": {"cmd": "echo \x27hi\x27"}}] trailing'
+    combined_calls = emulate.parse_calls(combined_bad)
+    check('parse_calls: repairs both invalid escape and trailing text together',
+          combined_calls is not None and combined_calls[0]['arguments']['cmd'] == "echo 'hi'", combined_calls)
+
+    bare_multi = '{"name": "a", "arguments": {"x": 1}}, {"name": "b", "arguments": {"x": 2}}'
+    bare_multi_calls = emulate.parse_calls(bare_multi)
+    check('parse_calls: keeps all comma-separated bare call objects',
+          bare_multi_calls is not None and [c['name'] for c in bare_multi_calls] == ['a', 'b'], bare_multi_calls)
+
+    raw_nl_block = '[{"name": "exec_command", "arguments": {"cmd": "echo a\necho b"}}]'
+    raw_nl_calls = emulate.parse_calls(raw_nl_block)
+    check('parse_calls: repairs raw newline inside JSON string',
+          raw_nl_calls is not None and raw_nl_calls[0]['arguments']['cmd'] == 'echo a\necho b', raw_nl_calls)
+
+    check('parse_calls: still rejects genuinely unparseable garbage',
+          emulate.parse_calls('not json at all') is None and emulate.parse_calls('[{"broken": 1}]') is None)
+
 
 async def main():
     await test_plain()

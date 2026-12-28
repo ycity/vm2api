@@ -388,23 +388,133 @@ def assistant_message(reply, tool_kinds=None):
     return {'role': 'assistant', 'content': content, 'tool_calls': calls}
 
 
+_HEX = frozenset('0123456789abcdefABCDEF')
+_VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
+
+
+def _repair_json_strings(text):
+    """Repair common non-standard escapes and raw control chars inside JSON string literals.
+
+    Models occasionally slip into JS/Python string syntax inside <tool_calls> JSON (e.g. \\x27
+    for a single quote, \\', or unescaped regex/path backslashes like \\d / \\|). Standard valid
+    escapes (including \\\\x27) are preserved verbatim.
+    """
+    out = []
+    in_string = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            in_string = False
+            i += 1
+        elif ch == '\\':
+            if i + 1 >= n:
+                out.append('\\\\')
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt in _VALID_JSON_ESCAPES:
+                out.append('\\')
+                out.append(nxt)
+                i += 2
+            elif nxt == 'u':
+                if i + 6 <= n and all(c in _HEX for c in text[i + 2:i + 6]):
+                    out.append(text[i:i + 6])
+                    i += 6
+                else:
+                    out.append('\\\\u')
+                    i += 2
+            elif nxt == 'x':
+                if i + 4 <= n and all(c in _HEX for c in text[i + 2:i + 4]):
+                    out.append('\\u00' + text[i + 2:i + 4])
+                    i += 4
+                else:
+                    out.append('\\\\x')
+                    i += 2
+            elif nxt == "'":
+                out.append("'")
+                i += 2
+            else:
+                out.append('\\\\')
+                out.append(nxt)
+                i += 2
+        elif ch == '\n':
+            out.append('\\n')
+            i += 1
+        elif ch == '\r':
+            out.append('\\r')
+            i += 1
+        elif ch == '\t':
+            out.append('\\t')
+            i += 1
+        elif ord(ch) < 0x20:
+            out.append('\\u%04x' % ord(ch))
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _normalize_calls(value):
+    if isinstance(value, dict):
+        value = [value]
+    if isinstance(value, list) and all(isinstance(item, dict) and isinstance(item.get('name'), str) for item in value):
+        return [{'name': item['name'], 'arguments': item.get('arguments', {})} for item in value]
+    return None
+
+
 def parse_calls(block):
     """The content of a <tool_calls> block as a list of calls, or None if it will not parse."""
     text = re.sub(r'^```(?:json)?\s*|\s*```$', '', block.strip())
+    if not text:
+        return None
     without_trailing_commas = re.sub(r',\s*([}\]])', r'\1', text)
-    candidates = [text, without_trailing_commas]
+    repaired = _repair_json_strings(text)
+    repaired_no_tc = re.sub(r',\s*([}\]])', r'\1', repaired)
+
+    full_candidates = [text, without_trailing_commas]
     if text.startswith('{'):
-        # A single call written as a bare object instead of a one-element array.
-        candidates += ['[' + text + ']', '[' + without_trailing_commas + ']']
-    for candidate in candidates:
+        # A single call (or comma-separated calls) written as bare object(s) instead of an array.
+        full_candidates += ['[' + text + ']', '[' + without_trailing_commas + ']']
+    if repaired != text:
+        full_candidates += [repaired, repaired_no_tc]
+        if repaired.startswith('{'):
+            full_candidates += ['[' + repaired + ']', '[' + repaired_no_tc + ']']
+
+    seen = set()
+    for candidate in full_candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         try:
             value = json.loads(candidate)
         except ValueError:
             continue
-        if isinstance(value, dict):
-            value = [value]
-        if isinstance(value, list) and all(isinstance(item, dict) and isinstance(item.get('name'), str) for item in value):
-            return [{'name': item['name'], 'arguments': item.get('arguments', {})} for item in value]
+        calls = _normalize_calls(value)
+        if calls is not None:
+            return calls
+
+    # Fallback: tolerate stray trailing text after a valid JSON array/object (e.g. `[...}] extra`).
+    decoder = json.JSONDecoder()
+    for candidate in (text, without_trailing_commas, repaired, repaired_no_tc):
+        s = candidate.lstrip()
+        if not s.startswith(('[', '{')):
+            continue
+        try:
+            value, _ = decoder.raw_decode(s)
+        except ValueError:
+            continue
+        calls = _normalize_calls(value)
+        if calls is not None:
+            return calls
     return None
 
 

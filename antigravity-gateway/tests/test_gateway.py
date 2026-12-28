@@ -878,6 +878,36 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and msg.get('content') == 'Checking repository status first.'
           and len(msg.get('tool_calls') or []) == 1 and msg['tool_calls'][0]['function']['name'] == 'exec_command',
           body)
+
+    # ---- streaming recovery when model emits \x27 hex escape or trailing text inside <tool_calls>
+    said(r'进度更新，马上核对。<tool_calls>[{"name":"exec_command","arguments":{"cmd":"python3 -c \"print(m[\x27Name\x27])\""}},{"name":"exec_command","arguments":{"cmd":"ls"}}]</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'verify certs'}]}],
+    }, timeout=90)
+    rec_evts = frames(raw)
+    rec_calls = [e['item'] for e in rec_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    rec_msgs = [e['item'] for e in rec_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    check('responses stream: recovers \\x27 escaped <tool_calls> without dropping calls or commentary',
+          status == 200 and len(rec_calls) == 2
+          and json.loads(rec_calls[0]['arguments']) == {'cmd': 'python3 -c "print(m[\'Name\'])"'}
+          and json.loads(rec_calls[1]['arguments']) == {'cmd': 'ls'}
+          and len(rec_msgs) == 1 and rec_msgs[0].get('phase') == 'commentary',
+          (status, rec_calls, rec_msgs))
+
+    said('Checking.<tool_calls>[{"name":"exec_command","arguments":{"cmd":"pwd"}}] extra</tool_calls>')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'where am i'}]}],
+    }, timeout=90)
+    ext_evts = frames(raw)
+    ext_calls = [e['item'] for e in ext_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    check('responses stream: recovers <tool_calls> with trailing garbage after JSON array',
+          status == 200 and len(ext_calls) == 1 and json.loads(ext_calls[0]['arguments']) == {'cmd': 'pwd'},
+          (status, ext_calls))
+
     enabled()
     for name in names:
         replies[name].write_text('Hello from %s.' % name)

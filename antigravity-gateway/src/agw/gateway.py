@@ -662,6 +662,8 @@ class Gateway:
                     streamed_thought[0] += item[1]
                 if item[0] == 'unparsed':
                     had_unparsed[0] = True
+                    log('gateway', '%s: unparsed <tool_calls> block (%d bytes): %s' % (
+                        env.name, len(item[1]), acp.scrub(item[1], 160)))
                 if item[0] == 'tool_calls':
                     item = ('tool_calls', [{'id': new_id('call'), 'name': call['name'],
                                             'arguments': call['arguments'] if isinstance(call['arguments'], str)
