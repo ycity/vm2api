@@ -979,6 +979,39 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': counted_msg})
     check('synthetic auth-expired guard: real turn with measured usage still returns 200',
           status == 200 and 'Authentication expired' in chat_text(raw), (status, raw[:300]))
+
+    # 1b) Synthetic agent executor context-budget error (official agy 1.5.31 behavior when
+    #     systemPrompt.append + user message exceeds trajectory token budget) must be intercepted
+    #     as 400 context_length_exceeded without blaming or marking the environment reauth_required,
+    #     both with zero usage (cold-start failure) and with measured usage (mid-loop step-2 failure).
+    budget_banner = '⚠ agent executor error: generating and executing: serializing trajectory: no messages fit within the context token budget'
+    check('synthetic_reply_state: classifies executor context-budget, generic executor, chunked prefixes, and normal prose',
+          gw_mod.synthetic_reply_state(budget_banner) == 'context_too_long'
+          and gw_mod.synthetic_reply_state('⚠ agent ') == 'maybe'
+          and gw_mod.synthetic_reply_state('⚠ agent executor error:') == 'maybe'
+          and gw_mod.synthetic_reply_state('⚠ agent executor error: generating and executing:') == 'executor_error'
+          and gw_mod.synthetic_reply_state(budget_banner + '\nFollow-up line') == 'normal'
+          and gw_mod.synthetic_reply_state('agent executor error: serializing trajectory: no messages fit within the context token budget') == 'normal')
+    said('alpha', budget_banner)
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    body = json.loads(raw)
+    check('synthetic executor context-budget error (no usage): intercepted as 400 context_length_exceeded',
+          status == 400 and not kind.startswith('text/event-stream') and body['code'] == 'context_length_exceeded',
+          (status, raw[:300]))
+    check('synthetic executor context-budget error: environment stays authorized and admitted',
+          op('get', {'id': alpha})[1].get('auth_state') == 'authorized'
+          and op('infer-admit', {'id': alpha})[1].get('allowed') is True, op('get', {'id': alpha})[1])
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': counted_msg})
+    body = json.loads(raw)
+    check('synthetic executor context-budget error (with measured usage): still intercepted as 400 context_length_exceeded',
+          status == 400 and not kind.startswith('text/event-stream') and body['code'] == 'context_length_exceeded',
+          (status, raw[:300]))
+    said('alpha', '⚠ agent executor error: unexpected internal pipeline failure')
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    body = json.loads(raw)
+    check('synthetic generic executor error (no usage): intercepted as 502 gemini_inference_failed without reauth_required',
+          status == 502 and not kind.startswith('text/event-stream') and body['code'] == 'gemini_inference_failed'
+          and op('get', {'id': alpha})[1].get('auth_state') == 'authorized', (status, raw[:300]))
     said('alpha', 'Hello from alpha.')
 
     # 2) WebUI login-only virtual terminal: login!=True still refused 400; login=True drives OAuth end-to-end.

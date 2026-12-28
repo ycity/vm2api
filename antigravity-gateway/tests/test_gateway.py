@@ -969,6 +969,66 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
 
+    # ---- synthetic agent executor error interception & session eviction
+    budget_err = '⚠ agent executor error: generating and executing: serializing trajectory: no messages fit within the context token budget'
+    said('Initial warm answer.')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'budget-evict-thread',
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 1'}]}],
+    })
+    ev1_sid = all_hits()[-1].get('session_id')
+    check('executor budget test turn 1 opens reusable session', status == 200 and bool(ev1_sid), (status, ev1_sid))
+    said(budget_err)
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'budget-evict-thread',
+        'input': [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 1'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Initial warm answer.'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 2 huge'}]},
+        ],
+    })
+    ev2_body = json.loads(raw)
+    check('executor context-budget error on warm turn: returns 400 context_length_exceeded and keeps env idle',
+          status == 400 and ev2_body['error']['code'] == 'context_length_exceeded'
+          and ev2_body['error']['type'] == 'invalid_request_error'
+          and {env['state'] for env in admin()['environments']} == {'idle'}, (status, raw[:300]))
+    said('Recovered after compact.')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'budget-evict-thread',
+        'input': [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 1'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Initial warm answer.'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 2 huge'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'turn 3 retry'}]},
+        ],
+    })
+    ev3_hit = all_hits()[-1]
+    check('executor context-budget error evicted poisoned warm session (next turn cold-starts)',
+          status == 200 and ev3_hit.get('reused') is False and ev3_hit.get('session_id') != ev1_sid, ev3_hit)
+
+    said(budget_err)
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'budget-cold-thread',
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'cold huge'}]}],
+    })
+    ev_cold_sid = all_hits()[-1].get('session_id')
+    check('executor context-budget error on cold start: returns 400 context_length_exceeded',
+          status == 400 and json.loads(raw)['error']['code'] == 'context_length_exceeded', (status, raw[:300]))
+    said('Fresh after cold failure.')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'budget-cold-thread',
+        'input': [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'cold huge'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': budget_err}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'next turn'}]},
+        ],
+    })
+    ev_cold2_hit = all_hits()[-1]
+    check('executor context-budget error on cold start did not cache dead session',
+          status == 200 and ev_cold2_hit.get('reused') is False and ev_cold2_hit.get('session_id') != ev_cold_sid, ev_cold2_hit)
+    for name in replies:
+        replies[name].write_text('Hello from %s.' % name)
+
     # ---- malformed requests
     check('unknown endpoint is 404', call(port, 'POST', '/v1/nothing', {})[0] == 404)
     status, raw = call(port, 'POST', '/v1/chat/completions', {})

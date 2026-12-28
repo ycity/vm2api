@@ -49,14 +49,16 @@ THOUGHT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh']
 COMBINED = re.compile(r'^(?P<base>.+)-(?P<effort>minimal|low|medium|high|xhigh)$')
 REFUSALS = {'bad-request': (400, 'invalid_request_error'), 'bad-model': (404, 'model_not_found')}
 # Failures that are the request's own fault: the environment is not blamed, and no other one is tried.
-REQUEST_FAULT = ('agent_tool_use', 'context_too_long', 'model_not_found', 'invalid_request_error')
+REQUEST_FAULT = ('agent_tool_use', 'agent_executor_error', 'context_too_long', 'model_not_found', 'invalid_request_error')
 QUOTA = re.compile(r'quota|rate.?limit|resource[ _-]?exhaust|too many requests|\b429\b|exhausted|out of credits|try again in', re.I)
 AUTH = re.compile(r'authenticat|sign[ -]?in|\blog[ -]?in\b|unauthori[sz]ed|credential|verification|permission denied|forbidden', re.I)
 # Official `agy 1.5.31` does not raise an ACP JSON-RPC error when its OAuth refresh token is
-# revoked (`invalid_grant`) and the cached access token expires: instead it finishes `session/prompt`
-# with `stopReason: "end_turn"`, zero usage (`usage` absent, `used: 0`), and a short synthetic text
-# chunk such as `⚠ Authentication expired. Please log back in.`. Catch it before flushing text so
-# neither the caller nor vm2api sees a bogus HTTP 200.
+# revoked (`invalid_grant`) and the cached access token expires, or when the internal agent
+# executor fails trajectory serialization (e.g. `no messages fit within the context token budget`):
+# instead it finishes `session/prompt` with `stopReason: "end_turn"` and a short synthetic text
+# chunk such as `⚠ Authentication expired. Please log back in.` or `⚠ agent executor error: ...`.
+# Catch these before flushing text so neither the caller nor vm2api sees a bogus HTTP 200 or keeps
+# a poisoned session cached.
 AUTH_EXPIRED_REPLY = re.compile(
     r'^\s*(?:⚠\s*)?(?:authentication\s+expired\.?\s*please\s+log\s+back\s+in\.?'
     r'|please\s+sign\s+in\s+to\s+(?:continue|view\s+account|use\s+antigravity)\b[^\n]{0,120})$',
@@ -66,7 +68,14 @@ _AUTH_EXPIRED_PREFIXES = (
     'authentication expired. please log back in.',
     'please sign in to ',
 )
-LIMIT = re.compile(r'prompt is too (?:long|large)|exceeds|too many tokens|context (?:length|window)', re.I)
+EXECUTOR_ERROR_REPLY = re.compile(r'^\s*⚠\s*agent\s+executor\s+error:\s*(.+?)\s*$', re.I)
+_EXECUTOR_ERROR_PREFIX = 'agent executor error:'
+_MAX_SYNTH_LINE = 420
+LIMIT = re.compile(
+    r'prompt is too (?:long|large)|exceeds|too many tokens'
+    r'|context (?:length|window|token\s+budget)|no\s+messages\s+fit\s+within\s+the\s+context',
+    re.I,
+)
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 GEMINI_MODES = {'generateContent': 'chat', 'streamGenerateContent': 'stream', 'countTokens': 'count'}
 FAILOVER = ('environment_needs_login', 'quota_exhausted', 'environment_failed', 'environment_unreachable')   # the environment's fault, not the request's
@@ -115,26 +124,54 @@ def native_tool_name(update, entry=None):
     return found.group(1) if found else ''
 
 
-def auth_expired_reply_state(buf):
-    """Classify a leading un-flushed assistant buffer:
-      'expired' — matches the CLI's synthetic auth-expired reply;
-      'maybe'   — still short enough to become one on the next chunk;
-      'normal'  — ordinary model output, flush immediately."""
+def synthetic_reply_state(buf):
+    """Classify a leading un-flushed assistant buffer from the official CLI:
+      'auth_expired'     — synthetic auth-expired reply;
+      'context_too_long' — synthetic `⚠ agent executor error:` reporting context budget exhaustion;
+      'executor_error'   — other synthetic single-line `⚠ agent executor error:` banner;
+      'maybe'            — still short enough to become one of the above on the next chunk;
+      'normal'           — ordinary model output, flush immediately."""
     stripped = buf.strip()
     if not stripped:
         return 'maybe'
-    if AUTH_EXPIRED_REPLY.match(stripped):
-        return 'expired'
-    if len(stripped) > 96 or '\n' in stripped:
+    if '\n' in stripped or '\r' in stripped or len(stripped) > _MAX_SYNTH_LINE:
         return 'normal'
+    if AUTH_EXPIRED_REPLY.match(stripped):
+        return 'auth_expired'
+    matched = EXECUTOR_ERROR_REPLY.match(stripped)
+    if matched:
+        return 'context_too_long' if LIMIT.search(matched.group(1)) else 'executor_error'
     lower = stripped.lower()
     if lower == '⚠':
         return 'maybe'
+    has_warn = lower.startswith('⚠')
     cleaned = lower.lstrip('⚠').lstrip()
     if not cleaned:
         return 'maybe'
-    if any(prefix.startswith(cleaned) or cleaned.startswith(prefix) for prefix in _AUTH_EXPIRED_PREFIXES):
+    if len(stripped) <= 96 and any(prefix.startswith(cleaned) or cleaned.startswith(prefix)
+                                   for prefix in _AUTH_EXPIRED_PREFIXES):
         return 'maybe'
+    if has_warn and (_EXECUTOR_ERROR_PREFIX.startswith(cleaned) or cleaned.startswith(_EXECUTOR_ERROR_PREFIX)):
+        return 'maybe'
+    return 'normal'
+
+
+def auth_expired_reply_state(buf):
+    """Backwards-compatible classifier for synthetic auth-expired replies only."""
+    state = synthetic_reply_state(buf)
+    if state == 'auth_expired':
+        return 'expired'
+    if state == 'maybe':
+        stripped = buf.strip()
+        lower = stripped.lower()
+        if not stripped or lower == '⚠':
+            return 'maybe'
+        cleaned = lower.lstrip('⚠').lstrip()
+        if not cleaned:
+            return 'maybe'
+        if len(stripped) <= 96 and any(prefix.startswith(cleaned) or cleaned.startswith(prefix)
+                                       for prefix in _AUTH_EXPIRED_PREFIXES):
+            return 'maybe'
     return 'normal'
 
 
@@ -636,14 +673,14 @@ class Gateway:
             stop = {'stopReason': 'end_turn'}
             had_unparsed = [False]
             native = {}
-            auth_buf = ['']
-            auth_checked = [False]
+            synth_buf = ['']
+            synth_checked = [False]
 
-            def flush_auth_buf():
-                if not auth_checked[0]:
-                    auth_checked[0] = True
-                    held = auth_buf[0]
-                    auth_buf[0] = ''
+            def flush_synth_buf():
+                if not synth_checked[0]:
+                    synth_checked[0] = True
+                    held = synth_buf[0]
+                    synth_buf[0] = ''
                     if held:
                         for item in parser.feed(held):
                             shape(item)
@@ -682,22 +719,20 @@ class Gateway:
                     case = update.get('sessionUpdate')
                     if case == 'agent_message_chunk' and (update.get('content') or {}).get('type') == 'text':
                         chunk = update['content'].get('text') or ''
-                        if not auth_checked[0]:
-                            if reply.thought:
-                                auth_checked[0] = True
-                            else:
-                                auth_buf[0] += chunk
-                                if auth_expired_reply_state(auth_buf[0]) != 'normal':
-                                    return
-                                auth_checked[0] = True
-                                chunk = auth_buf[0]
-                                auth_buf[0] = ''
+                        if not synth_checked[0]:
+                            synth_buf[0] += chunk
+                            if synthetic_reply_state(synth_buf[0]) != 'normal':
+                                return
+                            synth_checked[0] = True
+                            chunk = synth_buf[0]
+                            synth_buf[0] = ''
                         for item in parser.feed(chunk):
                             shape(item)
                     elif case == 'agent_thought_chunk' and (update.get('content') or {}).get('type') == 'text':
                         thought_text = update['content'].get('text') or ''
                         if thought_text:
-                            flush_auth_buf()
+                            if synth_buf[0]:
+                                flush_synth_buf()
                             shape(('thought', thought_text))
                     elif case == 'usage_update':
                         usage = normalise_usage(update.get('usage'))
@@ -786,7 +821,7 @@ class Gateway:
                 # is stopped. Its session is closed by the environment and cannot be continued.
                 await asyncio.shield(self._cancel(env, run_id))
                 active_run_id[0] = None
-                flush_auth_buf()
+                flush_synth_buf()
                 for item in parser.finish():
                     shape(item)
                 shape(('tool_calls', [{'id': new_id('call'), 'name': taken.name, 'arguments': taken.arguments}]))
@@ -798,16 +833,31 @@ class Gateway:
             # only estimates from how full the context window is. Taken before the reply is completed,
             # which is when protocols that report usage do so.
             measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
-            if not auth_checked[0]:
-                held_text = auth_buf[0]
-                auth_buf[0] = ''
-                auth_checked[0] = True
-                if held_text and auth_expired_reply_state(held_text) == 'expired' and measured is None and not reply.thought:
-                    log('gateway', '%s: intercepted synthetic auth-expired reply as environment_needs_login (%s)' % (
-                        env.name, acp.scrub(held_text, 120)))
-                    raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
-                                   'environment_needs_login')
+            if not synth_checked[0]:
+                held_text = synth_buf[0]
+                synth_buf[0] = ''
+                synth_checked[0] = True
                 if held_text:
+                    synth_state = synthetic_reply_state(held_text)
+                    if synth_state == 'auth_expired' and measured is None and not reply.thought:
+                        log('gateway', '%s: intercepted synthetic auth-expired reply as environment_needs_login (%s)' % (
+                            env.name, acp.scrub(held_text, 120)))
+                        raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
+                                       'environment_needs_login')
+                    if synth_state == 'context_too_long' and not answer_shown[0] and not reply.tool_calls:
+                        log('gateway', '%s: intercepted synthetic context-budget error as context_too_long (%s)' % (
+                            env.name, acp.scrub(held_text, 160)))
+                        raise ApiError(400, 'prompt is too long: %s' % acp.scrub(held_text, 200),
+                                       'context_too_long')
+                    if synth_state == 'executor_error' and measured is None and not reply.thought and not answer_shown[0] and not reply.tool_calls:
+                        matched = EXECUTOR_ERROR_REPLY.match(held_text.strip())
+                        detail = matched.group(1) if matched else held_text.strip()
+                        kind, status = classify(detail)
+                        if kind == 'environment_failed':
+                            kind, status = 'agent_executor_error', 502
+                        log('gateway', '%s: intercepted synthetic agent executor error as %s (%s)' % (
+                            env.name, kind, acp.scrub(held_text, 160)))
+                        raise ApiError(status, acp.scrub(held_text, 200), kind)
                     for item in parser.feed(held_text):
                         shape(item)
             if measured:
