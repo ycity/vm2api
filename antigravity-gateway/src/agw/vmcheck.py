@@ -85,7 +85,7 @@ EXPECTED = {
         '499|gemini_inference_cancelled|plain': [499, 'gemini_inference_cancelled', False, False, False, False],
     },
 }
-for _wire, _model in (('anthropic', 'ag-claude-sonnet-5-5'), ('openai-chat', 'gemini-4-neon'), ('openai-responses', 'gemini-4-neon'),
+for _wire, _model in (('anthropic', 'anti-claude-sonnet-5-5'), ('openai-chat', 'gemini-4-neon'), ('openai-responses', 'gemini-4-neon'),
                       ('gemini', 'gemini-4-neon'), ('raw', 'gemini-4-neon')):
     # What a turn looks like on the socket: the envelope holds the request as the client sent it, with
     # the model vm2api chose, and `stream` lifted to true for the protocols that have the field.

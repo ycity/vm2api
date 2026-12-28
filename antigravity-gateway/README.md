@@ -79,7 +79,7 @@ vm2api 不直接管 Gemini 环境，而是通过本机套接字向一个“宿�
 **如果用的是上游的安装器或面板里的升级按钮**：`docker-compose.yml` 每次都会被换成上游模板，上面那行挂载设置随之丢失。把挂载直接写进不会被替换的 `docker-compose.override.yml` 就不怕：在 `services.vm2api.volumes` 下加一行 `- /var/lib/antigravity-gateway/vm2api:/run/vm2api-gemini:ro`（容器内路径相同的挂载会覆盖主文件里的那一条）。
 3. 在 vm2api 的代理页登记环境的出口代理，再认领已经建好的环境：`agw vm2api adopt <名字> --proxy-id <vm2api 里的代理编号>`。以后新建的环境直接在面板里建，不需要这一步。
 
-模型名在面板里按 vm2api 的约定显示：Google 的保持原名（`gemini-4-neon`），其余加 `ag-` 前缀（`ag-claude-sonnet-5-5`）。
+模型名在面板里按 vm2api 的约定显示：Google 的保持原名（`gemini-4-neon`），Claude 加 `anti-` 前缀（`anti-claude-sonnet-5-5`），其余第三方加 `ag-` 前缀（`ag-gpt-oss-120b`）。
 
 宿主适配层随网关一起启动；`/etc/antigravity-gateway/gateway.json` 里写 `"vm2api": false` 可以关掉它。
 

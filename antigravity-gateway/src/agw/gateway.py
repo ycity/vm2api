@@ -570,14 +570,24 @@ class Gateway:
         alias = (self.config.get('models') or {}).get(request.get('model') or '') or {}
         asked = str(alias.get('id') or request.get('model') or self.config.get('default_model') or '')
         model, level = asked, None
-        combined = COMBINED.match(asked)
-        if combined and combined.group('base') in knowledge['models']:
-            model, level = combined.group('base'), combined.group('effort')
-        if knowledge['models'] and model not in knowledge['models'] and model.startswith('ag-') and model[3:] in knowledge['models']:
-            # How vm2api names a model of another maker: `ag-claude-…` for the agent's `claude-…`.
-            model = model[3:]
-        if knowledge['models'] and model not in knowledge['models']:
-            raise ApiError(404, 'model %r is not offered; see /v1/models' % asked, 'model_not_found')
+        if knowledge['models']:
+            # How vm2api names a model of another maker: `anti-claude-…` for Claude (legacy `ag-claude-…`
+            # still accepted for backward compatibility), and `ag-…` for other non-Google models.
+            candidates = [asked]
+            if asked.startswith('anti-claude-'):
+                candidates.append(asked[5:])
+            elif asked.startswith('ag-'):
+                candidates.append(asked[3:])
+            for stem in candidates:
+                combined = COMBINED.match(stem)
+                if combined and combined.group('base') in knowledge['models']:
+                    model, level = combined.group('base'), combined.group('effort')
+                    break
+                if stem in knowledge['models']:
+                    model, level = stem, None
+                    break
+            if model not in knowledge['models']:
+                raise ApiError(404, 'model %r is not offered; see /v1/models' % asked, 'model_not_found')
         wanted = str(alias.get('effort') or request.get('effort') or level or self.config.get('default_effort') or 'medium').lower()
         efforts = {**EFFORTS, **(self.config.get('effort') or {})}
         thought = efforts.get(wanted)

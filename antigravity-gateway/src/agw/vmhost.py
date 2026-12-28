@@ -62,6 +62,7 @@ WIRE_MODULE = {'anthropic': protocols.anthropic, 'openai-chat': protocols.openai
 WIRE_KEYS = {'anthropic': 'messages', 'openai-chat': 'messages', 'openai-responses': 'input', 'gemini': 'contents',
              'raw': 'contents'}
 GOOGLE = re.compile(r'^(gemini|imagen|veo|gemma)')
+CLAUDE = re.compile(r'^claude-')
 STREAM_HEAD = (('Content-Type', 'text/event-stream'), ('Cache-Control', 'no-cache'), ('Connection', 'close'))
 UNSUPPORTED = {
     'authorize-rt': 'refresh tokens cannot be imported: an environment is signed in only through the official Google page',
@@ -157,22 +158,35 @@ class Problem(Exception):
         self.status, self.code = status, code
 
 
+def _base(model):
+    """Strip vm2api's Antigravity routing prefix (`anti-` for Claude, `ag-` for other 3P models)."""
+    if model.startswith('anti-claude-'):
+        return model[5:]
+    if model.startswith('ag-'):
+        return model[3:]
+    return model
+
+
 def public(model):
-    """A model as vm2api names it: Google's models as they are, any other maker's with `ag-` in front."""
-    return model if GOOGLE.match(model) else 'ag-' + model
+    """A model as vm2api names it: Google's models as they are, Claude with `anti-`, and any other maker's with `ag-`."""
+    if GOOGLE.match(model):
+        return model
+    if CLAUDE.match(model):
+        return 'anti-' + model
+    return 'ag-' + model
 
 
 def shown(model):
     """The name vm2api gives a model a caller asked for by any of the names it has here: its own, or
-    the one with `ag-` in front (which then must not get a second one)."""
-    return public(model[3:] if model.startswith('ag-') else model)
+    one already carrying `anti-` / legacy `ag-` (which must not get a second prefix)."""
+    return public(_base(model))
 
 
 def catalog_entry(model):
-    base = model[3:] if model.startswith('ag-') else model
+    base = _base(model)
     if GOOGLE.match(base):
         return {'id': model, 'provider': 'google', 'quota_group': 'gemini-argon-wtu' if 'argon' in base else 'gemini'}
-    if base.startswith('claude'):
+    if CLAUDE.match(base):
         return {'id': model, 'provider': 'anthropic', 'quota_group': '3p'}
     return {'id': model, 'provider': 'openai', 'quota_group': '3p'}
 

@@ -1065,6 +1065,55 @@ def test_native_call():
     check('describe_parse_failure: returns concise non-secret diagnostic without raw content',
           'S3cr3tPass' not in fail_desc and 'admin' not in fail_desc and len(fail_desc) > 0, fail_desc)
 
+    # vmhost model prefixing (vm2api v170+ anti-claude-* contract) and gateway resolve() compatibility.
+    from agw import gateway as gw_mod
+    from agw import vmhost as vmhost_mod
+    from agw.api import ApiError
+    check('vmhost.public: Google bare, Claude anti-, other 3P ag-',
+          vmhost_mod.public('gemini-4-neon') == 'gemini-4-neon'
+          and vmhost_mod.public('claude-sonnet-5-5') == 'anti-claude-sonnet-5-5'
+          and vmhost_mod.public('claude-opus-5-5') == 'anti-claude-opus-5-5'
+          and vmhost_mod.public('gpt-oss-120b') == 'ag-gpt-oss-120b'
+          and vmhost_mod.public('fake-pro') == 'ag-fake-pro')
+    check('vmhost.shown: normalizes bare, anti-claude-*, and legacy ag-claude-* without double prefix',
+          vmhost_mod.shown('claude-sonnet-5-5') == 'anti-claude-sonnet-5-5'
+          and vmhost_mod.shown('anti-claude-sonnet-5-5') == 'anti-claude-sonnet-5-5'
+          and vmhost_mod.shown('ag-claude-sonnet-5-5') == 'anti-claude-sonnet-5-5'
+          and vmhost_mod.shown('ag-fake-pro') == 'ag-fake-pro'
+          and vmhost_mod.shown('anti-foo') == 'ag-anti-foo')
+    check('vmhost.catalog_entry: classifies anti-claude-* as anthropic 3p, Google as google, other as openai 3p',
+          vmhost_mod.catalog_entry('anti-claude-sonnet-5-5') == {'id': 'anti-claude-sonnet-5-5', 'provider': 'anthropic', 'quota_group': '3p'}
+          and vmhost_mod.catalog_entry('gemini-4-neon') == {'id': 'gemini-4-neon', 'provider': 'google', 'quota_group': 'gemini'}
+          and vmhost_mod.catalog_entry('ag-gpt-oss-120b') == {'id': 'ag-gpt-oss-120b', 'provider': 'openai', 'quota_group': '3p'})
+
+    dummy_gw = object.__new__(gw_mod.Gateway)
+    dummy_gw.config = {'models': {}, 'default_model': 'gemini-4-neon', 'default_effort': 'medium', 'effort': {}}
+    knowledge = {
+        'models': ['gemini-4-neon', 'claude-sonnet-5-5', 'claude-opus-5-5', 'gpt-oss-120b', 'fake-pro', 'fake-pro-high'],
+        'levels': {'claude-sonnet-5-5': ['low', 'medium', 'high'], 'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+                   'gpt-oss-120b': ['low', 'medium', 'high'], 'fake-pro': ['low', 'medium', 'high']},
+        'thoughts': ['low', 'medium', 'high'],
+    }
+    check('Gateway.resolve: accepts anti-claude-*, legacy ag-claude-*, ag-gpt-*, bare, and combined effort suffixes',
+          dummy_gw.resolve({'model': 'anti-claude-sonnet-5-5'}, knowledge) == ('claude-sonnet-5-5', 'medium')
+          and dummy_gw.resolve({'model': 'anti-claude-sonnet-5-5-high'}, knowledge) == ('claude-sonnet-5-5', 'high')
+          and dummy_gw.resolve({'model': 'ag-claude-sonnet-5-5'}, knowledge) == ('claude-sonnet-5-5', 'medium')
+          and dummy_gw.resolve({'model': 'ag-claude-sonnet-5-5-high'}, knowledge) == ('claude-sonnet-5-5', 'high')
+          and dummy_gw.resolve({'model': 'claude-sonnet-5-5'}, knowledge) == ('claude-sonnet-5-5', 'medium')
+          and dummy_gw.resolve({'model': 'ag-gpt-oss-120b-low'}, knowledge) == ('gpt-oss-120b', 'low')
+          and dummy_gw.resolve({'model': 'gemini-4-neon-xhigh'}, knowledge) == ('gemini-4-neon', 'xhigh')
+          and dummy_gw.resolve({'model': 'fake-pro-high'}, knowledge) == ('fake-pro', 'high'))
+    bad_raised = []
+    for bad in ('anti-claude-missing', 'ag-no-such-model', 'anti-gpt-oss-120b'):
+        try:
+            dummy_gw.resolve({'model': bad}, knowledge)
+        except ApiError as err:
+            bad_raised.append((bad, err.status, err.kind))
+    check('Gateway.resolve: rejects unknown models and does not strip anti- from non-Claude names',
+          bad_raised == [('anti-claude-missing', 404, 'model_not_found'),
+                         ('ag-no-such-model', 404, 'model_not_found'),
+                         ('anti-gpt-oss-120b', 404, 'model_not_found')], bad_raised)
+
 
 async def main():
     await test_plain()

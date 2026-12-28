@@ -144,9 +144,9 @@ if (!option('--live')) {
   }
 
   const cases = {
-    anthropic: { model: 'ag-claude-sonnet-5-5', body: { model: 'gemini-4-neon', max_tokens: 16, stream: false, system: 'be brief',
+    anthropic: { model: 'anti-claude-sonnet-5-5', body: { model: 'gemini-4-neon', max_tokens: 16, stream: false, system: 'be brief',
       messages: [{ role: 'user', content: 'hi' }], metadata: { user_id: 'u1' }, tools: [{ name: 'f', input_schema: { type: 'object' } }] } },
-    'openai-chat': { model: 'gemini-4-neon', body: { model: 'ag-claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }],
+    'openai-chat': { model: 'gemini-4-neon', body: { model: 'anti-claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }],
       stream_options: { include_usage: true }, tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] } },
     'openai-responses': { model: 'gemini-4-neon', body: { model: 'other', stream: false, input: 'hi', instructions: 'be brief',
       tools: [{ type: 'function', name: 'f', parameters: { type: 'object' } }] } },
