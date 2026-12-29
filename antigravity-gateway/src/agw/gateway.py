@@ -32,7 +32,7 @@ CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
 PROMPT_LIMIT = 191588
 CONTEXT_LIMIT = 4 * 1024 * 1024
 SESSION_TTL = 24 * 3600
-MAX_GW_SESSIONS = 32
+MAX_GW_SESSIONS = 128
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
             'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
@@ -933,6 +933,7 @@ class Gateway:
                                 cached['in_use'] = False
                                 if failure.code != 'session-miss' or shown[0]:
                                     raise
+                                close_sid = cached['session_id']
                             except BaseException:
                                 if env.sessions.get(skey) is cached:
                                     env.sessions.pop(skey, None)

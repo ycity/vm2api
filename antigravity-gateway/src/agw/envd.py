@@ -81,7 +81,8 @@ WIND_DOWN_WAIT = 15
 # ignores the cancel cannot hold a worker until the request's own deadline.
 CANCEL_GRACE = 20
 SESSION_IDLE_SECONDS = 24 * 3600
-MAX_CACHED_SESSIONS = 16
+SESSION_WAIT_SECONDS = 25
+MAX_CACHED_SESSIONS = 48
 MEI_STALE_SECONDS = 1200
 # Each ACP session writes per-session artifacts under conversations/, brain/ and annotations/, plus
 # worker logs under log/ and occasional crash logs under crashes/. Because envd only reuses open
@@ -334,6 +335,7 @@ class Worker:
         self.spawned = 0
         self.sessions = {}
         self.pending_close = set()
+        self.waiters = 0
 
     @property
     def usable(self):
@@ -356,6 +358,7 @@ class Daemon:
         self.max_workers = max(1, min(128, int(os.environ.get('AGW_MAX_WORKERS', '2'))))
         self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
+        self.session_wait_seconds = max(0.0, float(os.environ.get('AGW_SESSION_WAIT_SECONDS', str(SESSION_WAIT_SECONDS))))
         self.profile_retention_seconds = _retention_seconds(os.environ.get('AGW_PROFILE_RETENTION_HOURS'))
         self.acp_agent = _acp_agent_name(os.environ.get('AGW_ACP_AGENT'))
         self._last_profile_sweep = None
@@ -640,9 +643,18 @@ class Daemon:
             self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
             idle = [worker for worker in self.workers if worker.usable and not worker.busy]
             if idle:
-                worker = min(idle, key=lambda item: len(item.sessions))
-                worker.busy = True
-                return worker
+                # Prefer idle workers that do not have a warm-session waiter about to resume,
+                # balancing by fewest cached sessions first and longest-idle first so active
+                # conversations do not pile onto a single worker and collide.
+                unclaimed = [worker for worker in idle if getattr(worker, 'waiters', 0) == 0]
+                if unclaimed:
+                    worker = min(unclaimed, key=lambda item: (len(item.sessions), item.idle_since))
+                    worker.busy = True
+                    return worker
+                if len(self.workers) >= self.max_workers:
+                    worker = min(idle, key=lambda item: (getattr(item, 'waiters', 0), len(item.sessions), item.idle_since))
+                    worker.busy = True
+                    return worker
             if len(self.workers) < self.max_workers:
                 if self.winding and time.monotonic() - waited < WIND_DOWN_WAIT:
                     self.changed.clear()
@@ -669,23 +681,46 @@ class Daemon:
                 pass
 
     async def acquire_session(self, session_id):
-        """Acquire the worker holding an open ACP session, or signal `session-miss` when it is gone
-        or busy while another worker could serve a cold start right away."""
-        while True:
-            self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
-            owner = next((worker for worker in self.workers if worker.usable and session_id in worker.sessions), None)
-            if owner is None:
-                raise rpc.RpcError('session-miss', 'session %s is not open' % session_id)
-            if not owner.busy:
-                owner.busy = True
-                return owner
-            if any(worker.usable and not worker.busy for worker in self.workers) or len(self.workers) < self.max_workers:
-                raise rpc.RpcError('session-miss', 'session %s worker is busy while another worker is free' % session_id)
-            self.changed.clear()
-            try:
-                await asyncio.wait_for(self.changed.wait(), 5)
-            except asyncio.TimeoutError:
-                pass
+        """Acquire the worker holding an open ACP session. If that worker is busy running another
+        turn while other workers are free, wait up to `session_wait_seconds` before falling back to
+        `session-miss` so concurrent turns do not evict and cold-start warm long-context sessions."""
+        wait_limit = max(0.0, float(getattr(self, 'session_wait_seconds', SESSION_WAIT_SECONDS)))
+        started = time.monotonic()
+        deadline = started + wait_limit
+        waited_on = None
+        try:
+            while True:
+                self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
+                owner = next((worker for worker in self.workers if worker.usable and session_id in worker.sessions), None)
+                if owner is None:
+                    raise rpc.RpcError('session-miss', 'session %s is not open' % session_id)
+                if not owner.busy:
+                    owner.busy = True
+                    waited = time.monotonic() - started
+                    if waited >= 0.5:
+                        log('envd', 'session %s waited %.1fs for worker %d and reused warm session' % (
+                            session_id, waited, owner.number))
+                    return owner
+                if waited_on is not owner:
+                    if waited_on is not None:
+                        waited_on.waiters = max(0, getattr(waited_on, 'waiters', 1) - 1)
+                    owner.waiters = getattr(owner, 'waiters', 0) + 1
+                    waited_on = owner
+                has_other_capacity = (any(worker.usable and not worker.busy for worker in self.workers)
+                                      or len(self.workers) < self.max_workers)
+                remaining = deadline - time.monotonic()
+                if has_other_capacity and remaining <= 0:
+                    raise rpc.RpcError('session-miss', 'session %s worker stayed busy for %.1fs while another worker is free' % (
+                        session_id, wait_limit))
+                timeout = min(remaining, 5.0) if has_other_capacity else 5.0
+                self.changed.clear()
+                try:
+                    await asyncio.wait_for(self.changed.wait(), max(0.01, timeout))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if waited_on is not None:
+                waited_on.waiters = max(0, getattr(waited_on, 'waiters', 1) - 1)
 
     async def _close_cached_entry(self, entry):
         try:

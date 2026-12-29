@@ -646,6 +646,86 @@ def test_gateway_agent_provisioning():
             envd.gemini_dir = original
 
 
+async def test_session_wait_and_worker_balance():
+    """Warm sessions wait briefly for their busy worker instead of cold-starting, fall back after
+    `session_wait_seconds`, clean up `waiters` on cancel, and cold starts spread across idle workers."""
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root, workers=2)
+        state.session_wait_seconds = 5.0
+
+        # 1) Create a warm session on worker 1.
+        r1 = await state.op_run({'blocks': [{'type': 'text', 'text': 'seed'}], 'run_id': 'w_seed',
+                                 'model': 'm1', 'keep_session': True, 'timeout': 30}, nothing)
+        sid = r1['session_id']
+        w1 = state.workers[0]
+        check('session wait: seed session opened on worker 1', sid in w1.sessions and w1.waiters == 0)
+
+        # 2) Occupy worker 1 with a SLOW turn, then request warm reuse of `sid` while worker 2 could be spawned.
+        busy_task, busy_seen = start(state, 'w_busy', 'SLOW')
+        check('session wait: blocking turn started on worker 1',
+              await until(lambda: busy_seen['updates'] >= 2) and busy_seen['worker'] == 1, busy_seen)
+        reuse_seen = {'worker': None}
+        reuse_task = asyncio.create_task(state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'warm follow-up'}], 'run_id': 'w_reuse',
+             'model': 'm1', 'reuse_session_id': sid, 'keep_session': True, 'timeout': 30},
+            lambda evt: reuse_seen.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None))
+        check('session wait: warm reuse waits on worker 1 without spawning worker 2',
+              await until(lambda: w1.waiters == 1, 3) and len(state.workers) == 1, (w1.waiters, len(state.workers)))
+        # Release worker 1; the waiting warm session should resume and reuse `sid` cleanly.
+        await state.op_cancel({'run_id': 'w_busy'}, nothing)
+        _, reuse_out = await asyncio.gather(finished(busy_task), finished(reuse_task))
+        check('session wait: resumed warm session on worker 1 after brief wait',
+              isinstance(reuse_out, dict) and reuse_out.get('reused') is True and reuse_out.get('session_id') == sid
+              and reuse_seen['worker'] == 1 and w1.waiters == 0 and len(state.workers) == 1,
+              (reuse_out, reuse_seen, w1.waiters, len(state.workers)))
+
+        # 3) If owner stays busy past `session_wait_seconds` while another worker can serve, fall back to session-miss.
+        state.session_wait_seconds = 0.25
+        busy2, seen2 = start(state, 'w_busy2', 'SLOW')
+        await until(lambda: seen2['updates'] >= 2)
+        t0 = time.monotonic()
+        miss_task = asyncio.create_task(state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'timeout reuse'}], 'run_id': 'w_miss',
+             'model': 'm1', 'reuse_session_id': sid, 'keep_session': True, 'timeout': 30}, nothing))
+        miss_out = await finished(miss_task)
+        elapsed = time.monotonic() - t0
+        check('session wait: falls back to session-miss after wait budget expires and clears waiters',
+              miss_out == 'session-miss' and elapsed >= 0.2 and w1.waiters == 0, (miss_out, round(elapsed, 2), w1.waiters))
+
+        # 4) Cancelling while waiting in acquire_session drops cleanly and clears waiters.
+        state.session_wait_seconds = 10.0
+        cancel_task = asyncio.create_task(state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'cancel reuse'}], 'run_id': 'w_cancel_wait',
+             'model': 'm1', 'reuse_session_id': sid, 'keep_session': True, 'timeout': 30}, nothing))
+        await until(lambda: w1.waiters == 1, 3)
+        ans = await state.op_cancel({'run_id': 'w_cancel_wait'}, nothing)
+        cancel_out = await finished(cancel_task)
+        check('session wait: cancel while waiting resets waiters',
+              ans == {'found': True} and cancel_out == 'cancelled' and w1.waiters == 0, (ans, cancel_out, w1.waiters))
+
+        # 5) While worker 1 is busy, a cold turn spawns worker 2; once both idle with equal session counts,
+        # cold turns alternate (longest-idle first) instead of piling onto worker 1.
+        cold_w2, seen_w2 = start(state, 'w_spawn2', 'plain')
+        await finished(cold_w2)
+        await state.op_cancel({'run_id': 'w_busy2'}, nothing)
+        await finished(busy2)
+        check('worker balance: both workers exist and are idle', len(state.workers) == 2 and all(not w.busy for w in state.workers))
+        w1, w2 = state.workers[0], state.workers[1]
+        # Give both workers the same session count (1 each) and make worker 2 older-idle than worker 1.
+        r_w2_seed = await state.op_run({'blocks': [{'type': 'text', 'text': 'seed w2'}], 'run_id': 'w2_seed',
+                                        'keep_session': True, 'timeout': 30}, nothing)
+        check('worker balance: fewer-sessions worker 2 picked first', r_w2_seed['session_id'] in w2.sessions)
+        w1.idle_since = time.monotonic()
+        w2.idle_since = w1.idle_since - 10.0
+        pick_seen = {'worker': None}
+        await state.op_run({'blocks': [{'type': 'text', 'text': 'pick oldest idle'}], 'run_id': 'w_rr',
+                            'timeout': 30},
+                           lambda evt: pick_seen.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        check('worker balance: equal session count picks longest-idle worker instead of always worker 1',
+              pick_seen['worker'] == 2, pick_seen)
+        await close(state)
+
+
 async def main():
     test_usage_answer()
     test_usage_command()
@@ -654,6 +734,7 @@ async def main():
     await test_usage_not_beside_a_turn()
     await test_notices_are_taken()
     await test_stateful_sessions()
+    await test_session_wait_and_worker_balance()
     await test_profile_retention_prune()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()
