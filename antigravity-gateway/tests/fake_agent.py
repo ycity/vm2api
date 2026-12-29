@@ -166,6 +166,29 @@ for line in sys.stdin:
                 if prefix_mode == 'THOUGHT':
                     update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Retry thought without leaked tool.'}})
                 reply = final.strip()
+            if reply.startswith('UNPARSED_ONCE '):
+                # Simulates an unrecoverable malformed <tool_calls> block on first try (optionally after a
+                # thought or visible text), then succeeding when the gateway retries with the corrective reminder.
+                # Format: `UNPARSED_ONCE [THOUGHT|TEXT] <broken reply> ||| <final reply>`
+                body_spec = reply[len('UNPARSED_ONCE '):]
+                broken_part, _, final = body_spec.partition('|||')
+                prefix_mode = ''
+                if broken_part.startswith('THOUGHT '):
+                    prefix_mode = 'THOUGHT'
+                    broken_part = broken_part[len('THOUGHT '):]
+                elif broken_part.startswith('TEXT '):
+                    prefix_mode = 'TEXT'
+                    broken_part = broken_part[len('TEXT '):]
+                if 'emitted a malformed <tool_calls> JSON block' not in text:
+                    if prefix_mode == 'THOUGHT':
+                        update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Initial thought before malformed block.'}})
+                    elif prefix_mode == 'TEXT':
+                        update(session_id, {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Already streamed prefix. '}})
+                    reply = broken_part.strip()
+                else:
+                    if prefix_mode == 'THOUGHT':
+                        update(session_id, {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': 'Retry thought with valid JSON.'}})
+                    reply = final.strip()
             if reply.startswith('NATIVECALL'):
                 # Like the official agent when the model asks for a tool as a function call of the agent's
                 # own: `NATIVECALL <tool name> [HOW]`. It reports the call, already `in_progress`, the way

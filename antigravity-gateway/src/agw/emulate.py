@@ -31,6 +31,30 @@ def native_tool_retry_reminder(tool_name):
         'is needed, output a plain-text <tool_calls>[...]</tool_calls> JSON block (nothing after </tool_calls>).</gateway_reminder>'
         % (tool_name, tool_name)
     )
+
+
+def unparsed_tool_retry_reminder(reason=''):
+    """Corrective reminder appended when retrying after an unparseable <tool_calls> JSON block."""
+    detail = (' (%s)' % reason) if reason else ''
+    return (
+        '<gateway_reminder>Your previous attempt emitted a malformed <tool_calls> JSON block%s that could '
+        'not be parsed. Re-emit a single valid <tool_calls>[{"name": "...", "arguments": {...}}]</tool_calls> '
+        'JSON block where every double quote (\\"), backslash (\\\\), and newline (\\n) inside string values '
+        'is strictly JSON-escaped (and nothing after </tool_calls>), or answer in plain text if no tool is needed.'
+        '</gateway_reminder>' % detail
+    )
+
+
+def tool_arg_keys(tools):
+    """Map each tool name with a closed declared property schema to its known argument keys."""
+    mapping = {}
+    for tool in tools or []:
+        name = str(tool.get('name') or '').strip()
+        params = tool.get('parameters') or {}
+        props = params.get('properties') if isinstance(params, dict) else None
+        if name and isinstance(props, dict) and props and params.get('additionalProperties') is not True:
+            mapping[name] = frozenset(str(key) for key in props)
+    return mapping
 # Google's upstream cloudcode-pa backend rejects `systemInstruction` containing third-party coding CLI
 # identity headers with a misleading HTTP 429 RESOURCE_EXHAUSTED (which `agy` retries past the 90s
 # timeout -> 504), and strips invisible/zero-width characters before matching (Magpie codeassist.go).
@@ -390,6 +414,256 @@ def assistant_message(reply, tool_kinds=None):
 
 _HEX = frozenset('0123456789abcdefABCDEF')
 _VALID_JSON_ESCAPES = frozenset('"\\/bfnrt')
+_VALUE_STARTERS = frozenset('{["-0123456789tfn')
+_CALL_OBJ_KEYS = frozenset(('name', 'arguments', 'id', 'type'))
+_PRIMITIVE_RE = re.compile(r'(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+
+
+def _skip_ws(text, pos):
+    n = len(text)
+    while pos < n and text[pos] in ' \t\r\n':
+        pos += 1
+    return pos
+
+
+def _scan_simple_string_end(text, pos):
+    """Starting at opening `"` at `pos`, return index of matching unescaped `"` on the same line, or -1."""
+    n = len(text)
+    i = pos + 1
+    while i < n:
+        ch = text[i]
+        if ch == '\\' and i + 1 < n and text[i + 1] in '"\\':
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        if ch in '\r\n':
+            return -1
+        i += 1
+    return -1
+
+
+def _can_close_containers(text, pos, stack, obj_keys_stack, seen_keys_stack):
+    """Verify whether closing containers starting at `pos` (`}` or `]`) reaches a valid JSON continuation."""
+    n = len(text)
+    rem = list(stack)
+    rem_keys = list(obj_keys_stack)
+    rem_seen = list(seen_keys_stack)
+    i = pos
+    popped = 0
+    last_closed = ''
+    while i < n and rem:
+        ch = text[i]
+        if ch == '}' and rem[-1] == '{':
+            rem.pop()
+            rem_keys.pop()
+            rem_seen.pop()
+            popped += 1
+            last_closed = '}'
+            i = _skip_ws(text, i + 1)
+            continue
+        if ch == ']' and rem[-1] == '[':
+            rem.pop()
+            rem_keys.pop()
+            rem_seen.pop()
+            popped += 1
+            last_closed = ']'
+            i = _skip_ws(text, i + 1)
+            continue
+        if ch == ',':
+            nxt = _skip_ws(text, i + 1)
+            if nxt < n and ((text[nxt] == '}' and rem[-1] == '{') or (text[nxt] == ']' and rem[-1] == '[')):
+                i = nxt
+                continue
+            if rem[-1] == '{':
+                return _is_valid_next_object_key(text, nxt, rem, rem_keys, rem_seen)
+            return nxt < n and text[nxt] in _VALUE_STARTERS
+        return False
+    if not popped or rem:
+        return False
+    if i >= n:
+        return True
+    if last_closed == '}':
+        if text[i] == '{':
+            return True
+        if text[i] == ',':
+            nxt = _skip_ws(text, i + 1)
+            return nxt >= n or text[nxt] == '{'
+    tail = text[i:]
+    return '"' not in tail and '}' not in tail and ']' not in tail and '\n' not in tail and '\r' not in tail
+
+
+def _is_valid_next_object_key(text, pos, stack, obj_keys_stack, seen_keys_stack, depth=0):
+    """Check whether `text[pos:]` starts a genuine sibling object key-value pair rather than embedded code."""
+    n = len(text)
+    if pos >= n or text[pos] != '"':
+        return False
+    end_key = _scan_simple_string_end(text, pos)
+    if end_key < 0 or end_key - pos - 1 == 0 or end_key - pos - 1 > 128:
+        return False
+    key = text[pos + 1:end_key]
+    if any(ch in key for ch in '\r\n\t{}[]'):
+        return False
+    if seen_keys_stack and seen_keys_stack[-1] is not None and key in seen_keys_stack[-1]:
+        return False
+    allowed = obj_keys_stack[-1] if obj_keys_stack else None
+    if allowed is not None and key not in allowed:
+        return False
+    colon = _skip_ws(text, end_key + 1)
+    if colon >= n or text[colon] != ':':
+        return False
+    val = _skip_ws(text, colon + 1)
+    if val >= n or text[val] not in _VALUE_STARTERS:
+        return False
+    if depth < 8:
+        end_val = -1
+        if text[val] == '"':
+            q = _scan_simple_string_end(text, val)
+            if q >= 0:
+                end_val = q + 1
+        elif text[val] in '-0123456789tfn':
+            matched = _PRIMITIVE_RE.match(text, val)
+            if matched:
+                end_val = matched.end()
+        if end_val >= 0:
+            after = _skip_ws(text, end_val)
+            if after < n and text[after] == '}':
+                if not _can_close_containers(text, after, stack, obj_keys_stack, seen_keys_stack):
+                    return False
+            elif allowed is None and after < n and text[after] == ',':
+                nxt = _skip_ws(text, after + 1)
+                if nxt < n and text[nxt] == '"':
+                    next_seen = seen_keys_stack
+                    if seen_keys_stack and seen_keys_stack[-1] is not None:
+                        next_seen = seen_keys_stack[:-1] + [seen_keys_stack[-1] | {key}]
+                    if not _is_valid_next_object_key(text, nxt, stack, obj_keys_stack, next_seen, depth + 1):
+                        return False
+    return True
+
+
+def _repair_unescaped_quotes(text, tool_arg_keys=None):
+    """Conservatively escape bare `"` characters inside JSON string literals using container-stack lookahead.
+
+    Only invoked as a fallback after strict JSON parsing and escape repair both fail; never fabricates
+    missing closing quotes or delimiters on truncated blocks.
+    """
+    out = []
+    stack = []
+    obj_keys_stack = []
+    seen_keys_stack = []
+    call_names = []
+    expect_key = []
+    current_key = []
+    in_string = False
+    str_is_key = False
+    str_buf = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if not in_string:
+            out.append(ch)
+            if ch == '"':
+                in_string = True
+                str_is_key = bool(stack and stack[-1] == '{' and expect_key[-1])
+                str_buf = []
+            elif ch == '{':
+                is_call = (stack == ['['] or stack == [])
+                is_args = (len(stack) >= 1 and stack[-1] == '{' and current_key[-1] == 'arguments'
+                           and ((len(stack) == 2 and stack[0] == '[') or len(stack) == 1))
+                stack.append('{')
+                if is_call:
+                    obj_keys_stack.append(_CALL_OBJ_KEYS)
+                elif is_args and tool_arg_keys and call_names and call_names[-1] in tool_arg_keys:
+                    obj_keys_stack.append(tool_arg_keys[call_names[-1]])
+                else:
+                    obj_keys_stack.append(None)
+                seen_keys_stack.append(set())
+                call_names.append(None)
+                expect_key.append(True)
+                current_key.append(None)
+            elif ch == '[':
+                stack.append('[')
+                obj_keys_stack.append(None)
+                seen_keys_stack.append(None)
+                call_names.append(None)
+                expect_key.append(False)
+                current_key.append(None)
+            elif ch == '}' and stack and stack[-1] == '{':
+                stack.pop()
+                obj_keys_stack.pop()
+                seen_keys_stack.pop()
+                call_names.pop()
+                expect_key.pop()
+                current_key.pop()
+            elif ch == ']' and stack and stack[-1] == '[':
+                stack.pop()
+                obj_keys_stack.pop()
+                seen_keys_stack.pop()
+                call_names.pop()
+                expect_key.pop()
+                current_key.pop()
+            elif ch == ':' and stack and stack[-1] == '{':
+                expect_key[-1] = False
+            elif ch == ',' and stack and stack[-1] == '{':
+                expect_key[-1] = True
+                current_key[-1] = None
+            i += 1
+            continue
+        if ch == '\\' and i + 1 < n and text[i + 1] in '"\\':
+            out.append(ch)
+            out.append(text[i + 1])
+            if str_is_key or (stack and current_key[-1] == 'name'):
+                str_buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            j = _skip_ws(text, i + 1)
+            if str_is_key:
+                is_end = (j < n and text[j] == ':')
+            elif j >= n:
+                is_end = True
+            elif not stack:
+                is_end = False
+            else:
+                nxt = text[j]
+                parent = stack[-1]
+                if nxt == '}' and parent == '{':
+                    is_end = _can_close_containers(text, j, stack, obj_keys_stack, seen_keys_stack)
+                elif nxt == ']' and parent == '[':
+                    is_end = _can_close_containers(text, j, stack, obj_keys_stack, seen_keys_stack)
+                elif nxt == ',':
+                    k = _skip_ws(text, j + 1)
+                    if parent == '{':
+                        if k < n and text[k] == '}':
+                            is_end = _can_close_containers(text, k, stack, obj_keys_stack, seen_keys_stack)
+                        else:
+                            is_end = _is_valid_next_object_key(text, k, stack, obj_keys_stack, seen_keys_stack)
+                    else:
+                        if k < n and text[k] == ']':
+                            is_end = _can_close_containers(text, k, stack, obj_keys_stack, seen_keys_stack)
+                        else:
+                            is_end = (k < n and text[k] in _VALUE_STARTERS)
+                else:
+                    is_end = False
+            if is_end:
+                out.append('"')
+                in_string = False
+                if str_is_key and current_key:
+                    key_text = ''.join(str_buf)
+                    current_key[-1] = key_text
+                    if seen_keys_stack[-1] is not None:
+                        seen_keys_stack[-1].add(key_text)
+                elif stack and current_key[-1] == 'name' and ((len(stack) == 2 and stack[0] == '[') or len(stack) == 1):
+                    call_names[-1] = ''.join(str_buf).strip()
+            else:
+                out.append('\\"')
+            i += 1
+            continue
+        out.append(ch)
+        if str_is_key or (stack and current_key[-1] == 'name'):
+            str_buf.append(ch)
+        i += 1
+    return ''.join(out)
 
 
 def _strip_trailing_commas(text):
@@ -576,15 +850,9 @@ def describe_parse_failure(block):
     return 'invalid call schema (%s)' % type(value).__name__
 
 
-def parse_calls(block):
-    """The content of a <tool_calls> block as a list of calls, or None if it will not parse."""
-    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', block.strip())
-    if not text:
-        return None
-    repaired = _repair_json_strings(text)
-
-    full_candidates = _wrap_candidates(text)
-    if repaired != text:
+def _try_parse_candidates(primary, repaired):
+    full_candidates = _wrap_candidates(primary)
+    if repaired != primary:
         full_candidates += _wrap_candidates(repaired)
 
     seen = set()
@@ -602,7 +870,7 @@ def parse_calls(block):
 
     # Fallback: tolerate stray trailing text or newline-separated bare calls without dropping items.
     seq_seen = set()
-    for candidate in (text, _strip_trailing_commas(text), repaired, _strip_trailing_commas(repaired)):
+    for candidate in (primary, _strip_trailing_commas(primary), repaired, _strip_trailing_commas(repaired)):
         if candidate in seq_seen:
             continue
         seq_seen.add(candidate)
@@ -612,13 +880,31 @@ def parse_calls(block):
     return None
 
 
+def parse_calls(block, tool_arg_keys=None):
+    """The content of a <tool_calls> block as a list of calls, or None if it will not parse."""
+    text = re.sub(r'^```(?:json)?\s*|\s*```$', '', block.strip())
+    if not text:
+        return None
+    repaired = _repair_json_strings(text)
+    calls = _try_parse_candidates(text, repaired)
+    if calls is not None:
+        return calls
+
+    # Last-resort repair: escape bare `"` characters inside string values (e.g. prose or code comments
+    # inside shell/patch arguments), then re-run string-escape and trailing-comma normalization.
+    quoted = _repair_unescaped_quotes(text, tool_arg_keys=tool_arg_keys)
+    if quoted != text:
+        return _try_parse_candidates(quoted, _repair_json_strings(quoted))
+    return None
+
+
 class ReplyParser:
     """Splits the agent's streamed reply into text and tool calls while it arrives.
 
     Text is passed on as soon as it cannot be the start of a <tool_calls> block. Whatever follows a
     finished block is dropped: the protocol allows nothing there."""
 
-    def __init__(self):
+    def __init__(self, tool_arg_keys=None):
         self.pending = ''
         self.inside = False
         self.finished = False
@@ -626,6 +912,7 @@ class ReplyParser:
         self._tail = ''
         self._in_string = False
         self._escaped = False
+        self._tool_arg_keys = tool_arg_keys
 
     def _feed_inside(self, chunk):
         data = self._tail + chunk
@@ -692,7 +979,7 @@ class ReplyParser:
         return events
 
     def _block(self, block):
-        calls = parse_calls(block)
+        calls = parse_calls(block, tool_arg_keys=self._tool_arg_keys)
         if calls is None:
             return ('unparsed', block)
         return ('tool_calls', calls)

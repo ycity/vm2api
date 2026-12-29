@@ -908,9 +908,95 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and len(ext_calls) == 1 and json.loads(ext_calls[0]['arguments']) == {'cmd': 'pwd'},
           (status, ext_calls))
 
-    # Truly unparseable <tool_calls> in streaming mode falls back to text consistently (never silently drops)
-    # and never leaks raw block secrets into the gateway log.
+    # Option A: unescaped double quotes inside JSON string arguments are repaired directly on attempt 1 (zero retries).
+    said(r"""<tool_calls>[{"name":"exec_command","arguments":{"cmd":"node - <<'EOF'\n// V3 ("跃流归径" — Route)\nconst s = `<svg id=\"u1\"/>`;\nEOF"}}]</tool_calls>""")
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd',
+                   'parameters': {'type': 'object', 'properties': {'cmd': {'type': 'string'}}}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'render svg'}]}],
+    }, timeout=90)
+    uq_evts = frames(raw)
+    uq_calls = [e['item'] for e in uq_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    uq_msgs = [e['item'] for e in uq_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    check('responses stream: repairs unescaped quotes in <tool_calls> directly with zero retries',
+          status == 200 and len(uq_calls) == 1 and len(uq_msgs) == 0 and len(run_hits('alpha')) == before_h + 1
+          and 'V3 ("跃流归径" — Route)' in json.loads(uq_calls[0]['arguments'])['cmd']
+          and 'id="u1"' in json.loads(uq_calls[0]['arguments'])['cmd'],
+          (status, uq_calls, uq_msgs, len(run_hits('alpha')) - before_h))
+
+    # Option B: unrecoverable malformed <tool_calls> before answer text silently retries once (including after streamed thoughts).
+    said('UNPARSED_ONCE THOUGHT <tool_calls>[{"name":"exec_command","arguments":{"cmd":"trunc</tool_calls> ||| <tool_calls>[{"name":"exec_command","arguments":{"cmd":"echo recovered"}}]</tool_calls>')
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'retry unparsed stream'}]}],
+    }, timeout=90)
+    ur_evts = frames(raw)
+    ur_calls = [e['item'] for e in ur_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    ur_msgs = [e['item'] for e in ur_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    ur_thought = ''.join(e['delta'] for e in ur_evts if e.get('type') == 'response.reasoning_summary_text.delta')
+    h_ur = run_hits('alpha')
+    check('unparsed <tool_calls> (stream after thought): silently retries once and recovers valid function_call',
+          status == 200 and len(ur_calls) == 1 and len(ur_msgs) == 0
+          and json.loads(ur_calls[0]['arguments']) == {'cmd': 'echo recovered'}
+          and 'Initial thought before malformed block.' in ur_thought and 'Retry thought with valid JSON.' in ur_thought
+          and len(h_ur) == before_h + 2
+          and 'malformed <tool_calls> JSON block' in h_ur[-1]['blocks'][0]['text'],
+          (status, ur_calls, ur_msgs, len(h_ur) - before_h))
+
+    # Option B on warm session: malformed <tool_calls> closes the dirty warm session and cold-retries cleanly.
+    said('Warm turn 1 ok.')
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'unparsed-warm-thread',
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'warm step 1'}]}],
+    }, timeout=90)
+    uw1_sid = run_hits('alpha')[-1].get('session_id')
+    said('UNPARSED_ONCE <tool_calls>[{"name":"exec_command","arguments":{"cmd":"trunc ||| <tool_calls>[{"name":"exec_command","arguments":{"cmd":"pwd"}}]</tool_calls>')
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'prompt_cache_key': 'unparsed-warm-thread',
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'warm step 1'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Warm turn 1 ok.'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'warm step 2'}]},
+        ],
+    }, timeout=90)
+    uw_body = json.loads(raw) if status == 200 else {}
+    uw_calls = [item for item in (uw_body.get('output') or []) if item['type'] == 'function_call']
+    h_uw = run_hits('alpha')
+    check('unparsed <tool_calls> (warm session): closes dirty warm session and recovers via cold retry',
+          status == 200 and len(uw_calls) == 1 and json.loads(uw_calls[0]['arguments']) == {'cmd': 'pwd'}
+          and len(h_uw) == before_h + 2 and h_uw[-2].get('reused') is True
+          and h_uw[-1].get('reused') is False and h_uw[-1].get('closed_session_id') == uw1_sid,
+          (status, uw_calls, h_uw[-2:] if len(h_uw) >= 2 else h_uw))
+
+    # Option B: once visible answer text has already streamed live, do NOT retry (no duplicate text).
+    said('UNPARSED_ONCE TEXT <tool_calls>broken_after_text</tool_calls> ||| <tool_calls>[{"name":"exec_command","arguments":{"cmd":"nope"}}]</tool_calls>')
+    before_h = len(run_hits('alpha'))
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'stream': True,
+        'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
+        'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'unparsed after text'}]}],
+    }, timeout=90)
+    uat_evts = frames(raw)
+    uat_msgs = [e['item'] for e in uat_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
+    uat_calls = [e['item'] for e in uat_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
+    check('unparsed <tool_calls> (stream after answer text): does NOT retry once answer text is shown',
+          status == 200 and len(uat_calls) == 0 and len(uat_msgs) == 1
+          and 'Already streamed prefix.' in uat_msgs[0]['content'][0]['text']
+          and 'broken_after_text' in uat_msgs[0]['content'][0]['text']
+          and len(run_hits('alpha')) == before_h + 1,
+          (status, uat_msgs, uat_calls, len(run_hits('alpha')) - before_h))
+
+    # Truly unparseable <tool_calls> in streaming mode caps at 1 retry, falls back to text consistently
+    # (never silently drops), and never leaks raw block secrets into the gateway log.
     said('<tool_calls>not valid json secret_pw_98765</tool_calls>')
+    before_h = len(run_hits('alpha'))
     status, raw = call(port, 'POST', '/v1/responses', {
         'model': 'fake-pro', 'stream': True,
         'tools': [{'type': 'function', 'name': 'exec_command', 'description': 'Run cmd', 'parameters': {'type': 'object'}}],
@@ -919,10 +1005,11 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
     unp_evts = frames(raw)
     unp_msgs = [e['item'] for e in unp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'message']
     unp_calls = [e['item'] for e in unp_evts if e.get('type') == 'response.output_item.done' and e['item']['type'] == 'function_call']
-    check('responses stream: unparsed <tool_calls> falls back to text consistently instead of empty 200',
+    check('responses stream: persistent unparsed <tool_calls> caps at 1 retry and falls back to text',
           status == 200 and len(unp_calls) == 0 and len(unp_msgs) == 1
-          and 'not valid json secret_pw_98765' in unp_msgs[0]['content'][0]['text'],
-          (status, unp_msgs, unp_calls))
+          and 'not valid json secret_pw_98765' in unp_msgs[0]['content'][0]['text']
+          and len(run_hits('alpha')) == before_h + 2,
+          (status, unp_msgs, unp_calls, len(run_hits('alpha')) - before_h))
     gw_log_text = (root / 'gateway.out').read_text(encoding='utf-8', errors='replace') if (root / 'gateway.out').exists() else ''
     check('gateway log: unparsed diagnostic logs byte count/reason without leaking raw block content',
           'unparsed <tool_calls> block' in gw_log_text and 'secret_pw_98765' not in gw_log_text,

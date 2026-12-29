@@ -22,7 +22,8 @@ from . import VERSION, acp, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
 from .emulate import (ReplyParser, assistant_message, config_fingerprint, describe_parse_failure,
-                      message_fingerprint, native_tool_retry_reminder, render, render_delta)
+                      message_fingerprint, native_tool_retry_reminder, render, render_delta,
+                      tool_arg_keys, unparsed_tool_retry_reminder)
 
 CONFIG = os.environ.get('AGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
 # The official CLI (1.5.28) silently truncates any single `session/prompt` user input past 191,588 bytes.
@@ -110,6 +111,16 @@ class LeakedToolRetry(Exception):
     def __init__(self, tool_name, problem):
         super().__init__(tool_name)
         self.tool_name, self.problem = tool_name, problem
+
+
+class UnparsedToolRetry(Exception):
+    """The model emitted a malformed <tool_calls> block that remained unparseable after repair,
+    before any visible answer text or tool call was streamed; retry once in a fresh session."""
+
+    def __init__(self, reason, session_id=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.session_id = session_id
 
 
 def native_tool_name(update, entry=None):
@@ -675,13 +686,15 @@ class Gateway:
         answer_shown = [False]
         streamed_thought = ['']
         names = {str(tool.get('name') or '') for tool in request.get('tools') or []}
+        arg_keys = tool_arg_keys(request.get('tools'))
 
-        async def execute(run_id, params, allow_leaked_retry=False):
+        async def execute(run_id, params, allow_leaked_retry=False, allow_unparsed_retry=False):
             active_run_id[0] = run_id
-            parser, reply = ReplyParser(), Reply()
+            parser, reply = ReplyParser(tool_arg_keys=arg_keys), Reply()
             active_parser[0] = parser
             stop = {'stopReason': 'end_turn'}
             had_unparsed = [False]
+            started_sid = [None]
             native = {}
             synth_buf = ['']
             synth_checked = [False]
@@ -698,8 +711,11 @@ class Gateway:
             def shape(item):
                 if item[0] == 'unparsed':
                     had_unparsed[0] = True
+                    reason = describe_parse_failure(item[1])
                     log('gateway', '%s: unparsed <tool_calls> block (%d bytes, %s)' % (
-                        env.name, len(item[1].encode('utf-8')), describe_parse_failure(item[1])))
+                        env.name, len(item[1].encode('utf-8')), reason))
+                    if allow_unparsed_retry and (not live or not answer_shown[0]):
+                        raise UnparsedToolRetry(reason)
                     if not item[1]:
                         return
                     item = ('text', item[1])
@@ -724,6 +740,9 @@ class Gateway:
             def on_event(event):
                 nonlocal stop
                 kind = event.get('type')
+                if kind == 'started' and event.get('session_id'):
+                    started_sid[0] = event['session_id']
+                    return
                 if kind == 'update':
                     update = event.get('update') or {}
                     case = update.get('sessionUpdate')
@@ -826,6 +845,12 @@ class Gateway:
                 await asyncio.shield(self._cancel(env, run_id))
                 active_run_id[0] = None
                 raise
+            except UnparsedToolRetry as retry:
+                await asyncio.shield(self._cancel(env, run_id))
+                active_run_id[0] = None
+                if not retry.session_id and started_sid[0]:
+                    retry.session_id = started_sid[0]
+                raise
             except NativeCall as taken:
                 # The agent is still on a tool it does not have; the caller has the call now, so the turn
                 # is stopped. Its session is closed by the environment and cannot be continued.
@@ -839,41 +864,47 @@ class Gateway:
                 log('gateway', '%s: handed the native call over as a %r tool call (%d bytes of arguments)' % (
                     env.name, taken.name, len(taken.arguments if isinstance(taken.arguments, str) else json.dumps(taken.arguments))))
                 return reply, None, True
+            active_run_id[0] = None
             # With the result of the turn the agent states what the turn used: counts, where there were
             # only estimates from how full the context window is. Taken before the reply is completed,
             # which is when protocols that report usage do so.
             measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
-            if not synth_checked[0]:
-                held_text = synth_buf[0]
-                synth_buf[0] = ''
-                synth_checked[0] = True
-                if held_text:
-                    synth_state = synthetic_reply_state(held_text)
-                    if synth_state == 'auth_expired' and measured is None and not reply.thought:
-                        log('gateway', '%s: intercepted synthetic auth-expired reply as environment_needs_login (%s)' % (
-                            env.name, acp.scrub(held_text, 120)))
-                        raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
-                                       'environment_needs_login')
-                    if synth_state == 'context_too_long' and not answer_shown[0] and not reply.tool_calls:
-                        log('gateway', '%s: intercepted synthetic context-budget error as context_too_long (%s)' % (
-                            env.name, acp.scrub(held_text, 160)))
-                        raise ApiError(400, 'prompt is too long: %s' % acp.scrub(held_text, 200),
-                                       'context_too_long')
-                    if synth_state == 'executor_error' and measured is None and not reply.thought and not answer_shown[0] and not reply.tool_calls:
-                        matched = EXECUTOR_ERROR_REPLY.match(held_text.strip())
-                        detail = matched.group(1) if matched else held_text.strip()
-                        kind, status = classify(detail)
-                        if kind == 'environment_failed':
-                            kind, status = 'agent_executor_error', 502
-                        log('gateway', '%s: intercepted synthetic agent executor error as %s (%s)' % (
-                            env.name, kind, acp.scrub(held_text, 160)))
-                        raise ApiError(status, acp.scrub(held_text, 200), kind)
-                    for item in parser.feed(held_text):
-                        shape(item)
+            try:
+                if not synth_checked[0]:
+                    held_text = synth_buf[0]
+                    synth_buf[0] = ''
+                    synth_checked[0] = True
+                    if held_text:
+                        synth_state = synthetic_reply_state(held_text)
+                        if synth_state == 'auth_expired' and measured is None and not reply.thought:
+                            log('gateway', '%s: intercepted synthetic auth-expired reply as environment_needs_login (%s)' % (
+                                env.name, acp.scrub(held_text, 120)))
+                            raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
+                                           'environment_needs_login')
+                        if synth_state == 'context_too_long' and not answer_shown[0] and not reply.tool_calls:
+                            log('gateway', '%s: intercepted synthetic context-budget error as context_too_long (%s)' % (
+                                env.name, acp.scrub(held_text, 160)))
+                            raise ApiError(400, 'prompt is too long: %s' % acp.scrub(held_text, 200),
+                                           'context_too_long')
+                        if synth_state == 'executor_error' and measured is None and not reply.thought and not answer_shown[0] and not reply.tool_calls:
+                            matched = EXECUTOR_ERROR_REPLY.match(held_text.strip())
+                            detail = matched.group(1) if matched else held_text.strip()
+                            kind, status = classify(detail)
+                            if kind == 'environment_failed':
+                                kind, status = 'agent_executor_error', 502
+                            log('gateway', '%s: intercepted synthetic agent executor error as %s (%s)' % (
+                                env.name, kind, acp.scrub(held_text, 160)))
+                            raise ApiError(status, acp.scrub(held_text, 200), kind)
+                        for item in parser.feed(held_text):
+                            shape(item)
+                for item in parser.finish():
+                    shape(item)
+            except UnparsedToolRetry as retry:
+                if not retry.session_id:
+                    retry.session_id = ((outcome or {}).get('session_id') if isinstance(outcome, dict) else None) or started_sid[0]
+                raise
             if measured:
                 shape(('usage', measured))
-            for item in parser.finish():
-                shape(item)
             reason = stop.get('stopReason') or 'end_turn'
             reply.stop = ('tool_use' if reply.tool_calls else
                           reason if reason in ('max_tokens', 'cancelled', 'refusal') else 'end_turn')
@@ -891,6 +922,7 @@ class Gateway:
             stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey and not ephemeral)
             close_sid = None
             retry_tool = None
+            retry_unparsed = None
 
             try:
                 # 1) Try reusing an open ACP session when the conversation is an exact append-only continuation.
@@ -919,7 +951,8 @@ class Gateway:
                                 warm_params['thought'] = thought
                             try:
                                 reply, outcome, had_unparsed = await execute(
-                                    warm_params['run_id'], warm_params, allow_leaked_retry=True)
+                                    warm_params['run_id'], warm_params,
+                                    allow_leaked_retry=True, allow_unparsed_retry=True)
                             except LeakedToolRetry as retry:
                                 if env.sessions.get(skey) is cached:
                                     env.sessions.pop(skey, None)
@@ -927,6 +960,14 @@ class Gateway:
                                 retry_tool = retry.tool_name
                                 log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
                                     env.name, retry_tool, bool(streamed_thought[0])))
+                            except UnparsedToolRetry as retry:
+                                if env.sessions.get(skey) is cached:
+                                    env.sessions.pop(skey, None)
+                                cached['in_use'] = False
+                                retry_unparsed = retry.reason
+                                close_sid = retry.session_id or cached['session_id']
+                                log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
+                                    env.name, retry_unparsed, bool(streamed_thought[0])))
                             except rpc.RpcError as failure:
                                 if env.sessions.get(skey) is cached:
                                     env.sessions.pop(skey, None)
@@ -957,11 +998,16 @@ class Gateway:
                         close_sid = cached['session_id']
                         env.sessions.pop(skey, None)
 
-                # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, leaked-tool retry, or non-appendix agent).
+                # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, retry, or non-appendix agent).
                 use_appendix = bool(knowledge['appendix'])
                 appendix_retried = False
                 while True:
-                    extra_reminder = native_tool_retry_reminder(retry_tool) if retry_tool else ''
+                    reminders = []
+                    if retry_tool:
+                        reminders.append(native_tool_retry_reminder(retry_tool))
+                    if retry_unparsed:
+                        reminders.append(unparsed_tool_retry_reminder(retry_unparsed))
+                    extra_reminder = '\n'.join(reminders)
                     prompt = render(request, appendix=use_appendix, prompt_limit=settings['prompt_limit'],
                                     extra_reminder=extra_reminder)
                     prompt_bytes = len(prompt['text'].encode('utf-8'))
@@ -995,11 +1041,20 @@ class Gateway:
                         cold_params['thought'] = thought
                     try:
                         reply, outcome, had_unparsed = await execute(
-                            cold_params['run_id'], cold_params, allow_leaked_retry=(retry_tool is None))
+                            cold_params['run_id'], cold_params,
+                            allow_leaked_retry=(retry_tool is None),
+                            allow_unparsed_retry=(retry_unparsed is None))
                     except LeakedToolRetry as retry:
                         retry_tool = retry.tool_name
                         log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
                             env.name, retry_tool, bool(streamed_thought[0])))
+                        continue
+                    except UnparsedToolRetry as retry:
+                        retry_unparsed = retry.reason
+                        if retry.session_id:
+                            close_sid = retry.session_id
+                        log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
+                            env.name, retry_unparsed, bool(streamed_thought[0])))
                         continue
                     except rpc.RpcError as failure:
                         if failure.code == 'appendix-refused' and not appendix_retried and use_appendix and not shown[0]:

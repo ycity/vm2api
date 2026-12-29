@@ -1019,6 +1019,95 @@ def test_native_call():
     check('parse_calls: still rejects genuinely unparseable garbage',
           emulate.parse_calls('not json at all') is None and emulate.parse_calls('[{"broken": 1}]') is None)
 
+    # Unescaped double quotes inside JSON string values (including exact production heredoc screenshot case).
+    screenshot_block = (
+        r"""[{"name": "mcp__ext__exec_command", "arguments": {"cmd": "NODE_PATH=/Users/dolphin/bin/node - <<'EOF'\n"""
+        r"""const sharp = require('sharp');\n\n// Perfected V3 ("跃流归径" — Kinetic Dolphin Route Portal)\n"""
+        r"""const svg = `<linearGradient id=\"${p}u1\" x1=\"8\"/>`;\nEOF"}}]"""
+    )
+    ss_calls = emulate.parse_calls(screenshot_block)
+    check('parse_calls: repairs unescaped ASCII quotes inside heredoc comment while preserving escaped SVG quotes',
+          ss_calls is not None and len(ss_calls) == 1
+          and ss_calls[0]['name'] == 'mcp__ext__exec_command'
+          and '// Perfected V3 ("跃流归径" — Kinetic Dolphin Route Portal)' in ss_calls[0]['arguments']['cmd']
+          and 'id="${p}u1" x1="8"' in ss_calls[0]['arguments']['cmd'], ss_calls)
+
+    exec_schemas = emulate.tool_arg_keys([
+        {'name': 'exec_command', 'parameters': {'type': 'object', 'properties': {'cmd': {'type': 'string'}, 'workdir': {'type': 'string'}}}},
+        {'name': 'open_tool', 'parameters': {'type': 'object', 'properties': {'a': {'type': 'string'}}, 'additionalProperties': True}},
+    ])
+    check('tool_arg_keys: extracts closed property schemas and skips additionalProperties=true tools',
+          exec_schemas == {'exec_command': frozenset(('cmd', 'workdir'))}, exec_schemas)
+
+    quote_cases = [
+        ('prose comma',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo ("foo", "bar")"}}]""",
+         exec_schemas, lambda c: c[0]['arguments']['cmd'] == 'echo ("foo", "bar")'),
+        ('embedded JSON without schema',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "curl -d '{"a": "b", "c": "d", "e": 1}' http://x"}}]""",
+         None, lambda c: c[0]['arguments']['cmd'] == 'curl -d \'{"a": "b", "c": "d", "e": 1}\' http://x'),
+        ('embedded JSON at end with duplicate key',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo {"a": "b", "cmd": "c"}"}}]""",
+         exec_schemas, lambda c: c[0]['arguments']['cmd'] == 'echo {"a": "b", "cmd": "c"}'),
+        ('awk brace quote',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "awk '{print "hello"}'"}}]""",
+         None, lambda c: c[0]['arguments']['cmd'] == 'awk \'{print "hello"}\''),
+        ('odd unescaped quote',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo '12" screen'"}}]""",
+         None, lambda c: c[0]['arguments']['cmd'] == "echo '12\" screen'"),
+        ('multi arg with unescaped quotes',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo "hello"", "workdir": "/tmp"}}]""",
+         exec_schemas, lambda c: c[0]['arguments'] == {'cmd': 'echo "hello"', 'workdir': '/tmp'}),
+        ('multi call with unescaped quotes',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo "a""}}, {"name": "exec_command", "arguments": {"cmd": "echo "b""}}]""",
+         exec_schemas, lambda c: [x['arguments']['cmd'] for x in c] == ['echo "a"', 'echo "b"']),
+        ('nested array strings with unescaped quotes',
+         r"""[{"name": "run", "arguments": {"args": ["echo "hi"", "ls"]}}]""",
+         None, lambda c: c[0]['arguments']['args'] == ['echo "hi"', 'ls']),
+        ('unescaped quote combined with raw newline and \\x27',
+         '[{"name": "exec_command", "arguments": {"cmd": "echo "a\nb" \\x27ok\\x27"}}]',
+         None, lambda c: c[0]['arguments']['cmd'] == 'echo "a\nb" \'ok\''),
+        ('unescaped quote with stray trailing text',
+         r"""[{"name": "exec_command", "arguments": {"cmd": "echo "hi""}}] trailing""",
+         None, lambda c: c[0]['arguments']['cmd'] == 'echo "hi"'),
+        ('bare call object with unescaped quotes',
+         r"""{"name": "exec_command", "arguments": {"cmd": "echo "hi""}}""",
+         None, lambda c: c[0]['arguments']['cmd'] == 'echo "hi"'),
+    ]
+    for qlabel, qraw, qschemas, qpred in quote_cases:
+        qcalls = emulate.parse_calls(qraw, tool_arg_keys=qschemas)
+        check('parse_calls unescaped quotes (%s)' % qlabel, qcalls is not None and qpred(qcalls), qcalls)
+
+    # Truncated tool calls MUST still be rejected even with unescaped-quote repair enabled.
+    for tlabel, traw in (
+        ('mid-string', '[{"name": "exec_command", "arguments": {"cmd": "rm -rf /tmp/foo'),
+        ('after quote', '[{"name": "exec_command", "arguments": {"cmd": "echo "hi"'),
+        ('2nd call truncated', '[{"name": "a", "arguments": {"x": "1"}}, {"name": "b", "arguments": {"cmd": "trunc'),
+    ):
+        check('parse_calls unescaped quotes refuses truncated (%s)' % tlabel,
+              emulate.parse_calls(traw, tool_arg_keys=exec_schemas) is None)
+
+    # ReplyParser end-to-end with odd unescaped quote inside <tool_calls>...</tool_calls>.
+    rp_odd = emulate.ReplyParser(tool_arg_keys=exec_schemas)
+    odd_evts = rp_odd.feed('<tool_calls>[{"name":"exec_command","arguments":{"cmd":"echo \'12" screen\'"}}]</tool_calls>') + rp_odd.finish()
+    check('ReplyParser: recovers odd unescaped quote via finish() + parse_calls()',
+          len(odd_evts) == 1 and odd_evts[0][0] == 'tool_calls'
+          and odd_evts[0][1][0]['arguments']['cmd'] == "echo '12\" screen'", odd_evts)
+
+    # Linear perf on 120 KB payload with 10,000 unescaped quotes.
+    big_q = '[{"name":"exec_command","arguments":{"cmd":"' + ('line with "quoted" text\\n' * 5000) + '"}}]'
+    t0_q = time.monotonic()
+    big_q_calls = emulate.parse_calls(big_q, tool_arg_keys=exec_schemas)
+    dt_q = time.monotonic() - t0_q
+    check('parse_calls unescaped quotes: 120 KB block with 10k quotes repairs in linear time',
+          big_q_calls is not None and big_q_calls[0]['arguments']['cmd'].count('"') == 10000 and dt_q < 1.0,
+          (bool(big_q_calls), round(dt_q, 3)))
+
+    # Unparsed retry reminder format check (content-free reason).
+    unp_rem = emulate.unparsed_tool_retry_reminder("Expecting ',' delimiter at char 308")
+    check('emulate: unparsed_tool_retry_reminder embeds diagnostic and strict JSON guidance',
+          'malformed <tool_calls> JSON block' in unp_rem and 'char 308' in unp_rem and '\\"' in unp_rem, unp_rem)
+
     # ReplyParser: `</tool_calls>` inside a JSON string argument must NOT prematurely close the block,
     # even when streamed 1 byte at a time across `\"`, `\\`, `<<`, and `</tool_calls>` boundaries.
     rp = emulate.ReplyParser()
