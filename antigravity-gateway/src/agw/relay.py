@@ -140,9 +140,26 @@ async def _socks(reader, writer, path):
 
 async def serve(name):
     path = egress_sock(name)
+    active = set()
+
+    def _spawn(coro_fn):
+        def _done(task):
+            active.discard(task)
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                log('relay', 'connection task error: %s' % exc)
+
+        def _cb(reader, writer):
+            task = asyncio.create_task(coro_fn(reader, writer, path))
+            active.add(task)
+            task.add_done_callback(_done)
+        return _cb
+
     servers = [
-        await asyncio.start_server(lambda reader, writer: _http(reader, writer, path), '127.0.0.1', RELAY_HTTP_PORT),
-        await asyncio.start_server(lambda reader, writer: _socks(reader, writer, path), '127.0.0.1', RELAY_SOCKS_PORT),
+        await asyncio.start_server(_spawn(_http), '127.0.0.1', RELAY_HTTP_PORT),
+        await asyncio.start_server(_spawn(_socks), '127.0.0.1', RELAY_SOCKS_PORT),
     ]
     log('relay', 'listening on 127.0.0.1:%d (http) and 127.0.0.1:%d (socks5)' % (RELAY_HTTP_PORT, RELAY_SOCKS_PORT))
     return servers

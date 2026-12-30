@@ -344,7 +344,7 @@ async def test_usage_not_beside_a_turn():
 
 async def test_stateful_sessions():
     with tempfile.TemporaryDirectory() as root:
-        state = daemon(root, workers=2)
+        state = daemon(root, workers=1)
         # 1) Cold start with keep_session keeps session & workspace on worker 1.
         r1 = await state.op_run({'blocks': [{'type': 'text', 'text': 'turn 1'}], 'run_id': 's1_t1',
                                  'model': 'm1', 'thought': 'low', 'keep_session': True,
@@ -726,6 +726,86 @@ async def test_session_wait_and_worker_balance():
         await close(state)
 
 
+async def test_dedicated_worker_scaleout_for_active_sessions():
+    """New persistent conversations scale out to dedicated workers instead of piling onto an idle
+    worker holding a recently active warm session, while ephemeral runs and aged sessions reuse."""
+    with tempfile.TemporaryDirectory() as root:
+        state = daemon(root, workers=3)
+        state.active_session_protect_seconds = 300.0
+
+        # 1) Session A starts on worker 1 and becomes idle with an active warm session.
+        w_a = {'worker': None}
+        r_a = await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session A turn 1'}], 'run_id': 'sc_a1',
+             'model': 'm1', 'keep_session': True, 'timeout': 30},
+            lambda evt: w_a.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        sid_a = r_a['session_id']
+        check('scaleout: session A opens on worker 1', w_a['worker'] == 1 and len(state.workers) == 1)
+
+        # 2) While worker 1 is idle (between turns), new persistent Session B scales out to worker 2.
+        w_b = {'worker': None}
+        r_b = await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session B turn 1'}], 'run_id': 'sc_b1',
+             'model': 'm1', 'keep_session': True, 'timeout': 30},
+            lambda evt: w_b.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        sid_b = r_b['session_id']
+        check('scaleout: new persistent session B spawns dedicated worker 2 instead of colliding on worker 1',
+              w_b['worker'] == 2 and len(state.workers) == 2
+              and sid_a in state.workers[0].sessions and sid_b in state.workers[1].sessions,
+              (w_b, len(state.workers)))
+
+        # 3) Concurrent overlapping warm follow-ups of A and B run in parallel with zero waiter queueing.
+        seen_a2, seen_b2 = {'worker': None}, {'worker': None}
+        t_a2 = asyncio.create_task(state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session A turn 2'}], 'run_id': 'sc_a2',
+             'model': 'm1', 'reuse_session_id': sid_a, 'keep_session': True, 'timeout': 30},
+            lambda evt: seen_a2.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None))
+        t_b2 = asyncio.create_task(state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session B turn 2'}], 'run_id': 'sc_b2',
+             'model': 'm1', 'reuse_session_id': sid_b, 'keep_session': True, 'timeout': 30},
+            lambda evt: seen_b2.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None))
+        res_a2, res_b2 = await asyncio.gather(finished(t_a2), finished(t_b2))
+        check('scaleout: concurrent warm follow-ups of A and B stay warm on separate workers',
+              isinstance(res_a2, dict) and res_a2.get('reused') is True and seen_a2['worker'] == 1
+              and isinstance(res_b2, dict) and res_b2.get('reused') is True and seen_b2['worker'] == 2
+              and all(w.waiters == 0 for w in state.workers),
+              (res_a2, res_b2, seen_a2, seen_b2))
+
+        # 4) Ephemeral (keep_session=False) run reuses an idle worker without spawning worker 3.
+        seen_eph = {'worker': None}
+        await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'ephemeral compact'}], 'run_id': 'sc_eph',
+             'model': 'm1', 'keep_session': False, 'timeout': 30},
+            lambda evt: seen_eph.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        check('scaleout: ephemeral run reuses existing idle worker without spawning worker 3',
+              seen_eph['worker'] in (1, 2) and len(state.workers) == 2, (seen_eph, len(state.workers)))
+
+        # 5) Once worker 2's session ages past protect window, a new persistent session C reuses worker 2.
+        state.workers[1].sessions[sid_b].last_used = time.monotonic() - 360.0
+        seen_c = {'worker': None}
+        await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session C turn 1'}], 'run_id': 'sc_c1',
+             'model': 'm1', 'keep_session': True, 'timeout': 30},
+            lambda evt: seen_c.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        check('scaleout: persistent session C reuses worker whose warm session aged past protect window',
+              seen_c['worker'] == 2 and len(state.workers) == 2, (seen_c, len(state.workers)))
+
+        # 6) When pool reaches max_workers (3) with all active, a 4th persistent session falls back cleanly
+        # to the least-loaded idle worker (worker 1 or 3, having 1 session vs worker 2 having 2).
+        r_d = await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session D turn 1'}], 'run_id': 'sc_d1',
+             'model': 'm1', 'keep_session': True, 'timeout': 30}, nothing)
+        check('scaleout: session D scales to max_workers=3', len(state.workers) == 3 and r_d['session_id'] in state.workers[2].sessions)
+        seen_e = {'worker': None}
+        await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'session E turn 1'}], 'run_id': 'sc_e1',
+             'model': 'm1', 'keep_session': True, 'timeout': 30},
+            lambda evt: seen_e.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        check('scaleout: at max_workers cap, falls back to least-loaded idle worker',
+              seen_e['worker'] in (1, 3) and len(state.workers) == 3, (seen_e, len(state.workers)))
+        await close(state)
+
+
 async def main():
     test_usage_answer()
     test_usage_command()
@@ -735,6 +815,7 @@ async def main():
     await test_notices_are_taken()
     await test_stateful_sessions()
     await test_session_wait_and_worker_balance()
+    await test_dedicated_worker_scaleout_for_active_sessions()
     await test_profile_retention_prune()
     await test_cancel_keeps_the_worker()
     await test_request_during_wind_down()

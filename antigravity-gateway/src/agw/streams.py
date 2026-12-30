@@ -1,5 +1,6 @@
 """Byte piping between two open streams."""
 import asyncio
+import contextlib
 
 
 class PrefixedReader:
@@ -52,7 +53,9 @@ async def bridge(first, second):
         await pipe(second[0], first[1])
         await one_way
     finally:
-        one_way.cancel()
-        await asyncio.gather(one_way, return_exceptions=True)
+        if not one_way.done():
+            one_way.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(one_way, return_exceptions=True)
         close(first[1])
         close(second[1])

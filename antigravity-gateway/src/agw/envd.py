@@ -82,6 +82,7 @@ WIND_DOWN_WAIT = 15
 CANCEL_GRACE = 20
 SESSION_IDLE_SECONDS = 24 * 3600
 SESSION_WAIT_SECONDS = 25
+ACTIVE_SESSION_PROTECT_SECONDS = 300
 MAX_CACHED_SESSIONS = 48
 MEI_STALE_SECONDS = 1200
 # Each ACP session writes per-session artifacts under conversations/, brain/ and annotations/, plus
@@ -346,6 +347,7 @@ class Worker:
         return {'number': self.number, 'state': 'starting' if self.starting else 'busy' if self.busy else 'idle',
                 'pid': self.client.process.pid if self.client else None, 'agent': info.get('name'),
                 'agent_version': info.get('version'), 'spawned': self.spawned, 'sessions': len(self.sessions),
+                'waiters': self.waiters,
                 'idle_seconds': 0 if self.busy or self.starting else int(time.monotonic() - self.idle_since)}
 
 
@@ -359,6 +361,9 @@ class Daemon:
         self.worker_idle_seconds = max(60, int(os.environ.get('AGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.session_idle_seconds = max(60, int(os.environ.get('AGW_SESSION_IDLE_SECONDS', str(SESSION_IDLE_SECONDS))))
         self.session_wait_seconds = max(0.0, float(os.environ.get('AGW_SESSION_WAIT_SECONDS', str(SESSION_WAIT_SECONDS))))
+        self.active_session_protect_seconds = max(
+            0.0, float(os.environ.get('AGW_ACTIVE_SESSION_PROTECT_SECONDS', str(ACTIVE_SESSION_PROTECT_SECONDS)))
+        )
         self.profile_retention_seconds = _retention_seconds(os.environ.get('AGW_PROFILE_RETENTION_HOURS'))
         self.acp_agent = _acp_agent_name(os.environ.get('AGW_ACP_AGENT'))
         self._last_profile_sweep = None
@@ -634,25 +639,46 @@ class Daemon:
         log('envd', 'worker %d ready: %s %s, pid %d, %.1fs' % (
             worker.number, info.get('name'), info.get('version'), client.process.pid, time.monotonic() - started))
 
-    async def acquire(self):
+    def _has_protected_session(self, worker, now_mono):
+        protect = max(0.0, float(getattr(self, 'active_session_protect_seconds', ACTIVE_SESSION_PROTECT_SECONDS)))
+        if protect <= 0:
+            return False
+        return any((now_mono - entry.last_used) <= protect for entry in worker.sessions.values())
+
+    def _worker_priority_key(self, worker, now_mono):
+        protect = max(0.0, float(getattr(self, 'active_session_protect_seconds', ACTIVE_SESSION_PROTECT_SECONDS)))
+        active_cnt = sum(
+            1 for entry in worker.sessions.values()
+            if protect > 0 and (now_mono - entry.last_used) <= protect
+        )
+        return (getattr(worker, 'waiters', 0), active_cnt, len(worker.sessions), worker.idle_since)
+
+    async def acquire(self, prefer_dedicated=False):
         """An idle worker, a new one while there is room, otherwise wait for one to become free.
 
-        While a cancelled run is still winding down, its worker is waited for first (see WIND_DOWN_WAIT)."""
+        While a cancelled run is still winding down, its worker is waited for first (see WIND_DOWN_WAIT).
+        When `prefer_dedicated` is set (persistent stateful conversations), avoid piling onto an idle
+        worker that already holds a recently active warm session while worker capacity remains."""
         waited = time.monotonic()
         while True:
+            now_mono = time.monotonic()
             self.workers = [worker for worker in self.workers if worker.starting or worker.usable]
             idle = [worker for worker in self.workers if worker.usable and not worker.busy]
             if idle:
                 # Prefer idle workers that do not have a warm-session waiter about to resume,
-                # balancing by fewest cached sessions first and longest-idle first so active
-                # conversations do not pile onto a single worker and collide.
-                unclaimed = [worker for worker in idle if getattr(worker, 'waiters', 0) == 0]
+                # and for persistent sessions avoid workers holding recently active warm sessions
+                # so concurrent conversations scale out instead of serializing on worker 1.
+                unclaimed = [
+                    worker for worker in idle
+                    if getattr(worker, 'waiters', 0) == 0
+                    and (not prefer_dedicated or not self._has_protected_session(worker, now_mono))
+                ]
                 if unclaimed:
-                    worker = min(unclaimed, key=lambda item: (len(item.sessions), item.idle_since))
+                    worker = min(unclaimed, key=lambda item: self._worker_priority_key(item, now_mono))
                     worker.busy = True
                     return worker
                 if len(self.workers) >= self.max_workers:
-                    worker = min(idle, key=lambda item: (getattr(item, 'waiters', 0), len(item.sessions), item.idle_since))
+                    worker = min(idle, key=lambda item: self._worker_priority_key(item, now_mono))
                     worker.busy = True
                     return worker
             if len(self.workers) < self.max_workers:
@@ -1016,7 +1042,7 @@ class Daemon:
                 worker = await self.acquire_session(reuse_id)
                 return await self._turn(worker, run_id, params, send, reuse_id=reuse_id)
             for attempt in (1, 2):
-                worker = await self.acquire()
+                worker = await self.acquire(prefer_dedicated=bool(params.get('keep_session')))
                 try:
                     return await self._turn(worker, run_id, params, send)
                 except rpc.RpcError as problem:
