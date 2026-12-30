@@ -106,6 +106,74 @@ def run_turn(thread_id, turn_id, params):
                 return
             time.sleep(0.05)
 
+    if '__DELAY_300MS__' in prompt:
+        time.sleep(0.30)
+        reply = 'Delayed ok (thread=%s, turn=%d)' % (thread_id, thread['turns'])
+        notify('item/agentMessage/delta', {'threadId': thread_id, 'turnId': turn_id, 'itemId': 'msg_d', 'delta': reply})
+        notify('thread/tokenUsage/updated', {
+            'threadId': thread_id, 'turnId': turn_id,
+            'tokenUsage': {
+                'last': {'inputTokens': 100, 'cachedInputTokens': 80 if thread['turns'] > 1 else 0,
+                         'outputTokens': 10, 'reasoningOutputTokens': 0, 'totalTokens': 110},
+                'total': {'inputTokens': 100, 'cachedInputTokens': 80 if thread['turns'] > 1 else 0,
+                          'outputTokens': 10, 'reasoningOutputTokens': 0, 'totalTokens': 110},
+            },
+        })
+        notify('turn/completed', {'threadId': thread_id, 'turn': {'id': turn_id, 'status': 'completed', 'items': []}})
+        return
+
+    if '__TOOL_CHAIN_STALE_USAGE__' in prompt:
+        stale_u = {'inputTokens': 110, 'cachedInputTokens': 80, 'outputTokens': 15, 'reasoningOutputTokens': 0, 'totalTokens': 125}
+        fresh_u = {'inputTokens': 150, 'cachedInputTokens': 120, 'outputTokens': 22, 'reasoningOutputTokens': 0, 'totalTokens': 172}
+        # Step 1: emit tool call + step 1 usage shortly after
+        def _emit_step1_usage():
+            time.sleep(0.02)
+            notify('thread/tokenUsage/updated', {
+                'threadId': thread_id, 'turnId': turn_id,
+                'tokenUsage': {'last': stale_u, 'total': stale_u},
+            })
+        threading.Thread(target=_emit_step1_usage, daemon=True).start()
+        resp1 = server_request('item/tool/call', {
+            'threadId': thread_id, 'turnId': turn_id, 'callId': 'call_chain_1',
+            'tool': 'get_weather', 'namespace': None, 'arguments': {'city': 'Step1'},
+        })
+        # Step 2: immediately replay stale step-1 usage BEFORE step-2 tool call, then replay once more,
+        # then emit real step-2 usage 110ms after tool call (within TOOL_USAGE_GRACE_MS=250ms).
+        notify('thread/tokenUsage/updated', {
+            'threadId': thread_id, 'turnId': turn_id,
+            'tokenUsage': {'last': stale_u, 'total': stale_u},
+        })
+        def _emit_step2_usage():
+            time.sleep(0.02)
+            notify('thread/tokenUsage/updated', {
+                'threadId': thread_id, 'turnId': turn_id,
+                'tokenUsage': {'last': stale_u, 'total': stale_u},
+            })
+            time.sleep(0.09)
+            notify('thread/tokenUsage/updated', {
+                'threadId': thread_id, 'turnId': turn_id,
+                'tokenUsage': {'last': fresh_u, 'total': fresh_u},
+            })
+        threading.Thread(target=_emit_step2_usage, daemon=True).start()
+        resp2 = server_request('item/tool/call', {
+            'threadId': thread_id, 'turnId': turn_id, 'callId': 'call_chain_2',
+            'tool': 'get_weather', 'namespace': None, 'arguments': {'city': 'Step2'},
+        })
+        items1 = ((resp1 or {}).get('result') or {}).get('contentItems') or []
+        items2 = ((resp2 or {}).get('result') or {}).get('contentItems') or []
+        t1 = ' '.join(str(i.get('text') or '') for i in items1 if isinstance(i, dict))
+        t2 = ' '.join(str(i.get('text') or '') for i in items2 if isinstance(i, dict))
+        notify('item/agentMessage/delta', {'threadId': thread_id, 'turnId': turn_id, 'itemId': 'msg_chain', 'delta': 'Chain=%s|%s' % (t1, t2)})
+        notify('thread/tokenUsage/updated', {
+            'threadId': thread_id, 'turnId': turn_id,
+            'tokenUsage': {
+                'last': {'inputTokens': 180, 'cachedInputTokens': 150, 'outputTokens': 10, 'reasoningOutputTokens': 0, 'totalTokens': 190},
+                'total': {'inputTokens': 180, 'cachedInputTokens': 150, 'outputTokens': 10, 'reasoningOutputTokens': 0, 'totalTokens': 190},
+            },
+        })
+        notify('turn/completed', {'threadId': thread_id, 'turn': {'id': turn_id, 'status': 'completed', 'items': []}})
+        return
+
     if '__APPROVAL__' in prompt:
         resp = server_request('item/commandExecution/requestApproval', {
             'threadId': thread_id, 'turnId': turn_id, 'itemId': 'cmd_1', 'command': 'id',

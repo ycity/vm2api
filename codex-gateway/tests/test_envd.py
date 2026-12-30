@@ -290,6 +290,109 @@ async def run_tests():
             })
             check('catalog=none' in (res_nocat.get('text') or ''),
                   'worker runs without the override while no catalog exists', res_nocat)
+
+            # 12. Dedicated worker scale-out: concurrent sessions do not steal each other's warm worker!
+            daemon.max_workers = 4
+            daemon.session_wait_seconds = 5.0
+            await client.call('reload_auth')
+            ev_a1, ev_b1 = [], []
+            res_a1 = await client.call('run', {
+                'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'Session A turn 1'}], 'item_hashes': ['a1'],
+            }, on_event=ev_a1.append)
+            res_b1 = await client.call('run', {
+                'session_key': 'sess_iso_B', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'Session B turn 1'}], 'item_hashes': ['b1'],
+            }, on_event=ev_b1.append)
+            w_a1 = next((e.get('worker') for e in ev_a1 if e.get('type') == 'started'), None)
+            w_b1 = next((e.get('worker') for e in ev_b1 if e.get('type') == 'started'), None)
+            check(w_a1 is not None and w_b1 is not None and w_a1 != w_b1,
+                  'new session scales out to dedicated worker instead of stealing active warm worker',
+                  {'w_a1': w_a1, 'w_b1': w_b1})
+
+            # Interleaved concurrent follow-ups both stay 100% warm on their own workers!
+            res_a2, res_b2 = await asyncio.gather(
+                client.call('run', {
+                    'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                    'user_inputs': [{'type': 'text', 'text': '__DELAY_300MS__ A2'}], 'item_hashes': ['a1', 'a2'],
+                }),
+                client.call('run', {
+                    'session_key': 'sess_iso_B', 'model': 'gpt-5.4',
+                    'user_inputs': [{'type': 'text', 'text': '__DELAY_300MS__ B2'}], 'item_hashes': ['b1', 'b2'],
+                }),
+            )
+            check(res_a2.get('mode') == 'warm_followup' and res_a2.get('thread_id') == res_a1.get('thread_id')
+                  and res_b2.get('mode') == 'warm_followup' and res_b2.get('thread_id') == res_b1.get('thread_id'),
+                  'concurrent interleaved sessions both stay warm without cache thrashing',
+                  {'a2': (res_a2.get('mode'), res_a2.get('thread_id')), 'b2': (res_b2.get('mode'), res_b2.get('thread_id'))})
+
+            # 13. Wait for busy warm-session owner instead of immediately cold-forking onto another free worker!
+            task_busy = asyncio.create_task(client.call('run', {
+                'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': '__DELAY_300MS__ A3'}], 'item_hashes': ['a1', 'a2', 'a3'],
+            }))
+            await asyncio.sleep(0.05)
+            res_a4 = await client.call('run', {
+                'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'A4 after wait'}], 'item_hashes': ['a1', 'a2', 'a3', 'a4'],
+            })
+            res_a3 = await task_busy
+            check(res_a3.get('mode') == 'warm_followup' and res_a4.get('mode') == 'warm_followup'
+                  and res_a4.get('thread_id') == res_a1.get('thread_id')
+                  and all(w.waiters == 0 for w in daemon.workers),
+                  'same-session overlapping turn waits for busy owner and reuses warm thread with 0 waiter leak',
+                  {'a3': res_a3.get('mode'), 'a4': (res_a4.get('mode'), res_a4.get('thread_id'))})
+
+            # 14. Wait-timeout fallback + single-owner invariant clears stale thread from old worker!
+            daemon.session_wait_seconds = 0.08
+            task_hold = asyncio.create_task(client.call('run', {
+                'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': '__DELAY_300MS__ A_hold'}], 'item_hashes': ['a1', 'a2', 'a3', 'a4', 'a5'],
+            }))
+            await asyncio.sleep(0.03)
+            ev_fb = []
+            res_fb_cold = await client.call('run', {
+                'session_key': 'sess_iso_A', 'model': 'gpt-5.4',
+                'user_inputs': [{'type': 'text', 'text': 'A_fallback'}], 'item_hashes': ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'],
+            }, on_event=ev_fb.append)
+            await task_hold
+            w_fb = next((e.get('worker') for e in ev_fb if e.get('type') == 'started'), None)
+            owners_now = [w.number for w in daemon.workers if 'sess_iso_A' in w.threads]
+            check(w_fb is not None and w_fb != w_a1 and res_fb_cold.get('mode') == 'cold'
+                  and len(owners_now) == 1 and all(w.waiters == 0 for w in daemon.workers),
+                  'owner busy past session_wait_seconds falls back cleanly and maintains single-owner invariant',
+                  {'w_a1': w_a1, 'w_fb': w_fb, 'owners_now': owners_now, 'mode': res_fb_cold.get('mode')})
+
+            # 15. Freshest owner selection when stale duplicate exists + stale tool_resume usage filtering!
+            daemon.session_wait_seconds = 5.0
+            res_c1 = await client.call('run', {
+                'session_key': 'sess_stale_usage', 'model': 'gpt-5.4',
+                'dynamic_tools': [{'type': 'function', 'name': 'get_weather', 'description': 'W', 'inputSchema': {'type': 'object'}}],
+                'user_inputs': [{'type': 'text', 'text': 'Run __TOOL_CHAIN_STALE_USAGE__'}], 'item_hashes': ['u1'],
+            })
+            check(res_c1.get('stop_reason') == 'tool_use' and (res_c1.get('usage') or {}).get('input_tokens') == 110,
+                  'tool chain step 1 records step-1 usage cleanly', res_c1.get('usage'))
+            res_c2 = await client.call('run', {
+                'session_key': 'sess_stale_usage', 'model': 'gpt-5.4',
+                'dynamic_tools': [{'type': 'function', 'name': 'get_weather', 'description': 'W', 'inputSchema': {'type': 'object'}}],
+                'tool_outputs': [{'call_id': 'call_chain_1', 'content_items': [{'type': 'inputText', 'text': 'R1'}], 'success': True}],
+                'item_hashes': ['u1', 'u2'],
+            })
+            check(res_c2.get('mode') == 'tool_resume' and res_c2.get('stop_reason') == 'tool_use'
+                  and (res_c2.get('usage') or {}).get('input_tokens') == 150
+                  and (res_c2.get('usage') or {}).get('cached_tokens') == 120,
+                  'tool_resume ignores stale pre-response & duplicate step-1 tokenUsage and waits for real step-2 usage',
+                  res_c2.get('usage'))
+            res_c3 = await client.call('run', {
+                'session_key': 'sess_stale_usage', 'model': 'gpt-5.4',
+                'dynamic_tools': [{'type': 'function', 'name': 'get_weather', 'description': 'W', 'inputSchema': {'type': 'object'}}],
+                'tool_outputs': [{'call_id': 'call_chain_2', 'content_items': [{'type': 'inputText', 'text': 'R2'}], 'success': True}],
+                'item_hashes': ['u1', 'u2', 'u3'],
+            })
+            check(res_c3.get('mode') == 'tool_resume' and res_c3.get('stop_reason') == 'end_turn'
+                  and 'Chain=R1|R2' in (res_c3.get('text') or '')
+                  and (res_c3.get('usage') or {}).get('input_tokens') == 180,
+                  'tool_resume chain finishes cleanly with final step usage', res_c3)
         finally:
             client.close()
             task.cancel()

@@ -39,6 +39,8 @@ CAP_FIELDS = ('CapEff:', 'CapPrm:', 'CapAmb:', 'CapInh:')
 
 REAP_INTERVAL = 30
 THREAD_IDLE_SECONDS = 3600
+SESSION_WAIT_SECONDS = max(0.0, float(os.environ.get('CGW_SESSION_WAIT_SECONDS', '25')))
+ACTIVE_THREAD_PROTECT_SECONDS = max(0.0, float(os.environ.get('CGW_ACTIVE_THREAD_PROTECT_SECONDS', '300')))
 MAX_CACHED_THREADS = 64
 TOOL_BATCH_MS = max(10, int(os.environ.get('CGW_TOOL_BATCH_MS', '60')))
 TOOL_USAGE_GRACE_MS = max(0, int(os.environ.get('CGW_TOOL_USAGE_GRACE_MS', '250')))
@@ -378,18 +380,35 @@ class CachedThread:
         self.committed_hashes = []
         self.parked_calls = {}   # call_id -> {'req_id': ..., 'tool': ..., 'namespace': ..., 'turn_id': ...}
         self.active_turn_id = None
+        self.last_usage = None
         self.last_used = time.monotonic()
+
+
+def _usage_signature(usage):
+    if not isinstance(usage, dict):
+        return None
+    return (
+        int(usage.get('input_tokens') or 0),
+        int(usage.get('cached_tokens') or 0),
+        int(usage.get('output_tokens') or 0),
+        int(usage.get('reasoning_tokens') or 0),
+        int(usage.get('cache_write_tokens') or 0),
+    )
 
 
 class ActiveTurn:
     """Tracks one in-flight streaming turn on a worker."""
 
-    def __init__(self, run_id, thread_id, emit, loop):
+    def __init__(self, run_id, thread_id, emit, loop, mode='cold', prev_usage=None):
         self.run_id = run_id
         self.thread_id = thread_id
         self.turn_id = None
         self.emit = emit
         self.loop = loop
+        self.mode = mode
+        self.prev_usage_sig = _usage_signature(prev_usage) if mode == 'tool_resume' else None
+        self.step_responded = (mode != 'tool_resume')
+        self.usage_authoritative = False
         self.done = loop.create_future()
         self.tool_calls = []
         self.parked = {}
@@ -403,6 +422,13 @@ class ActiveTurn:
         self.status = None
         self.upstream_sent = False
 
+    def _has_fresh_usage(self):
+        if self.usage is None:
+            return False
+        if self.usage_authoritative or self.prev_usage_sig is None:
+            return True
+        return _usage_signature(self.usage) != self.prev_usage_sig
+
     def schedule_tool_flush(self):
         if self._tool_timer is not None:
             self._tool_timer.cancel()
@@ -413,18 +439,23 @@ class ActiveTurn:
         self._tool_timer = None
         if self.done.done() or not self.tool_calls:
             return
-        if self.usage is None and TOOL_USAGE_GRACE_MS > 0:
+        if not self._has_fresh_usage() and TOOL_USAGE_GRACE_MS > 0:
             self._awaiting_tool_usage = True
             self._tool_timer = self.loop.call_later(TOOL_USAGE_GRACE_MS / 1000.0, self._flush_tools)
             return
         self._flush_tools()
 
-    def note_usage(self, usage):
+    def note_usage(self, usage, authoritative=False):
         if not usage:
             return
+        if not authoritative and not self.step_responded:
+            return
         self.usage = usage
-        self.emit({'type': 'usage', 'usage': usage})
-        if self._awaiting_tool_usage and self.tool_calls and not self.done.done():
+        if authoritative:
+            self.usage_authoritative = True
+        if self._has_fresh_usage():
+            self.emit({'type': 'usage', 'usage': usage})
+        if self._awaiting_tool_usage and self._has_fresh_usage() and self.tool_calls and not self.done.done():
             self._awaiting_tool_usage = False
             if self._tool_timer is not None:
                 self._tool_timer.cancel()
@@ -473,6 +504,8 @@ class Worker:
         self.spawned = 0
         self.model_catalog = False  # This worker process was started with the gateway catalog
         self.threads = {}        # session_key -> CachedThread
+        self.pending_evict = []  # stale CachedThread objects to clean when idle
+        self.waiters = 0
         self.active_turn = None  # ActiveTurn currently streaming on this worker
         self.login_waiter = None
 
@@ -490,6 +523,7 @@ class Worker:
             'model_catalog': self.model_catalog,
             'spawned': self.spawned,
             'cached_threads': len(self.threads),
+            'waiters': self.waiters,
             'idle_seconds': 0 if self.busy or self.starting else int(time.monotonic() - self.idle_since),
         }
 
@@ -523,6 +557,7 @@ class Worker:
 
     async def close(self):
         self.threads.clear()
+        self.pending_evict.clear()
         if self.active_turn is not None:
             self.active_turn.fail(rpc.RpcError('worker_closed', 'codex worker closed'))
             self.active_turn = None
@@ -549,17 +584,20 @@ class Worker:
             t_obj = params.get('turn') or {}
             if isinstance(t_obj, dict) and t_obj.get('id'):
                 turn.turn_id = t_obj['id']
+            turn.step_responded = True
             turn.upstream_sent = True
             turn.emit({'type': 'turn_started', 'thread_id': turn.thread_id, 'turn_id': turn.turn_id})
         elif method == 'item/agentMessage/delta':
             delta = params.get('delta') or ''
             if delta:
+                turn.step_responded = True
                 turn.upstream_sent = True
                 turn.text_parts.append(delta)
                 turn.emit({'type': 'text_delta', 'delta': delta, 'item_id': params.get('itemId')})
         elif method == 'item/reasoning/summaryTextDelta':
             delta = params.get('delta') or ''
             if delta:
+                turn.step_responded = True
                 turn.upstream_sent = True
                 turn.reasoning_summary_parts.append(delta)
                 turn.emit({'type': 'reasoning_summary_delta', 'delta': delta,
@@ -567,6 +605,7 @@ class Worker:
         elif method == 'item/reasoning/textDelta':
             delta = params.get('delta') or ''
             if delta:
+                turn.step_responded = True
                 turn.upstream_sent = True
                 turn.reasoning_parts.append(delta)
                 turn.emit({'type': 'reasoning_delta', 'delta': delta,
@@ -574,11 +613,12 @@ class Worker:
         elif method == 'thread/tokenUsage/updated':
             usage = _extract_usage(params.get('tokenUsage'))
             if usage:
-                turn.note_usage(usage)
+                turn.note_usage(usage, authoritative=False)
         elif method == 'rawResponse/completed':
+            turn.step_responded = True
             usage = _extract_usage(params.get('usage'))
             if usage:
-                turn.note_usage(usage)
+                turn.note_usage(usage, authoritative=True)
         elif method == 'error':
             will_retry = bool(params.get('willRetry'))
             err_info = _classify_turn_error(params.get('error'))
@@ -586,6 +626,7 @@ class Worker:
             if not will_retry:
                 turn.error = err_info
         elif method == 'turn/completed':
+            turn.step_responded = True
             t_obj = params.get('turn') if isinstance(params.get('turn'), dict) else {}
             status = str(t_obj.get('status') or 'completed')
             turn.status = status
@@ -654,6 +695,7 @@ class Worker:
                 'namespace': namespace,
                 'arguments': arguments_str,
             }
+            turn.step_responded = True
             turn.upstream_sent = True
             turn.tool_calls.append(call)
             turn.parked[call_id] = {
@@ -693,6 +735,10 @@ class Daemon:
         self.max_workers = max(1, min(MAX_WORKERS_LIMIT, int(os.environ.get('CGW_MAX_WORKERS', '2'))))
         self.worker_idle_seconds = max(60, int(os.environ.get('CGW_WORKER_IDLE_SECONDS', str(WORKER_IDLE_SECONDS))))
         self.thread_idle_seconds = max(30, int(os.environ.get('CGW_THREAD_IDLE_SECONDS', str(THREAD_IDLE_SECONDS))))
+        self.session_wait_seconds = max(0.0, float(os.environ.get('CGW_SESSION_WAIT_SECONDS', str(SESSION_WAIT_SECONDS))))
+        self.active_thread_protect_seconds = max(
+            0.0, float(os.environ.get('CGW_ACTIVE_THREAD_PROTECT_SECONDS', str(ACTIVE_THREAD_PROTECT_SECONDS)))
+        )
         self.workers = []
         self.next_number = 0
         self.changed = asyncio.Event()
@@ -775,38 +821,136 @@ class Daemon:
         with contextlib.suppress(Exception):
             await self.ensure_model_catalog()
 
-    async def _acquire_worker(self, session_key=None, timeout=120):
-        deadline = time.monotonic() + max(5, timeout)
-        while True:
-            # 1. Prefer an idle worker that already holds this session's warm thread/parked tool call.
-            if session_key:
-                for w in self.workers:
-                    if not w.busy and not w.starting and session_key in w.threads and not w.stale_auth:
-                        w.busy = True
-                        return w
-            # 2. Any idle usable worker.
-            for w in self.workers:
-                if not w.busy and not w.starting and w.usable:
+    def _find_session_owner(self, session_key):
+        """Return the worker holding the freshest live thread for `session_key`."""
+        if not session_key:
+            return None
+        candidates = [
+            w for w in self.workers
+            if not w.stale_auth and (w.usable or w.starting) and session_key in w.threads
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda w: w.threads[session_key].last_used)
+
+    def _has_protected_thread(self, worker, now_m):
+        for t in worker.threads.values():
+            if t.parked_calls or (now_m - t.last_used) <= self.active_thread_protect_seconds:
+                return True
+        return False
+
+    def _worker_priority_key(self, worker, now_m):
+        has_parked = 1 if any(t.parked_calls for t in worker.threads.values()) else 0
+        active_cnt = sum(
+            1 for t in worker.threads.values()
+            if (now_m - t.last_used) <= self.active_thread_protect_seconds
+        )
+        return (worker.waiters, has_parked, active_cnt, len(worker.threads), worker.idle_since)
+
+    async def _acquire_worker(self, session_key=None, timeout=120, prefer_dedicated=False):
+        started = time.monotonic()
+        deadline = started + max(5, timeout)
+        wait_limit = max(0.0, float(getattr(self, 'session_wait_seconds', SESSION_WAIT_SECONDS)))
+        owner_deadline = started + min(wait_limit, max(0.0, timeout))
+        waited_on = None
+        allow_cold_fallback = False
+        try:
+            while True:
+                now_m = time.monotonic()
+                # 1. Prefer the worker holding the freshest warm thread / parked tool call for this session.
+                if session_key and not allow_cold_fallback:
+                    owner = self._find_session_owner(session_key)
+                    if owner is not None:
+                        if not owner.busy and not owner.starting:
+                            owner.busy = True
+                            waited = now_m - started
+                            if waited >= 0.5:
+                                log('envd', 'session %s waited %.1fs for worker %d and reused warm thread' % (
+                                    session_key, waited, owner.number))
+                            return owner
+                        if waited_on is not owner:
+                            if waited_on is not None:
+                                waited_on.waiters = max(0, waited_on.waiters - 1)
+                            owner.waiters += 1
+                            waited_on = owner
+                        other_capacity = (
+                            any(not w.busy and not w.starting for w in self.workers)
+                            or len(self.workers) < self.max_workers
+                        )
+                        rem_total = deadline - now_m
+                        if rem_total <= 0:
+                            raise rpc.RpcError('busy', 'all codex workers in environment %s are busy' % self.name)
+                        rem_owner = owner_deadline - now_m
+                        if rem_owner > 0 or not other_capacity:
+                            self.changed.clear()
+                            wait_step = min(1.0, rem_owner if other_capacity else rem_total)
+                            with contextlib.suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(self.changed.wait(), max(0.01, wait_step))
+                            continue
+                        # Owner stayed busy past session_wait_seconds while another worker can serve.
+                        log('envd', 'session %s waited %.1fs on busy worker %d; falling back to another worker' % (
+                            session_key, wait_limit, owner.number))
+                        waited_on.waiters = max(0, waited_on.waiters - 1)
+                        waited_on = None
+                        allow_cold_fallback = True
+                    elif waited_on is not None:
+                        waited_on.waiters = max(0, waited_on.waiters - 1)
+                        waited_on = None
+
+                idle_usable = [w for w in self.workers if not w.busy and not w.starting and w.usable]
+                idle_any = [w for w in self.workers if not w.busy and not w.starting]
+                for w in idle_any:
+                    if not w.usable and w.threads:
+                        w.threads.clear()
+                        w.pending_evict.clear()
+
+                # 2. Pick an uncontended idle usable worker without colliding with protected warm threads.
+                unclaimed_usable = [
+                    w for w in idle_usable
+                    if w.waiters == 0 and (not prefer_dedicated or not self._has_protected_thread(w, now_m))
+                ]
+                if unclaimed_usable:
+                    w = min(unclaimed_usable, key=lambda item: self._worker_priority_key(item, now_m))
                     w.busy = True
                     return w
-            # 3. Any idle worker (can be started/restarted).
-            for w in self.workers:
-                if not w.busy and not w.starting:
+
+                # 3. Reuse an uncontended stopped/empty worker slot before appending a new one.
+                empty_stopped = [
+                    w for w in idle_any
+                    if not w.usable and w.waiters == 0 and not w.threads
+                ]
+                if empty_stopped:
+                    w = min(empty_stopped, key=lambda item: item.idle_since)
                     w.busy = True
                     return w
-            # 4. Spawn a new worker slot up to max_workers.
-            if len(self.workers) < self.max_workers:
-                self.next_number += 1
-                w = Worker(self.next_number, self)
-                w.busy = True
-                self.workers.append(w)
-                return w
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise rpc.RpcError('busy', 'all codex workers in environment %s are busy' % self.name)
-            self.changed.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.changed.wait(), min(1.0, remaining))
+
+                # 4. Scale out a dedicated worker up to max_workers so concurrent sessions do not collide.
+                if len(self.workers) < self.max_workers:
+                    self.next_number += 1
+                    w = Worker(self.next_number, self)
+                    w.busy = True
+                    self.workers.append(w)
+                    return w
+
+                # 5. Pool is at max_workers: pick the least-contended idle worker (avoiding waiters/parked first).
+                if idle_usable:
+                    w = min(idle_usable, key=lambda item: self._worker_priority_key(item, now_m))
+                    w.busy = True
+                    return w
+                if idle_any:
+                    w = min(idle_any, key=lambda item: self._worker_priority_key(item, now_m))
+                    w.busy = True
+                    return w
+
+                remaining = deadline - now_m
+                if remaining <= 0:
+                    raise rpc.RpcError('busy', 'all codex workers in environment %s are busy' % self.name)
+                self.changed.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.changed.wait(), min(1.0, remaining))
+        finally:
+            if waited_on is not None:
+                waited_on.waiters = max(0, waited_on.waiters - 1)
 
     def _release_worker(self, worker):
         worker.busy = False
@@ -833,6 +977,9 @@ class Daemon:
             cached.active_turn_id = None
 
     async def _prune_threads(self, worker):
+        while worker.pending_evict:
+            stale = worker.pending_evict.pop(0)
+            await self._evict_parked(worker, stale)
         now_m = time.monotonic()
         expired = [k for k, t in worker.threads.items() if now_m - t.last_used > self.thread_idle_seconds]
         for k in expired:
@@ -844,6 +991,27 @@ class Daemon:
             cached = worker.threads.pop(oldest_key, None)
             if cached:
                 await self._evict_parked(worker, cached)
+
+    async def _clear_duplicate_session_threads(self, owner_worker, session_key):
+        """Enforce single-owner invariant so stale threads on other workers never hijack future turns."""
+        if not session_key:
+            return
+        for other in list(self.workers):
+            if other is owner_worker or session_key not in other.threads:
+                continue
+            stale = other.threads.pop(session_key, None)
+            if stale is None:
+                continue
+            if stale.parked_calls:
+                if not other.busy and not other.starting and other.usable:
+                    other.busy = True
+                    try:
+                        await self._evict_parked(other, stale)
+                    finally:
+                        other.busy = False
+                        self.changed.set()
+                else:
+                    other.pending_evict.append(stale)
 
     async def _reaper(self):
         while True:
@@ -891,7 +1059,11 @@ class Daemon:
         }, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
         eff_dev = developer_instructions or ''
 
-        worker = await self._acquire_worker(session_key=session_key, timeout=min(120, timeout))
+        worker = await self._acquire_worker(
+            session_key=session_key,
+            timeout=min(120, timeout),
+            prefer_dedicated=bool(session_key),
+        )
         self.stats['runs'] += 1
         loop = asyncio.get_running_loop()
         turn = None
@@ -907,7 +1079,7 @@ class Daemon:
                 matched_ids = [cid for cid in cached.parked_calls if cid in by_id]
                 if matched_ids and len(matched_ids) == len(cached.parked_calls):
                     mode = 'tool_resume'
-                    turn = ActiveTurn(run_id, cached.thread_id, emit, loop)
+                    turn = ActiveTurn(run_id, cached.thread_id, emit, loop, mode=mode, prev_usage=cached.last_usage)
                     turn.turn_id = cached.active_turn_id
                     turn.upstream_sent = True
                     worker.active_turn = turn
@@ -970,7 +1142,7 @@ class Daemon:
                         if dev_changed:
                             cached.developer_instructions = eff_dev
                         mode = 'warm_followup'
-                        turn = ActiveTurn(run_id, cached.thread_id, emit, loop)
+                        turn = ActiveTurn(run_id, cached.thread_id, emit, loop, mode=mode)
                         worker.active_turn = turn
                         self.active_runs[run_id] = (worker, turn)
                         emit({'type': 'started', 'mode': mode, 'worker': worker.number,
@@ -1071,16 +1243,20 @@ class Daemon:
             # Update cached thread state on success / parked tool call
             if session_key and cached is not None:
                 cached.last_used = time.monotonic()
+                if isinstance(result.get('usage'), dict):
+                    cached.last_usage = dict(result['usage'])
                 if result.get('stop_reason') == 'tool_use':
                     cached.parked_calls = dict(result.get('parked') or {})
                     cached.active_turn_id = result.get('turn_id') or turn.turn_id
                     cached.committed_hashes = list(item_hashes)
                     worker.threads[session_key] = cached
+                    await self._clear_duplicate_session_threads(worker, session_key)
                 elif result.get('stop_reason') == 'end_turn':
                     cached.parked_calls.clear()
                     cached.active_turn_id = None
                     cached.committed_hashes = list(item_hashes)
                     worker.threads[session_key] = cached
+                    await self._clear_duplicate_session_threads(worker, session_key)
                 else:
                     worker.threads.pop(session_key, None)
 
