@@ -1012,6 +1012,33 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     check('synthetic generic executor error (no usage): intercepted as 502 gemini_inference_failed without reauth_required',
           status == 502 and not kind.startswith('text/event-stream') and body['code'] == 'gemini_inference_failed'
           and op('get', {'id': alpha})[1].get('auth_state') == 'authorized', (status, raw[:300]))
+
+    # 1c) Synthetic quota-exhausted banner (official agy 1.6.x behavior on 5h/weekly quota depletion)
+    #     must be intercepted as 429 gemini_quota_exhausted preserving the reset countdown (both with
+    #     zero usage and with measured usage), without marking the environment reauth_required.
+    quota_banner = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 39m27s.'
+    check('synthetic_reply_state: classifies quota banners, chunked prefixes, and normal/unbadged prose',
+          gw_mod.synthetic_reply_state(quota_banner) == 'quota_exhausted'
+          and gw_mod.synthetic_reply_state('⚠ You have exhausted your capacity on this model. Resets in 2h.') == 'quota_exhausted'
+          and gw_mod.synthetic_reply_state('⚠ Individual ') == 'maybe'
+          and gw_mod.synthetic_reply_state('⚠ Individual quota r') == 'maybe'
+          and gw_mod.synthetic_reply_state('⚠ Individual quota is a concept') == 'normal'
+          and gw_mod.synthetic_reply_state(quota_banner + '\nMore text') == 'normal'
+          and gw_mod.synthetic_reply_state('Individual quota reached. Resets in 39m27s.') == 'normal')
+    said('alpha', quota_banner)
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': message})
+    body = json.loads(raw)
+    check('synthetic quota-exhausted banner (no usage): intercepted as 429 gemini_quota_exhausted with countdown',
+          status == 429 and not kind.startswith('text/event-stream') and body['code'] == 'gemini_quota_exhausted'
+          and body['message'].startswith('Individual quota reached.')
+          and 'Resets in 39m27s.' in body['message']
+          and not body['message'].startswith('Individual quota reached on this account: Individual quota reached')
+          and op('get', {'id': alpha})[1].get('auth_state') == 'authorized', (status, raw[:300]))
+    status, kind, raw = turn(found_alpha, 'openai-chat', {'model': 'ag-fake-pro', 'stream': True, 'messages': counted_msg})
+    body = json.loads(raw)
+    check('synthetic quota-exhausted banner (with measured usage): still intercepted as 429 gemini_quota_exhausted',
+          status == 429 and not kind.startswith('text/event-stream') and body['code'] == 'gemini_quota_exhausted'
+          and 'Resets in 39m27s.' in body['message'], (status, raw[:300]))
     said('alpha', 'Hello from alpha.')
 
     # 2) WebUI login-only virtual terminal: login!=True still refused 400; login=True drives OAuth end-to-end.

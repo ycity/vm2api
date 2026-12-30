@@ -209,7 +209,11 @@ def wording(problem):
     """The refusal as the control plane reads it. It fails over to another account only for a quota that
     says so in so many words, and an account's quota being used up is exactly that."""
     text = str(problem)
-    return 'Individual quota reached on this account: ' + text if problem.kind == 'quota_exhausted' else text
+    if problem.kind != 'quota_exhausted':
+        return text
+    if 'individual quota reached' in text.lower():
+        return text
+    return 'Individual quota reached on this account: ' + text
 
 
 def stamp(when):

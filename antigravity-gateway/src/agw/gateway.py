@@ -71,6 +71,46 @@ _AUTH_EXPIRED_PREFIXES = (
 )
 EXECUTOR_ERROR_REPLY = re.compile(r'^\s*⚠\s*agent\s+executor\s+error:\s*(.+?)\s*$', re.I)
 _EXECUTOR_ERROR_PREFIX = 'agent executor error:'
+# Official `agy 1.6.x` also turns account/model quota exhaustion into a fake HTTP 200 text reply
+# such as `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 39m27s.`
+# instead of raising an ACP JSON-RPC error. Intercept single-line `⚠` quota banners before flushing
+# so vm2api records HTTP 429 `gemini_quota_exhausted`, applies scoped cooldown, and fails over.
+QUOTA_EXHAUSTED_REPLY = re.compile(
+    r'^\s*⚠\ufe0f?\s*(?:'
+    r'(?:individual\s+|model\s+|account\s+|weekly\s+|daily\s+)?quota\s+(?:reached|exceeded|exhausted)\b'
+    r'|you\s+have\s+(?:reached|exhausted)\s+your\s+(?:quota|capacity|usage\s+limit)\b'
+    r'|(?:usage|rate)\s+limit\s+reached\b'
+    r')[^\n\r]{0,360}$',
+    re.I,
+)
+_QUOTA_EXHAUSTED_PREFIXES = (
+    'individual quota reached',
+    'individual quota exceeded',
+    'individual quota exhausted',
+    'model quota reached',
+    'model quota exceeded',
+    'model quota exhausted',
+    'account quota reached',
+    'account quota exceeded',
+    'account quota exhausted',
+    'weekly quota reached',
+    'weekly quota exceeded',
+    'weekly quota exhausted',
+    'daily quota reached',
+    'daily quota exceeded',
+    'daily quota exhausted',
+    'quota reached',
+    'quota exceeded',
+    'quota exhausted',
+    'you have reached your quota',
+    'you have reached your capacity',
+    'you have reached your usage limit',
+    'you have exhausted your quota',
+    'you have exhausted your capacity',
+    'you have exhausted your usage limit',
+    'usage limit reached',
+    'rate limit reached',
+)
 _MAX_SYNTH_LINE = 420
 LIMIT = re.compile(
     r'prompt is too (?:long|large)|exceeds|too many tokens'
@@ -138,6 +178,7 @@ def native_tool_name(update, entry=None):
 def synthetic_reply_state(buf):
     """Classify a leading un-flushed assistant buffer from the official CLI:
       'auth_expired'     — synthetic auth-expired reply;
+      'quota_exhausted'  — synthetic single-line `⚠ ... quota reached` banner;
       'context_too_long' — synthetic `⚠ agent executor error:` reporting context budget exhaustion;
       'executor_error'   — other synthetic single-line `⚠ agent executor error:` banner;
       'maybe'            — still short enough to become one of the above on the next chunk;
@@ -149,20 +190,24 @@ def synthetic_reply_state(buf):
         return 'normal'
     if AUTH_EXPIRED_REPLY.match(stripped):
         return 'auth_expired'
+    if QUOTA_EXHAUSTED_REPLY.match(stripped):
+        return 'quota_exhausted'
     matched = EXECUTOR_ERROR_REPLY.match(stripped)
     if matched:
         return 'context_too_long' if LIMIT.search(matched.group(1)) else 'executor_error'
     lower = stripped.lower()
-    if lower == '⚠':
+    if lower in ('⚠', '⚠️'):
         return 'maybe'
     has_warn = lower.startswith('⚠')
-    cleaned = lower.lstrip('⚠').lstrip()
+    cleaned = lower.lstrip('⚠\ufe0f').lstrip()
     if not cleaned:
         return 'maybe'
     if len(stripped) <= 96 and any(prefix.startswith(cleaned) or cleaned.startswith(prefix)
                                    for prefix in _AUTH_EXPIRED_PREFIXES):
         return 'maybe'
     if has_warn and (_EXECUTOR_ERROR_PREFIX.startswith(cleaned) or cleaned.startswith(_EXECUTOR_ERROR_PREFIX)):
+        return 'maybe'
+    if has_warn and any(prefix.startswith(cleaned) for prefix in _QUOTA_EXHAUSTED_PREFIXES):
         return 'maybe'
     return 'normal'
 
@@ -881,6 +926,11 @@ class Gateway:
                                 env.name, acp.scrub(held_text, 120)))
                             raise ApiError(503, 'environment authentication expired: %s' % acp.scrub(held_text, 120),
                                            'environment_needs_login')
+                        if synth_state == 'quota_exhausted' and not reply.thought and not answer_shown[0] and not reply.tool_calls:
+                            detail = held_text.strip().lstrip('⚠').strip()
+                            log('gateway', '%s: intercepted synthetic quota-exhausted reply as quota_exhausted (%s)' % (
+                                env.name, acp.scrub(detail, 160)))
+                            raise ApiError(429, acp.scrub(detail, 240), 'quota_exhausted')
                         if synth_state == 'context_too_long' and not answer_shown[0] and not reply.tool_calls:
                             log('gateway', '%s: intercepted synthetic context-budget error as context_too_long (%s)' % (
                                 env.name, acp.scrub(held_text, 160)))
