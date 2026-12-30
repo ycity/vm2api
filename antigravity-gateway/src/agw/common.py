@@ -49,7 +49,8 @@ HOSTADMIN_SERVICE_UNIT = 'antigravity-hostadmin@.service'
 
 MANIFEST_BASE = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests'
 RELEASE_RE = re.compile(
-    r'^https://storage\.googleapis\.com/antigravity-public/antigravity-cli/(\d+\.\d+\.\d+)-\d+/linux-x64/cli_linux_x64\.tar\.gz$')
+    r'^https://storage\.googleapis\.com/antigravity-public/antigravity-cli/(\d+\.\d+\.\d+)-\d+/'
+    r'(?:linux-x64/cli_linux_x64|linux-arm/cli_linux_arm64)\.tar\.gz$')
 VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
 HEX512_RE = re.compile(r'^[a-f0-9]{128}$')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,23}$')

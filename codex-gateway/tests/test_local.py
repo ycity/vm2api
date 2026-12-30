@@ -781,5 +781,11 @@ check(len(cmp_req['history_items']) == 1
       and 'fix bug' in cmp_req['history_items'][0]['content'][0]['text'],
       'plaintext compaction encrypted_content replays as conversation_summary while opaque sealed blob is skipped')
 
+from cgw import vmcheck as cgw_vmcheck
+check(envd._capset_syscall('x86_64') == 126 and envd._capset_syscall('aarch64') == 91
+      and cgw_vmcheck._is_nodeless_container_error('vm2api: 这个镜像不含 Node.js，不支持这个 node 调用。')
+      and not cgw_vmcheck._is_nodeless_container_error('connection refused'),
+      'capset syscall resolves to 126/91 and vmcheck detects pure-Rust nodeless container')
+
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(0 if failed == 0 else 1)

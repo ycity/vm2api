@@ -1203,6 +1203,27 @@ def test_native_call():
                          ('ag-no-such-model', 404, 'model_not_found'),
                          ('anti-gpt-oss-120b', 404, 'model_not_found')], bad_raised)
 
+    from agw import envd as agw_envd, runtime as agw_runtime, vmcheck as agw_vmcheck
+    sha = 'a' * 128
+    m_x64 = agw_runtime.validate_manifest({
+        'version': '1.6.6',
+        'url': 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.6-5246849309868032/linux-x64/cli_linux_x64.tar.gz',
+        'sha512': sha,
+    })
+    m_arm = agw_runtime.validate_manifest({
+        'version': '1.6.6',
+        'url': 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.6-5246849309868032/linux-arm/cli_linux_arm64.tar.gz',
+        'sha512': sha,
+    })
+    check('runtime arm64/x64: accepts both official linux-x64 and linux-arm64 manifests and selects arch URL/capset',
+          m_x64['version'] == '1.6.6' and m_arm['version'] == '1.6.6'
+          and agw_runtime.manifest_url('x86_64').endswith('/linux_amd64.json')
+          and agw_runtime.manifest_url('aarch64').endswith('/linux_arm64.json')
+          and agw_envd._capset_syscall('x86_64') == 126
+          and agw_envd._capset_syscall('aarch64') == 91
+          and agw_vmcheck._is_nodeless_container_error('vm2api: 这个镜像不含 Node.js，不支持这个 node 调用。')
+          and not agw_vmcheck._is_nodeless_container_error('SyntaxError: unexpected token'))
+
 
 async def main():
     await test_plain()

@@ -132,6 +132,11 @@ def measure(source=None, container=None, live=None, token=None):
         return None, 'probe did not print JSON: ' + out.strip()[-200:]
 
 
+def _is_nodeless_container_error(detail):
+    text = str(detail or '')
+    return ('不含 Node.js' in text) or ('node: not found' in text) or ('No such file or directory' in text and 'node' in text)
+
+
 def _at(obj, dotted):
     cur = obj
     for key in dotted.split('.'):
@@ -172,10 +177,21 @@ def check(source=None, dump=False):
         rc, out = _tool('docker', 'exec', container, 'sh', '-c', 'test -S "%s" && test -r "%s"' % (
             CONTAINER_SOCKET, '/opt/vm2api/vms/run/codex-shared-kernel.token'))
         say(rc == 0, 'vm2api container sees codex-shared-kernel.sock and token', out.strip()[-200:] or 'missing')
+        rc_k, out_k = _tool(
+            'docker', 'exec', container, 'sh', '-c',
+            'for p in /proc/[0-9]*; do [ "$p" = "/proc/$$" ] && continue; '
+            'tr "\\0" " " < "$p/cmdline" 2>/dev/null | grep -q "[k]in-codex-kernel" && echo "$p"; done; true',
+        )
+        say(rc_k == 0 and not out_k.strip(),
+            'vm2api container has 0 stock kin-codex-kernel processes running',
+            out_k.strip()[:200])
 
     facts, err = measure(source=source, container=container)
     if facts is None:
-        say(False, 'vm2api Codex ABI 2 client contract measured', err)
+        if source is None and container is not None and _is_nodeless_container_error(err):
+            print('SKIP  vm2api legacy Node.js ABI 2 probe: pure-Rust container has no Node.js (pass --source DIR on a Node checkout to run it)')
+        else:
+            say(False, 'vm2api Codex ABI 2 client contract measured', err)
     else:
         if dump:
             print(json.dumps(facts, indent=2, sort_keys=True))

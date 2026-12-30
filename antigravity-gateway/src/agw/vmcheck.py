@@ -216,6 +216,11 @@ def measure(source=None, container=None):
         return None, 'the measurement did not print JSON: ' + out.strip()[-200:]
 
 
+def _is_nodeless_container_error(detail):
+    text = str(detail or '')
+    return ('不含 Node.js' in text) or ('node: not found' in text) or ('No such file or directory' in text and 'node' in text)
+
+
 def _at(facts, path):
     value = facts
     for key in path.split('.'):
@@ -291,7 +296,10 @@ def check(source=None, dump=False):
         say(code == 0, 'the control-plane container sees the gateway\'s socket', out.strip()[-200:] or 'not found in the container')
     facts, failure = measure(source, container)
     if facts is None:
-        say(False, 'vm2api\'s host client could be measured', failure)
+        if source is None and container is not None and _is_nodeless_container_error(failure):
+            print('SKIP  vm2api\'s legacy Node.js host client probe: pure-Rust container has no Node.js (pass --source DIR on a Node checkout to run it)')
+        else:
+            say(False, 'vm2api\'s host client could be measured', failure)
     else:
         if dump:
             print(json.dumps(facts, indent=1, sort_keys=True))

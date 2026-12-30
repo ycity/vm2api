@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import json
 import os
+import platform
 import re
 import socket
 import ssl
@@ -31,7 +32,14 @@ from .common import (GW_GROUP, GW_USER, MAX_WORKERS_LIMIT, PYTHON, RELAY_HTTP_PO
                      WORKER_IDLE_SECONDS, WORKER_START_TIMEOUT, check_name, codex_home,
                      egress_sock, env_home, env_sock, env_tmp, env_work, gid_of, log, uid_of)
 
-CAPSET = 126
+def _capset_syscall(machine=None):
+    arch = (machine if machine is not None else platform.machine()).lower()
+    if arch in ('aarch64', 'arm64'):
+        return 91   # Linux aarch64 __NR_capset
+    return 126      # Linux x86_64 __NR_capset
+
+
+CAPSET = _capset_syscall()
 CAPABILITY_VERSION = 0x20080522
 PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL = 47, 4
 ZERO_CAPS = '0000000000000000'

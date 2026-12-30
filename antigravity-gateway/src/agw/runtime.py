@@ -7,6 +7,7 @@ patches the binary; every service start re-checks it against what was installed.
 import hashlib
 import json
 import os
+import platform
 import stat
 import tarfile
 import urllib.request
@@ -14,7 +15,23 @@ from pathlib import Path
 
 from .common import HEX512_RE, RELEASE_RE, RUNTIME, VERSION_RE, MANIFEST_BASE, atomic_write, digest_file, log, now
 
-MANIFEST = MANIFEST_BASE + '/linux_amd64.json'
+
+def _manifest_name(machine=None):
+    arch = (machine if machine is not None else platform.machine()).lower()
+    if arch in ('aarch64', 'arm64'):
+        return 'linux_arm64.json'
+    if arch in ('x86_64', 'amd64'):
+        return 'linux_amd64.json'
+    raise RuntimeProblem('unsupported Linux architecture: %s' % arch)
+
+
+def manifest_url(machine=None):
+    return MANIFEST_BASE + '/' + _manifest_name(machine)
+
+
+MANIFEST = MANIFEST_BASE + '/' + (
+    'linux_arm64.json' if platform.machine().lower() in ('aarch64', 'arm64') else 'linux_amd64.json'
+)
 ACTIVE = RUNTIME / 'active.json'
 EXECUTABLE = 'antigravity'
 MAX_ARCHIVE = 512 * 1024 * 1024
@@ -30,7 +47,7 @@ def validate_manifest(manifest):
     url = str(manifest.get('url', ''))
     sha512 = str(manifest.get('sha512', '')).lower()
     if not (VERSION_RE.match(version) and RELEASE_RE.match(url) and HEX512_RE.match(sha512)):
-        raise RuntimeProblem('manifest is not an official linux-x64 release')
+        raise RuntimeProblem('manifest is not an official linux release')
     return {'version': version, 'url': url, 'sha512': sha512}
 
 
