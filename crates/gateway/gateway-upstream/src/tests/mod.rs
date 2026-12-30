@@ -1,5 +1,6 @@
 mod cc_identity;
 mod codex_cancel_billing;
+mod codex_ws_fallback;
 mod crag_uds_and_direct;
 mod dataplane_telemetry;
 mod failover_lifecycle;
@@ -229,13 +230,21 @@ impl FleetSnapshotStore for MockFleetStore {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct MockAuthStore {
-    deltas: Mutex<Vec<BillingDelta>>,
+    deltas: Arc<Mutex<Vec<BillingDelta>>>,
 }
 
 #[async_trait]
 impl AuthStore for MockAuthStore {
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Ok(Some(Arc::new(self.clone())))
+    }
+
     async fn authenticate_api_key(
         &self,
         _raw_key: &str,
@@ -368,7 +377,6 @@ fn sample_unified_ctx(req_id: &str, raw_body: Bytes, headers: HeaderMap) -> Unif
         api_key: sample_api_key(),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: Some(CompactString::const_new("dev-1")),
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -503,6 +511,11 @@ fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
 }
 
 #[test]
+fn stale_attempt_401_does_not_lock_while_current_attempt_401_does() {
+    dataplane_telemetry::stale_attempt_401_does_not_lock_while_current_attempt_401_does();
+}
+
+#[test]
 fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
     dataplane_telemetry::google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly();
 }
@@ -626,11 +639,6 @@ fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     routing_and_policy::wave3_gemini_cross_pool_routing_and_nano_banana_2();
 }
 
-#[test]
-fn wave3_enabled_platforms_api_direct_symmetry() {
-    routing_and_policy::wave3_enabled_platforms_api_direct_symmetry();
-}
-
 #[tokio::test]
 async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     google_and_gemini_failover::wave3_google_429_stop_loss_and_10m_channel_isolated_ban().await;
@@ -715,6 +723,12 @@ async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
 }
 
 #[tokio::test]
+async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized() {
+    failover_lifecycle::api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized()
+        .await;
+}
+
+#[tokio::test]
 async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
     failover_lifecycle::failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint().await;
 }
@@ -794,6 +808,53 @@ fn gemini_lineage_digest_distinguishes_same_length_base64_media() {
 }
 
 #[tokio::test]
+async fn gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids() {
+    gemini_tool_continuation::gemini_mutated_batch_split_tool_call_proactively_isolates_with_fresh_call_ids().await;
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard() {
+    gemini_tool_continuation::gemini_cold_start_400_retry_isolates_trailing_call_ids_against_real_ownership_guard().await;
+}
+
+#[tokio::test]
+async fn gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering() {
+    gemini_tool_continuation::gemini_lineage_state_transitions_branch_isolation_and_stream_settlement_ordering().await;
+}
+
+#[tokio::test]
+async fn gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries() {
+    gemini_tool_continuation::gemini_partial_overlap_broken_batch_never_proactively_isolates_or_retries().await;
+}
+
+#[test]
+fn gemini_isolate_trailing_branch_ids_unit_edge_cases() {
+    gemini_tool_continuation::gemini_isolate_trailing_branch_ids_unit_edge_cases();
+}
+
+#[test]
+fn gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation() {
+    gemini_tool_continuation::gemini_lineage_avoid_conv_id_fallback_and_prefix_route_idless_continuation();
+}
+
+#[tokio::test]
+async fn gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths() {
+    gemini_tool_continuation::gemini_cold_start_400_sse_error_retries_both_nonstream_and_stream_paths().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation() {
+    gemini_tool_continuation::gemini_stream_terminal_disconnect_marks_conv_conflicted_and_clears_continuation().await;
+}
+
+#[tokio::test]
+async fn gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation() {
+    gemini_tool_continuation::gemini_stream_lost_after_stop_keeps_stop_reason_without_continuation(
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;
@@ -812,4 +873,50 @@ async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_sta
 #[tokio::test]
 async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
     unified_observability_and_codex::codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips().await;
+}
+
+#[tokio::test]
+async fn anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes() {
+    inbound_gates_and_count_tokens::anthropic_over_1m_context_rejected_locally_before_dispatch_while_count_tokens_passes().await;
+}
+
+#[tokio::test]
+async fn claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn()
+ {
+    inbound_gates_and_count_tokens::claude_tool_continuation_breaker_stops_retry_storm_after_unauthorized_400_and_allows_fresh_turn().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_waits_for_its_account_and_then_goes_on() {
+    routing_and_policy::codex_sealed_history_waits_for_its_account_and_then_goes_on().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_stays_with_the_account_that_issued_it() {
+    routing_and_policy::codex_sealed_history_stays_with_the_account_that_issued_it().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_finds_its_account_after_a_restart() {
+    routing_and_policy::codex_sealed_history_finds_its_account_after_a_restart().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_opens_no_account_the_key_may_not_use() {
+    routing_and_policy::codex_sealed_history_opens_no_account_the_key_may_not_use().await;
+}
+
+#[tokio::test]
+async fn openai_api_direct_gets_no_ciphertext_of_another_account() {
+    routing_and_policy::openai_api_direct_gets_no_ciphertext_of_another_account().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_history_of_unknown_origin_goes_to_one_account_only() {
+    routing_and_policy::codex_sealed_history_of_unknown_origin_goes_to_one_account_only().await;
+}
+
+#[tokio::test]
+async fn codex_sealed_argument_stays_known_to_its_session_without_the_label() {
+    routing_and_policy::codex_sealed_argument_stays_known_to_its_session_without_the_label().await;
 }

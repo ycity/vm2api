@@ -11,6 +11,7 @@
 //! - Real key-pool access resolution over PG `scheduler_pools`, `key_pool_bindings`,
 //!   `scheduler_pool_members`, `VmStore` owners, and `gemini_owners` (replacing the old stub!).
 
+use crate::cp_wire::slots::ResyncCallback;
 use async_trait::async_trait;
 use gateway_store::{AuthStore as _, GatewayStore};
 use scheduler_core::SchedulerEngine;
@@ -226,6 +227,7 @@ pub struct EngineSchedulerControl {
     pub role: Arc<RoleCell>,
     pub vm_store: Arc<VmStore>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub on_resync: ResyncCallback,
 }
 
 fn s(v: Option<&Value>) -> Option<&str> {
@@ -386,6 +388,9 @@ impl EngineSchedulerControl {
     }
 
     async fn api_key_scope(&self, p: &Value) -> Value {
+        if let Some(scope) = p.pointer("/poolAccess/resourceScope") {
+            return scope.clone();
+        }
         let rec = p.get("apiKeyRecord").filter(|v| !v.is_null());
         let access = p.get("poolAccess").filter(|v| !v.is_null());
         let is_master =
@@ -503,7 +508,17 @@ impl EngineSchedulerControl {
             .to_owned()
         };
         let routing = (self.routing)();
-        let affinity = routing.pointer("/pool/session_affinity_first");
+        let vendor = match family {
+            "openai" => "openai",
+            "gemini" => "google",
+            _ => "anthropic",
+        };
+        let affinity = routing
+            .get("vendors")
+            .and_then(|v| v.get(vendor))
+            .and_then(|v| v.get("session"))
+            .and_then(|s| s.get("session_affinity_first"))
+            .or_else(|| routing.pointer("/pool/session_affinity_first"));
         let session_affinity_first = match affinity {
             None | Some(Value::Null) => true,
             Some(v) => v == &Value::Bool(true),
@@ -657,6 +672,45 @@ impl SchedulerControl for EngineSchedulerControl {
         let scope = parse_owner_scope(owner_scope);
 
         let key_id = key.and_then(|k| trimmed(k.get("id"))).unwrap_or_default();
+        if key.is_some_and(|k| k["access_mode"].is_string()) {
+            let denied = || json!({"ok":false,"status":403,"code":"pool_forbidden","message":"当前密钥没有可用的授权资源"});
+            let Ok(Some(auth)) = self
+                .gateway_store
+                .auth
+                .load_key_by_id_from_db(&key_id)
+                .await
+            else {
+                return denied();
+            };
+            if !req_model.is_empty() && !auth.allows_model(req_model) {
+                return denied();
+            }
+            let family = match vm2_panel::p10::scheduler::infer_model_family(req_model, "") {
+                "claude" => scheduler_proto::ModelFamily::Claude,
+                "openai" => scheduler_proto::ModelFamily::Openai,
+                "gemini" => scheduler_proto::ModelFamily::Gemini,
+                _ => scheduler_proto::ModelFamily::Other,
+            };
+            let routes = auth.resource_routes(
+                &self.engine.config_snapshot().raw,
+                req_pool.as_deref(),
+                Some(family),
+                false,
+            );
+            if routes.is_empty() {
+                return denied();
+            }
+            let (origin, scope) = auth.resource_scheduler_scope(
+                routes,
+                scheduler_proto::ApiKeyScope {
+                    allowed_models: auth.effective_scheduler_allowed_models(req_model),
+                    ..Default::default()
+                },
+            );
+            return json!({"ok":true,"status":200,"mode":"strict_pool","legacy":false,"isDowngraded":false,
+                "originPool":{"id":origin},"effectivePool":{"id":origin},"allowedPoolIds":scope.allowed_pool_ids,
+                "allowedModels":scope.allowed_models,"resourceScope":scope});
+        }
         let allowed_models = if is_master {
             Vec::new()
         } else {
@@ -950,6 +1004,25 @@ impl SchedulerControl for EngineSchedulerControl {
                     Ok(n) => db_cleared = n,
                     Err(e) => {
                         tracing::warn!(node_key = %key, error = %e, "unrest_db_clear failed")
+                    }
+                }
+                // Lifting a Claude / Codex ban by hand also undoes the automatic stop. A Gemini
+                // environment stays off until its own switch is turned on.
+                if res.ok && matches!(node_type, "claude_vm" | "codex_vm") {
+                    match self
+                        .store
+                        .remediation()
+                        .finish_manual_enable(node_type, node_id, None)
+                        .await
+                    {
+                        Ok(c) => {
+                            if c.publish(self.store.cache().as_ref()) {
+                                (self.on_resync)("manual_enable");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(node_key = %key, error = %e, "manual enable was not recorded")
+                        }
                     }
                 }
             }

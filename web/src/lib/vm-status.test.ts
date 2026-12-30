@@ -27,6 +27,7 @@ import {
   restrictionCopy,
   scheduleStateLabel,
   seatTitle,
+  sessionBreakdown,
   vmRequestingCount,
   vmSessionOccupancy,
   vmCircuit,
@@ -873,7 +874,9 @@ describe('GPT plan label follows OpenAI plan_type', () => {
     expect(openaiPlanLabel('prolite')).toBe('Pro 100')
     expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
     expect(openaiPlanLabel('promax')).toBe('Pro 500')
-    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe(
+      'Business Premium'
+    )
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })
@@ -1180,6 +1183,22 @@ describe('custom quota window restriction labels (#1744)', () => {
       cls: 'caution',
     })
   })
+
+  it('maps hourly_session_limit new_session restriction to its own label', () => {
+    const hourly = liveVm({
+      schedule_state: 'restricted',
+      restriction_scope: 'new_session',
+      restriction_reason: 'hourly_session_limit',
+      restrict_reasons: ['new_sessions_blocked'],
+      availability: undefined,
+    })
+    expect(poolStatus(hourly)).toMatchObject({
+      key: 'daily_session',
+      text: '近 1 小时新会话上限',
+      cls: 'caution',
+    })
+    expect(isRestrictedSchedule(hourly)).toBe(true)
+  })
 })
 
 describe('vmRunning', () => {
@@ -1292,7 +1311,7 @@ describe('credential-health unified verdict projection', () => {
     expect(poolStatus(vm).cls).toBe('bad')
   })
 
-  it('enforces Gemini verify_account over legacy geminiAccountStatus and validates action URLs', () => {
+  it('uses Gemini model-test health even with shared verdict enforcement enabled', () => {
     const now = Date.now()
     const vm = liveVm({
       id: 'gem-1',
@@ -1301,7 +1320,13 @@ describe('credential-health unified verdict projection', () => {
         id: 'gem-1',
         proxy_id: 'p1',
         name: 'Gemini 1',
-        status: 'ready',
+        status: 'restricted',
+        account_health: {
+          status: 'restricted',
+          reason: 'VALIDATION_REQUIRED',
+          action_url: 'https://accounts.google.com/signin/continue?sarp=1',
+        },
+        availability_state: 'unavailable',
         auth_state: 'authorized',
         auth_method: 'oauth',
         kernel_version: null,
@@ -1342,10 +1367,10 @@ describe('credential-health unified verdict projection', () => {
     })
     expect(availabilityStateOf(vm)).toBe('unavailable')
     expect(accountStatus(vm)).toMatchObject({
-      cls: 'bad',
-      text: '需验证账号',
+      cls: 'caution',
+      text: '受限',
     })
-    expect(poolStatus(vm).text).toBe('需验证账号')
+    expect(poolStatus(vm).text).toBe('受限')
     expect(
       isTrustedActionUrl('https://accounts.google.com/signin/continue?sarp=1')
     ).toBe(true)
@@ -1492,6 +1517,49 @@ describe('saturation-split multi-reason badge priority: slot-level causes win', 
 })
 
 describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
+  it('excludes Codex display history when split seat counts are present', () => {
+    const vm: Vm = {
+      id: 'history',
+      platform: 'openai',
+      sessions: { active: 2, max: 1 },
+      online_sessions: 0,
+      held_sessions: 0,
+    }
+    expect(vmSessionOccupancy(vm)).toMatchObject({ used: 0, isFull: false })
+    expect(sessionBreakdown(vm)).toBe('在线 0 · 保留中 0')
+    const history: Vm = {
+      ...vm,
+      sessions: {
+        active: 2,
+        max: 1,
+        items: [1, 2].map((index) => ({
+          index,
+          session_id: `sample${index}`,
+          inflight: 0,
+          state: 'held' as const,
+          held_until: 90000,
+        })),
+      },
+    }
+    expect(seatTitle(history)).not.toContain('sample')
+    expect(seatTitle(history)).toContain('在线 0 · 保留中 0')
+  })
+  it('falls back to the legacy total when a live node omits the split', () => {
+    const vm: Vm = {
+      id: 'old',
+      platform: 'anthropic',
+      seats_used: 1,
+      seats_max: 3,
+    }
+    expect(sessionBreakdown(vm)).toBe('占用 1')
+    expect(
+      sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 0 })
+    ).toBe('占用 1')
+    expect(
+      sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 1 })
+    ).toBe('在线 0 · 保留中 1')
+  })
+
   it('separates OpenAI session occupancy from live inflight request count (capped and uncapped)', () => {
     const cappedCodex: Vm = {
       id: 'vm-c1',
@@ -1538,8 +1606,8 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(tip).toContain('会话占用 2/6')
     expect(tip).toContain('请求中 1/4')
     expect(tip).toContain('排队 1')
-    expect(tip).toContain('进行中')
-    expect(tip).toContain('粘性保留')
+    expect(tip).toContain('在线')
+    expect(tip).toContain('保留中')
 
     const uncappedCodex: Vm = {
       id: 'vm-c2',
@@ -1562,5 +1630,27 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(vmRequestingCount(uncappedCodex)).toBe(3)
     expect(seatTitle(uncappedCodex)).toContain('会话占用 2/不限')
     expect(seatTitle(uncappedCodex)).toContain('请求中 3/4')
+  })
+  it('calls a session that only has queued requests 排队中', () => {
+    const waiting = {
+      index: 1,
+      session_id: 'root',
+      state: 'occupied',
+      inflight: 0,
+      subagents_queued: 2,
+    }
+    const claude: Vm = {
+      id: 'c',
+      seats_used: 0,
+      seats_max: 2,
+      seat_sessions: [waiting],
+    }
+    const codex: Vm = {
+      id: 'x',
+      platform: 'openai',
+      sessions: { active: 0, max: 2, items: [waiting] },
+    }
+    expect(seatTitle(claude)).toContain('#1 root 排队中')
+    expect(seatTitle(codex)).toContain('#1 root 排队中')
   })
 })

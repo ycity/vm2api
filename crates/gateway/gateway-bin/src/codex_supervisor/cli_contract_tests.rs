@@ -5,7 +5,7 @@ use super::*;
 ///   Any `--config` flag, unknown flag, or wrong arity prints `usage:` to stderr and exits `2`.
 /// - Enforces `SharedConfig`, `SingleAccountConfig`, `AccountEnv`, and `AccountDelete` schemas.
 /// - Records every invocation's argv JSON line to `argv_log`.
-fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
+pub(super) fn write_strict_mock_kernel(bin_path: &Path, argv_log: &Path) {
     if let Some(parent) = bin_path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -87,7 +87,7 @@ registry_rev = 1
 accounts = {{}}
 tombstones = {{}}
 ENV_KEYS = ('ref', 'env_generation', 'enabled', 'credential_path', 'device_id', 'telemetry_runtime',
-            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency')
+            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency', 'ws_warm_limit', 'ws_warm_target')
 
 def same_content(a, b):
     return all(a.get(k) == b.get(k) for k in ENV_KEYS)
@@ -95,6 +95,8 @@ def same_content(a, b):
 def validate_account_env(item):
     if not isinstance(item, dict):
         return 'account entry must be object'
+    if ('ws_warm_target' in item) != os.path.exists(ARGV_LOG + '.warm'):
+        return 'target must match negotiated capability'
     for req in ('ref', 'credential_path', 'device_id'):
         val = item.get(req)
         if not isinstance(val, str) or not val.strip():
@@ -193,6 +195,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/ws/warm-settings':
+            if os.path.exists(ARGV_LOG + '.fail'):
+                self.send_json(403, {{'error': token}})
+            else:
+                self.send_json(200, cfg['ws_limits'])
+            return
+        if path == '/test-stream':
+            self.send_response(200)
+            self.send_header('Content-Length', '10')
+            self.end_headers()
+            self.wfile.write(b'first')
+            self.connection.settimeout(10)
+            if self.rfile.read(1) == b'+':
+                self.wfile.write(b'final')
+            return
         if path == '/internal/health':
             if mode == 'shared':
                 with state_lock:
@@ -222,7 +239,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'abi': 2,
                     'kernel': 'kin-codex-kernel',
                     'kernel_version': '0.5.9',
-                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops'],
+                    'capabilities': ['multi_account', 'uds_packed_v1', 'account_ops', 'ws_warm_reload'] + (['ws_account_warm_v1'] if os.path.exists(ARGV_LOG + '.warm') else []),
                 }})
             else:
                 self.send_json(200, {{
@@ -236,7 +253,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with state_lock:
                 # Idle tombstones are not listed (`versioned_list` + `draining(gate)?`).
                 rows = [
-                    {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready'}}
+                    {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready',
+                      'ws_warm_limit': v.get('ws_warm_limit'),
+                      'ws_warm_target': None if os.path.exists(ARGV_LOG + '.drop') else v.get('ws_warm_target'),
+                      'ws_warm_effective': min(v.get('ws_warm_target', 0), v.get('ws_warm_limit') or 128, cfg['ws_limits'].get('warm_account_limit') or 128),
+                      'max_request_bytes': v.get('max_request_bytes')}}
                     for k, v in accounts.items()
                 ]
                 self.send_json(200, {{
@@ -337,6 +358,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self.check_auth():
             return
         path = self.path.split('?', 1)[0]
+        if path == '/internal/v1/ws/warm-settings':
+            body = self.read_json_body()
+            if sorted(body) != ['sticky_ttl_ms','warm_account_limit','warm_target']:
+                return self.send_err(400, 'invalid_request')
+            with open(ARGV_LOG + '.puts', 'a') as f:
+                f.write(str(body['warm_target']) + '\n')
+            if not os.path.exists(ARGV_LOG + '.stale'):
+                cfg['ws_limits'].update(body)
+            return self.send_json(200, body)
         if path.startswith('/internal/v1/accounts/') and mode == 'shared':
             ref, sub = self.account_route(path)
             body = self.read_json_body()
@@ -513,7 +543,7 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
     supervisor.bin_override = Some(bin);
 
     let handle = supervisor
-        .ensure_shared_codex_kernel()
+        .ensure_shared_codex_kernel(&json!({}))
         .await
         .expect("shared kernel must start without --config flag");
     assert_eq!(handle.mode, CodexKernelMode::Shared);
@@ -556,6 +586,7 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
         cfg_raw.get("breaker_cooldown_ms").and_then(Value::as_u64),
         Some(DEFAULT_BREAKER_COOLDOWN_MS)
     );
+    assert_eq!(cfg_raw["ws_limits"]["read_idle_ms"], 1_200_000);
 
     let info = supervisor.shared_kernel_info();
     assert_eq!(info.get("version").and_then(Value::as_str), Some("0.5.9"));
@@ -585,6 +616,49 @@ async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
         .remove_shared_codex_account("vm-codex-01")
         .await
         .expect("DELETE account with env_generation body must succeed");
+
+    supervisor.stop_shared_codex_kernel().await;
+}
+
+/// `codex.ws_limits` / `codex.ingress_limits` must reach the config file the shared kernel is
+/// started with, not only the per-slot one.
+#[tokio::test]
+async fn shared_start_writes_routing_limits_over_the_defaults() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("limits");
+    let root = root_guard.0.clone();
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.join("argv.log"));
+
+    let mut supervisor = CodexKernelSupervisor::new(root);
+    supervisor.mode = CodexKernelMode::Shared;
+    supervisor.bin_override = Some(bin);
+    supervisor
+        .ensure_shared_codex_kernel(&json!({
+            "codex": {
+                "ws_limits": {"read_idle_ms": 900_000, "warm_target": 50, "proxy_connections": 7},
+                "ingress_limits": {"requests": 256}
+            }
+        }))
+        .await
+        .unwrap();
+
+    let cfg: Value =
+        serde_json::from_str(&fs::read_to_string(supervisor.shared_paths().cfg_path).unwrap())
+            .unwrap();
+    assert_eq!(cfg["ws_limits"]["warm_target"], 0);
+    assert_eq!(cfg["ws_limits"]["proxy_connections"], 7);
+    assert_eq!(cfg["ws_limits"]["sticky_ttl_ms"], 3_600_000);
+    supervisor
+        .ensure_shared_codex_kernel(&json!({"codex":{"ws_limits":{"warm_target":0}}}))
+        .await
+        .unwrap();
+    let adopted: Value =
+        serde_json::from_slice(&fs::read(supervisor.shared_paths().cfg_path).unwrap()).unwrap();
+    assert_eq!(adopted["ws_limits"]["warm_target"], 0);
+    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 900_000);
+    assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
+    assert_eq!(cfg["ingress_limits"]["requests"], 256);
 
     supervisor.stop_shared_codex_kernel().await;
 }
@@ -748,6 +822,37 @@ fn test_credential(token: &str) -> Map<String, Value> {
     .as_object()
     .cloned()
     .unwrap()
+}
+
+#[tokio::test]
+async fn offline_node_local_egress_rejects_shared_start_and_credential_import() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("offline");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let mut supervisor = CodexKernelSupervisor::new(root.0.clone());
+    supervisor.mode = CodexKernelMode::Shared;
+    supervisor.bin_override = Some(bin);
+    let vm = json!({"id":"vm-offline", "node_id":"offline", "proxy":{"id":"px-local-offline"}});
+    let routing = json!({});
+    let start =
+        crate::cp_wire::slotexec::ensure_codex_via_supervisor(&supervisor, &vm, &routing).await;
+    let import = supervisor
+        .push_shared_credential(&vm, &routing, &test_credential(&Uuid::new_v4().to_string()))
+        .await;
+    let registered = supervisor.live_shared_generation("vm-offline").await;
+    supervisor.stop_shared_codex_kernel().await;
+
+    assert_eq!(start["ok"], false);
+    assert_eq!(start["code"], "node_egress_unavailable");
+    assert_eq!(start["error"], "节点 SOCKS5 出口不可用，请检查节点连接");
+    let error = import.unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code, "node_egress_unavailable");
+    assert_eq!(error.message, "节点 SOCKS5 出口不可用，请检查节点连接");
+    assert_eq!(supervisor.stats.shared_starts.load(Ordering::Relaxed), 0);
+    assert!(registered.is_none());
+    assert!(!supervisor.per_slot_paths("vm-offline").cred_path.exists());
 }
 
 /// Package import (`writeCodexPackageCredential`): shared mode hands the credential to the
@@ -1015,6 +1120,383 @@ async fn upsert_on_empty_registry_keeps_other_local_codex_slots() {
     supervisor.stop_shared_codex_kernel().await;
 }
 
+struct WarmHooks(std::sync::Arc<CodexKernelSupervisor>);
+
+#[async_trait::async_trait]
+impl vm2_panel::routing::RoutingHooks for WarmHooks {
+    async fn capacity_slots(&self, routing: &Value, vendor: &str, _: bool) -> Value {
+        assert_eq!(vendor, "openai");
+        let receipt = self.ws_warm_reload(routing).await;
+        json!({"ws_warm_status":receipt["status"]})
+    }
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        self.0.reload_shared_warm_settings(routing).await
+    }
+}
+
+fn warm_panel(sup: std::sync::Arc<CodexKernelSupervisor>) -> vm2_panel::routing::RoutingRuntime {
+    let path = sup.project_root.join("routing.json");
+    fs::write(&path, r#"{"codex":{"ws_limits":{"warm_target":30}}}"#).unwrap();
+    vm2_panel::routing::RoutingRuntime::load(path, std::sync::Arc::new(WarmHooks(sup))).unwrap()
+}
+
+#[test]
+fn warm_targets_follow_independent_accounts_even_with_legacy_30() {
+    let root = short_test_root("targets");
+    let sup = CodexKernelSupervisor::new(root.0.clone());
+    let routing = json!({"codex":{"ws_limits":{"warm_target":30}}});
+    let spec = |id: &str, plan: &str, policy: Value, r: &Value| {
+        sup.build_shared_account_spec(
+            &json!({"id":id,"codex":{"plan_type":plan},"policy":policy}),
+            r,
+        )
+        .unwrap()
+    };
+    let mut sum = 0;
+    for (plan, expected) in [("plus", 2), ("prolite", 5), ("pro", 10), ("promax", 15)] {
+        let env = spec(plan, plan, json!({}), &routing);
+        assert_eq!(env["ws_warm_target"], expected);
+        sum += env["ws_warm_target"].as_u64().unwrap();
+    }
+    assert_eq!(sum, 32);
+    let targets = ["a", "b"].map(|id| {
+        spec(id, "plus", json!({}), &routing)["ws_warm_target"]
+            .as_u64()
+            .unwrap()
+    });
+    assert_eq!(targets.iter().sum::<u64>(), 4);
+    for n in [0, 17, 128] {
+        let env = spec(
+            "a",
+            "pro",
+            json!({"wsWarmTarget":n,"maxConcurrency":5}),
+            &routing,
+        );
+        assert_eq!(env["ws_warm_target"], n);
+        assert_eq!(env["ws_warm_limit"], 5);
+    }
+    for r in [
+        json!({"codex":{"upstream_transport":"http"}}),
+        json!({"vendors":{"openai":{"scheduler":{"websocket_enabled":false}}}}),
+    ] {
+        assert_eq!(
+            spec("a", "pro", json!({"wsWarmTarget":17}), &r)["ws_warm_target"],
+            0
+        );
+    }
+}
+
+async fn warm_sequence(panel: &vm2_panel::routing::RoutingRuntime) {
+    for target in [10, 50, 50, 10, 0] {
+        let saved = panel
+            .put(json!({"codex":{"quota":{"max_sessions":target}}}))
+            .await
+            .unwrap();
+        let ack = &saved["ws_warm_reload"];
+        assert_eq!(ack["status"], "applied", "{ack}");
+        assert_eq!(ack["effective"]["warm_account_limit"], target);
+        println!("{ack}");
+    }
+}
+
+async fn account_sequence(sup: &CodexKernelSupervisor, panel: &vm2_panel::routing::RoutingRuntime) {
+    let mut table = panel.view().await["data"]["capacity_defaults"].clone();
+    for target in [15, 0, 10] {
+        table["openai_pro"]["ws_warm_target"] = json!(target);
+        let saved = panel.put(json!({"capacity_action":"save","capacity_vendor":"openai","capacity_defaults":table})).await.unwrap();
+        assert_eq!(saved["capacity_stats"]["ws_warm_status"], "applied");
+        assert_eq!(saved["capacity_defaults"], table);
+        let rows = sup.list_shared_accounts().await.unwrap();
+        let account = rows.iter().find(|a| a["ref"] == "fixture").unwrap();
+        assert_eq!(account["ws_warm_target"], target);
+        assert_eq!(account["ws_warm_effective"], target.min(5));
+        println!(
+            "account target={} effective={}",
+            target, account["ws_warm_effective"]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated, already running mock-upstream ABI2 daemon"]
+async fn warm_reload_external_daemon() {
+    let dir = PathBuf::from(std::env::var_os("KIN_WARM_TEST_RUN_DIR").unwrap());
+    assert!(dir.is_absolute() && dir.join(".warm-test-only").is_file());
+    let mut sup = CodexKernelSupervisor::new(dir.clone());
+    sup.mode = CodexKernelMode::Shared;
+    sup.routing_file = Some(dir.join("routing.json"));
+    sup.shared_run_dir = Some(dir);
+    let sup = std::sync::Arc::new(sup);
+    let panel = warm_panel(sup.clone());
+    warm_sequence(&panel).await;
+    account_sequence(&sup, &panel).await;
+}
+
+#[tokio::test]
+async fn warm_reload_panel_preserves_stream_and_verifies_readback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _gate = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("warm");
+    let mut supervisor = CodexKernelSupervisor::new(root.0.clone());
+    supervisor.use_shared_refresh_fixture(root.0.join("run"));
+    supervisor.routing_file = Some(root.0.join("routing.json"));
+    let sup = std::sync::Arc::new(supervisor);
+    let panel = warm_panel(sup.clone());
+    let patch = |n| json!({"codex":{"quota":{"max_sessions":n}}});
+    assert_eq!(
+        panel.put(patch(10)).await.unwrap()["ws_warm_reload"]["status"],
+        "not_running"
+    );
+    assert!(!sup.shared_paths().sock_path.exists());
+    let active = sup.ensure_shared_codex_kernel(&patch(10)).await.unwrap();
+    assert_eq!(
+        panel.put(patch(10)).await.unwrap()["ws_warm_reload"]["status"],
+        "unsupported"
+    );
+    let flag = |name| root.0.join(format!("kernel-argv.log.{name}"));
+    let vm = json!({"id":"fixture","platform":"openai","status":"running","codex":{"plan_type":"pro"},"policy":{"maxConcurrency":5}});
+    fs::create_dir_all(root.0.join("vms")).unwrap();
+    let file = root.0.join("vms/fixture.json");
+    fs::write(&file, vm.to_string()).unwrap();
+    assert!(
+        sup.reconcile_shared_codex_accounts(std::slice::from_ref(&vm), &panel.current())
+            .await
+            .ok
+    );
+    assert!(sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"].is_null());
+    fs::write(flag("warm"), "").unwrap();
+    let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
+        .await
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /test-stream HTTP/1.1\r\nHost: local\r\nX-Kin-Internal-Token: {}\r\n\r\n",
+                active.token.unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"first") {
+        response.push(stream.read_u8().await.unwrap());
+        assert!(response.len() < 1024);
+    }
+    warm_sequence(&panel).await;
+    account_sequence(&sup, &panel).await;
+    for target in [Some(0), Some(12), None] {
+        let mut edited = vm.clone();
+        edited["policy"]["wsWarmTarget"] = json!(target);
+        fs::write(&file, edited.to_string()).unwrap();
+        assert_eq!(
+            sup.reload_account_warm(&panel.current(), "fixture").await["status"],
+            "applied"
+        );
+        assert_eq!(
+            sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+            target.unwrap_or(10)
+        );
+    }
+    fs::write(flag("drop"), "").unwrap();
+    assert_eq!(
+        panel.put(json!({"ws_warm_sync":true})).await.unwrap()["ws_warm_reload"]["status"],
+        "failed"
+    );
+    fs::remove_file(flag("drop")).unwrap();
+    assert_eq!(fs::read_to_string(flag("puts")).unwrap(), "0\n0\n0\n");
+    stream.write_all(b"+").await.unwrap();
+    let mut tail = [0; 5];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"final");
+    for fault in ["fail", "stale"] {
+        fs::write(flag(fault), "").unwrap();
+        let saved = panel.put(patch(50)).await.unwrap();
+        assert_eq!(saved["ws_warm_reload"]["status"], "failed");
+        assert_eq!(saved["codex"]["ws_limits"]["warm_target"], 0);
+        fs::remove_file(flag(fault)).unwrap();
+    }
+    let (first, last) = tokio::join!(biased; panel.put(patch(10)), panel.put(patch(50)));
+    assert_eq!(
+        first.unwrap()["ws_warm_reload"]["effective"]["warm_account_limit"],
+        10
+    );
+    assert_eq!(
+        last.unwrap()["ws_warm_reload"]["effective"]["warm_account_limit"],
+        50
+    );
+    // Simulate a delayed callback and adoption by a fresh gateway with a stale snapshot.
+    let before = fs::read(flag("puts")).unwrap();
+    // Losing the configured file must not let the delayed callback restore 10.
+    let path = sup.routing_file.as_ref().unwrap();
+    let saved = fs::read(path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["status"],
+        "failed"
+    );
+    fs::write(path, b"{").unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["status"],
+        "failed"
+    );
+    fs::write(path, saved).unwrap();
+    assert_eq!(
+        sup.reload_shared_warm_settings(&patch(10)).await["effective"]["warm_account_limit"],
+        50
+    );
+    let mut peer = CodexKernelSupervisor::new(root.0.clone());
+    peer.mode = CodexKernelMode::Shared;
+    peer.shared_run_dir = sup.shared_run_dir.clone();
+    peer.routing_file = sup.routing_file.clone();
+    peer.bin_override = sup.bin_override.clone();
+    assert_eq!(
+        peer.ensure_shared_codex_kernel(&patch(10))
+            .await
+            .unwrap()
+            .pid,
+        active.pid
+    );
+    assert_eq!(fs::read(flag("puts")).unwrap(), before);
+    let sync = panel.put(json!({"ws_warm_sync":true})).await.unwrap();
+    assert_eq!(
+        sync["ws_warm_reload"]["effective"]["warm_account_limit"],
+        50
+    );
+    for enabled in [false, true] {
+        let saved = panel.put(json!({"vendors":{"openai":{"session":{"enabled":enabled,"session_ttl_seconds":7200}}}})).await.unwrap();
+        let live = &saved["ws_warm_reload"]["effective"];
+        assert_eq!(live["sticky_ttl_ms"], if enabled { 7_200_000 } else { 0 });
+        assert_eq!(live["warm_target"], 0);
+    }
+    let cap = panel
+        .put(json!({"codex":{"quota":{"max_sessions":3}}}))
+        .await
+        .unwrap();
+    assert_eq!(cap["ws_warm_reload"]["effective"]["warm_account_limit"], 3);
+    for enabled in [false, true] {
+        let saved = panel
+            .put(json!({"vendors":{"openai":{"scheduler":{"websocket_enabled":enabled}}}}))
+            .await
+            .unwrap();
+        assert_eq!(saved["ws_warm_reload"]["status"], "applied");
+        assert_eq!(
+            sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+            if enabled { 10 } else { 0 }
+        );
+    }
+    let http = panel
+        .put(json!({"codex":{"upstream_transport":"http"}}))
+        .await
+        .unwrap();
+    assert_eq!(http["ws_warm_reload"]["effective"]["warm_target"], 0);
+    assert_eq!(http["codex"]["ws_limits"]["warm_target"], 0);
+    assert_eq!(
+        sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+        0
+    );
+    fs::remove_file(flag("warm")).unwrap();
+    assert_eq!(
+        panel.put(json!({"ws_warm_sync":true})).await.unwrap()["ws_warm_reload"]["status"],
+        "unsupported"
+    );
+    assert!(sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"].is_null());
+    assert_eq!(sup.stats.reconcile_runs.load(Ordering::Relaxed), 1);
+    sup.stop_shared_codex_kernel().await;
+    // Restart with an old scan after a plan change. The saved account and routing win.
+    fs::write(flag("warm"), "").unwrap();
+    let mut changed = vm.clone();
+    changed["codex"]["plan_type"] = json!("promax");
+    fs::write(&file, changed.to_string()).unwrap();
+    let off = panel
+        .put(json!({"codex":{"upstream_transport":"prefer_websocket"}}))
+        .await
+        .unwrap();
+    assert_eq!(off["ws_warm_reload"]["status"], "not_running");
+    let stale = json!({"codex":{"upstream_transport":"http"}});
+    assert!(
+        sup.reconcile_shared_codex_accounts(std::slice::from_ref(&vm), &stale)
+            .await
+            .ok
+    );
+    let rows = sup.list_shared_accounts().await.unwrap();
+    assert_eq!(rows[0]["ws_warm_target"], 15);
+    assert_eq!(rows[0]["ws_warm_effective"], 3);
+    changed["policy"]["wsWarmTarget"] = json!(0);
+    fs::write(&file, changed.to_string()).unwrap();
+    sup.upsert_shared_codex_account(&vm, &stale).await.unwrap();
+    assert_eq!(
+        sup.list_shared_accounts().await.unwrap()[0]["ws_warm_target"],
+        0
+    );
+    sup.stop_shared_codex_kernel().await;
+}
+
+#[tokio::test]
+async fn shared_request_limit_reload_updates_only_live_local_codex_accounts() {
+    let _guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("limit");
+    let root = &root_guard.0;
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.join("argv.log"));
+    let mut sup = CodexKernelSupervisor::new(root.clone());
+    sup.mode = CodexKernelMode::Shared;
+    sup.bin_override = Some(bin);
+    let dir = root.join("vms");
+    fs::create_dir_all(&dir).unwrap();
+    let vm = |id: &str| json!({"id": id, "status":"running", "platform":"openai", "codex":{}});
+    let mut live = vm("vm-a");
+    live["policy"] = json!({"maxSessions":1,"sessionsOverride":true});
+    let mut down = vm("vm-b");
+    down["codex"]["plan_type"] = json!("pro");
+    down["status"] = json!("stopped");
+    let mut remote = vm("vm-c");
+    remote["node_id"] = json!("remote");
+    for row in [live.clone(), down.clone(), remote, vm("vm-new")] {
+        let id = row["id"].as_str().unwrap();
+        fs::write(dir.join(format!("{id}.json")), row.to_string()).unwrap();
+    }
+    let routing = |mib| json!({"failover":{"max_request_mib":mib}});
+    sup.reload_shared_request_limit(&routing(64)).await;
+    assert!(!sup.shared_paths().sock_path.exists());
+    let initial = [live, down, vm("vm-c"), vm("vm-missing")];
+    assert!(
+        sup.reconcile_shared_codex_accounts_verified(&initial, &routing(32), 2)
+            .await
+            .ok
+    );
+    let registered = sup.list_shared_accounts().await.unwrap();
+    let limit =
+        |id: &str| registered.iter().find(|a| a["ref"] == id).unwrap()["ws_warm_limit"].clone();
+    assert_eq!(limit("vm-a"), 1);
+    assert_eq!(limit("vm-b"), 30);
+    let mut updated = initial[0].clone();
+    updated["policy"] =
+        json!({"sessionsOverride":false,"maxSessions":1,"maxConcurrency":5,"maxPrimarySessions":2});
+    fs::write(dir.join("vm-a.json"), updated.to_string()).unwrap();
+    for mib in [64, 16] {
+        sup.reload_shared_request_limit(&routing(mib)).await;
+        let accounts = sup.list_shared_accounts().await.unwrap();
+        assert_eq!(accounts.len(), 4);
+        for account in &accounts {
+            let id = account["ref"].as_str().unwrap();
+            assert_ne!(id, "vm-new");
+            let expected = if id == "vm-a" { mib } else { 32 };
+            if id == "vm-a" {
+                assert_eq!(account["ws_warm_limit"], 2);
+            } else if id == "vm-b" {
+                assert_eq!(account["ws_warm_limit"], 30);
+            }
+            assert_eq!(
+                account["max_request_bytes"],
+                json!(expected * 1024 * 1024),
+                "{id}"
+            );
+        }
+    }
+    sup.stop_shared_codex_kernel().await;
+}
+
 #[test]
 fn credential_payload_keeps_contract_fields_and_ms_expiry() {
     let mut acc = test_credential("at");
@@ -1124,7 +1606,7 @@ async fn real_kin_codex_kernel_binary_end_to_end_smoke() {
 
     // 2. Shared start + verified reconcile + PUT upsert
     let shared_handle = supervisor
-        .ensure_shared_codex_kernel()
+        .ensure_shared_codex_kernel(&json!({}))
         .await
         .expect("real shared start failed");
     assert_eq!(shared_handle.abi_version, 2);
@@ -1271,6 +1753,12 @@ fn build_shared_account_spec_normalizes_socks5_proxy_urls_and_local_egress() {
 
     let cases = [
         (
+            "vm-node-external",
+            json!({"id":"vm-node-external", "node_id":"offline", "proxy":{"url":"socks5://127.0.0.1:1080"}}),
+            "socks5h://127.0.0.1:1080",
+            true,
+        ),
+        (
             "vm-socks5-url",
             json!({
                 "id": "vm-socks5-url",
@@ -1315,7 +1803,7 @@ fn build_shared_account_spec_normalizes_socks5_proxy_urls_and_local_egress() {
     ];
 
     for (_name, vm, expected_url, expected_required) in cases {
-        let spec = supervisor.build_shared_account_spec(&vm, &routing);
+        let spec = supervisor.build_shared_account_spec(&vm, &routing).unwrap();
         assert_eq!(
             spec.get("proxy_url").and_then(Value::as_str),
             Some(expected_url),
@@ -1338,7 +1826,9 @@ fn build_shared_account_spec_does_not_disable_invalid_bound_proxy() {
         "id": "vm-invalid-bound-proxy",
         "proxy": { "id": "px-invalid", "url": raw_url }
     });
-    let spec = supervisor.build_shared_account_spec(&vm, &json!({}));
+    let spec = supervisor
+        .build_shared_account_spec(&vm, &json!({}))
+        .unwrap();
     assert_eq!(spec["proxy_required"], true);
     assert_eq!(spec["proxy_url"], raw_url);
 }
@@ -1385,27 +1875,24 @@ async fn per_slot_start_normalizes_socks5_proxy_url_in_codex_kernel_json() {
         .unwrap();
 }
 
-/// End-to-end pure Rust control plane Codex closure:
-/// create Codex host slot (`SlotLifecycle::create` + `BodyFactory`) -> panel projection
-/// (`summarize_vm_with_routing`) -> shared `CodexKernelSupervisor` registration + `CredentialPut`
-/// + `account_health` + `ops/refresh` -> `stop` + `delete` (no `CodexUnsupported` / `invalid_runtime_type`).
-#[tokio::test]
-async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
+/// A real `SlotLifecycle` over `root` whose runtime drives `sup`.
+mod codex_lifecycle {
+    use super::*;
     use vm2_slot::jscompat_local::json::{JsObject, JsValue};
     use vm2_slot::json_bridge::to_serde;
-    use vm2_slot::lifecycle::create::{BodyFactory, Caller, CreateDefaults, CreateEnv, CreateSpec};
+    use vm2_slot::lifecycle::create::CreateEnv;
     use vm2_slot::lifecycle::remove::IdentitySource;
     use vm2_slot::lifecycle::{
         Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt, LifecycleSink,
-        PanelPort, Reloaded, SchedulerPort, SlotCmd, SlotLifecycle, SlotRuntime, StepError,
-        VmPgMirror, WatchdogPort,
+        PanelPort, Reloaded, SchedulerPort, SlotLifecycle, SlotRuntime, StepError, VmPgMirror,
+        WatchdogPort,
     };
     use vm2_slot::machine_spec::{MachineRandom, SystemRandom};
     use vm2_slot::trash::SlotTrash;
     use vm2_slot::util::SystemClock;
     use vm2_slot::vm_file::VmStore;
 
-    struct E2eEnv;
+    pub(super) struct E2eEnv;
     impl CreateEnv for E2eEnv {
         fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
             Box::pin(async { Ok(()) })
@@ -1460,9 +1947,13 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         }
     }
 
+    /// Runs with the slot id inside `power_on`, right before the runtime start.
+    pub(super) type BeforeStart = Box<dyn Fn(&str) + Send + Sync>;
+
     struct SupRuntime {
         sup: Arc<CodexKernelSupervisor>,
         routing: Value,
+        before_start: Option<BeforeStart>,
     }
     impl SlotRuntime for SupRuntime {
         fn start_ready<'a>(
@@ -1575,7 +2066,10 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
             Ok(())
         }
-        fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+        fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()> {
+            if let Some(hook) = &self.before_start {
+                hook(vm_id);
+            }
             Box::pin(async {})
         }
         fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
@@ -1593,6 +2087,13 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         ) -> Result<Option<vm2_slot::exit_control::ExitAudit>, vm2_slot::exit_control::ControlError>
         {
             Ok(None)
+        }
+        fn check_boot(
+            &self,
+            _vm_id: &str,
+            _owner: Option<&str>,
+        ) -> Result<(), vm2_slot::exit_control::ControlError> {
+            Ok(())
         }
         fn create_exit(
             &self,
@@ -1692,6 +2193,59 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
         }
     }
 
+    pub(super) fn build(root: &Path, sup: Arc<CodexKernelSupervisor>) -> Arc<SlotLifecycle> {
+        build_with(root, sup, None)
+    }
+
+    pub(super) fn build_with(
+        root: &Path,
+        sup: Arc<CodexKernelSupervisor>,
+        before_start: Option<BeforeStart>,
+    ) -> Arc<SlotLifecycle> {
+        let clock = Arc::new(SystemClock);
+        let root_str = root.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let noop = Arc::new(Noop);
+        SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store: store.clone(),
+            trash: Arc::new(SlotTrash::new(
+                root.to_string_lossy().to_string(),
+                clock.clone(),
+            )),
+            runtime: Arc::new(SupRuntime {
+                sup,
+                routing: json!({}),
+                before_start,
+            }),
+            exit: Arc::new(E2eExit(store.clone())),
+            mirror: noop.clone(),
+            events: noop.clone(),
+            scheduler: noop.clone(),
+            watchdog: noop.clone(),
+            credentials: noop.clone(),
+            panel: noop.clone(),
+            identity: noop,
+            clock,
+            env: vm2_slot::env::SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        })
+    }
+}
+
+/// End-to-end pure Rust control plane Codex closure:
+/// create Codex host slot (`SlotLifecycle::create` + `BodyFactory`) -> panel projection
+/// (`summarize_vm_with_routing`) -> shared `CodexKernelSupervisor` registration + `CredentialPut`
+/// + `account_health` + `ops/refresh` -> `stop` + `delete` (no `CodexUnsupported` / `invalid_runtime_type`).
+#[tokio::test]
+async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
+    use codex_lifecycle::E2eEnv;
+    use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+    use vm2_slot::json_bridge::to_serde;
+    use vm2_slot::lifecycle::SlotCmd;
+    use vm2_slot::lifecycle::create::{BodyFactory, Caller, CreateDefaults, CreateSpec};
+
     let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
     let root_guard = short_test_root("cp-e2e");
     let root = root_guard.0.clone();
@@ -1705,34 +2259,8 @@ async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
     sup_inner.bin_override = Some(bin);
     let sup = Arc::new(sup_inner);
 
-    let clock = Arc::new(SystemClock);
-    let root_str = root.to_string_lossy().to_string();
-    let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
-    let noop = Arc::new(Noop);
-    let lc = SlotLifecycle::new(Deps {
-        project_root: root_str,
-        store: store.clone(),
-        trash: Arc::new(SlotTrash::new(
-            root.to_string_lossy().to_string(),
-            clock.clone(),
-        )),
-        runtime: Arc::new(SupRuntime {
-            sup: Arc::clone(&sup),
-            routing: json!({}),
-        }),
-        exit: Arc::new(E2eExit(store.clone())),
-        mirror: noop.clone(),
-        events: noop.clone(),
-        scheduler: noop.clone(),
-        watchdog: noop.clone(),
-        credentials: noop.clone(),
-        panel: noop.clone(),
-        identity: noop,
-        clock,
-        env: vm2_slot::env::SlotEnv::empty(),
-        recover_settle_ms: 0,
-        cluster: None,
-    });
+    let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+    let store = Arc::clone(&lc.deps.store);
 
     // 1. Create Codex slot via pure-Rust BodyFactory + SlotLifecycle::create.
     let mut body = JsObject::new();
@@ -1862,7 +2390,7 @@ async fn shared_spec_and_per_slot_config_resolve_client_environment_from_compute
     let routing = json!({});
 
     // Shared AccountEnv picks up installation_id + telemetry_runtime from computer-profile.json.
-    let spec = supervisor.build_shared_account_spec(&vm, &routing);
+    let spec = supervisor.build_shared_account_spec(&vm, &routing).unwrap();
     assert_eq!(spec["device_id"], install_id);
     assert_eq!(
         spec["telemetry_runtime"],
@@ -1909,11 +2437,53 @@ async fn shared_spec_and_per_slot_config_resolve_client_environment_from_compute
 }
 
 #[test]
+fn shared_warm_limits_follow_openai_policy() {
+    let limits = |r: &Value| {
+        build_shared_kernel_config_doc_with_routing(
+            Path::new("test.sock"),
+            "test",
+            None,
+            Some(r),
+        )["ws_limits"]
+            .clone()
+    };
+    let defaults = limits(&json!({}));
+    assert_eq!(defaults["warm_target"], 0);
+    assert_eq!(defaults["warm_account_limit"], 0);
+    assert_eq!(defaults["sticky_ttl_ms"], 3_600_000);
+    let mut r = json!({
+        "codex":{"quota":{"max_sessions":8.0,"daily_session_limit":1},"ws_limits":{"warm_target":0}},
+        "vendors":{"openai":{"scheduler":{"max_primary_sessions":6,"account_max_concurrency":4},
+            "session":{"enabled":true,"session_ttl_seconds":86400}}}
+    });
+    let ws = limits(&r);
+    assert_eq!(ws["sticky_ttl_ms"], 86_400_000);
+    assert_eq!(ws["warm_target"], 0);
+    assert_eq!(ws["warm_account_limit"], 4);
+    r["vendors"]["openai"]["scheduler"]["account_max_concurrency"] = Value::Null;
+    assert_eq!(limits(&r)["warm_account_limit"], 6);
+    r["vendors"]["openai"]["scheduler"]["max_primary_sessions"] = Value::Null;
+    assert_eq!(limits(&r)["warm_account_limit"], 8);
+    r["vendors"]["openai"]["session"]["enabled"] = json!(false);
+    r["codex"]["ws_limits"]["warm_target"] = json!(50);
+    r["codex"]["upstream_transport"] = json!("http");
+    let ws = limits(&r);
+    assert_eq!(ws["sticky_ttl_ms"], 0);
+    assert_eq!(ws["warm_target"], 0);
+}
+
+#[test]
 fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
-    let cfg = build_shared_kernel_config_doc(Path::new("/tmp/codex.sock"), "tok-1", None);
+    let cfg = build_shared_kernel_config_doc_with_routing(
+        Path::new("/tmp/codex.sock"),
+        "tok-1",
+        None,
+        None,
+    );
+    assert_eq!(cfg["ws_limits"]["warm_target"], 0); // No implicit legacy default, even on probe.
     assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
     assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
-    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 300_000);
+    assert_eq!(cfg["ws_limits"]["read_idle_ms"], 1_200_000);
     assert_eq!(cfg["ws_limits"]["max_age_ms"], 3_300_000);
     assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
     assert_eq!(cfg["ingress_limits"]["requests"], 128);
@@ -1934,4 +2504,730 @@ fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
     assert_eq!(ing["requests"], 256);
     assert_eq!(ing["body_mib"], 256);
     assert_eq!(ing["images"], 8);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promoted_stream_finishes_after_old_gateway_and_kernel_exit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("stream-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let routing_file = root.0.join("routing.json");
+    fs::write(&routing_file, b"{}").unwrap();
+    let supervisor = |listen_port| {
+        let mut sup = CodexKernelSupervisor::for_gateway(&crate::config::GatewayConfig {
+            project_root: root.0.clone(),
+            routing_file: routing_file.clone(),
+            bluegreen_enabled: true,
+            listen_port,
+            ..Default::default()
+        });
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor(8788);
+    let new = supervisor(8789);
+    let original = old.ensure_shared_codex_kernel(&json!({})).await.unwrap();
+    let slots = [json!({"id":"vm-bg", "enabled":true})];
+    let ready = new
+        .reconcile_shared_codex_accounts_verified(&slots, &json!({}), 1)
+        .await;
+    assert!(ready.ok, "{ready:?}");
+    let active = new.ensure_shared_codex_kernel(&json!({})).await.unwrap();
+    assert_ne!(active.pid, original.pid);
+    let mut stream = tokio::net::UnixStream::connect(&active.socket_path)
+        .await
+        .unwrap();
+    let request = format!(
+        "GET /test-stream HTTP/1.1\r\nHost: local\r\nX-Kin-Internal-Token: {}\r\n\r\n",
+        active.token.unwrap()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !response.ends_with(b"first") {
+            response.push(stream.read_u8().await.unwrap());
+            assert!(response.len() < 1024);
+        }
+    })
+    .await
+    .unwrap();
+    old.shutdown_after_handover().await;
+    drop(old);
+    assert!(
+        tokio::net::UnixStream::connect(original.socket_path)
+            .await
+            .is_err()
+    );
+    stream.write_all(b"+").await.unwrap();
+    let mut tail = [0; 5];
+    stream.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"final");
+    new.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn draining_owner_preserves_adopted_kernel_and_early_hup_allows_later_recovery() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("shared-bg");
+    let bin = root.0.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &root.0.join("argv.log"));
+    let supervisor = || {
+        let mut sup = CodexKernelSupervisor::new(root.0.clone());
+        sup.mode = CodexKernelMode::Shared;
+        sup.bin_override = Some(bin.clone());
+        sup
+    };
+    let old = supervisor();
+    let new = supervisor();
+    let original = old.ensure_shared_codex_kernel(&json!({})).await.unwrap();
+    let key = socket_stat_key(&original.socket_path).unwrap();
+    let slots = [json!({"id": "vm-bg", "enabled": true})];
+    let routing = json!({});
+    let adopted = new
+        .reconcile_shared_codex_accounts_verified(&slots, &routing, 1)
+        .await;
+    assert!(adopted.ok, "{adopted:?}");
+    assert_eq!(
+        new.ensure_shared_codex_kernel(&json!({}))
+            .await
+            .unwrap()
+            .pid,
+        original.pid
+    );
+
+    for inflight in [0, 1] {
+        let early = new
+            .recycle_stale_codex_kernels(true, inflight, &slots, &routing)
+            .await;
+        assert_eq!(early.deferred, ["shared"]);
+        assert_eq!(early.to_handover_value()["verified"], false);
+    }
+    old.shutdown_after_handover().await;
+    assert_eq!(socket_stat_key(&original.socket_path), Some(key));
+    assert!(new.account_health("vm-bg").await.ok);
+    assert_eq!(
+        new.ensure_shared_codex_kernel(&json!({}))
+            .await
+            .unwrap()
+            .pid,
+        original.pid
+    );
+
+    // Simulate the old container finally exiting after the early notification.
+    old.stop_shared_codex_kernel().await;
+    let recovered = new
+        .recycle_stale_codex_kernels(true, 0, &slots, &routing)
+        .await;
+    assert!(
+        recovered.is_verified_complete() && recovered.recycled_shared,
+        "{recovered:?}"
+    );
+    assert!(new.account_health("vm-bg").await.ok);
+    new.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_kin_codex_kernel_blue_green_handover_takeover() {
+    let bin = std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| is_executable_file(p));
+    let Some(bin) = bin else {
+        eprintln!(
+            "skipping real_kin_codex_kernel_blue_green_handover_takeover: KIN_CODEX_REAL_KERNEL_TEST_BIN unset"
+        );
+        return;
+    };
+
+    let root_guard = short_test_root("bg-real");
+    let root = root_guard.0.clone();
+    let paths = SharedCodexKernelPaths::for_project(&root);
+    fs::create_dir_all(&paths.run_dir).unwrap();
+
+    // 1. Process A (old color, e.g. Node blue) runs a real `kin-codex-kernel --shared` holding
+    //    `codex-shared-kernel.sock` AND `codex-shared-kernel.sock.lock` with its own token.
+    let old_token = "old-blue-token-0123456789abcdef0123456789abcdef";
+    let old_cfg_path = paths.run_dir.join("old-blue-shared.json");
+    let old_cfg = json!({
+        "socket_path": paths.sock_path.to_string_lossy(),
+        "internal_token": old_token,
+        "max_accounts": 1024,
+        "breaker_cooldown_ms": 30000,
+        "test_endpoints": false,
+    });
+    fs::write(&old_cfg_path, serde_json::to_vec_pretty(&old_cfg).unwrap()).unwrap();
+    let mut old_child = Command::new(&bin)
+        .arg("--shared")
+        .arg(&old_cfg_path)
+        .env_clear()
+        .envs(codex_kernel_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old color real kin-codex-kernel");
+
+    // Wait until Process A's shared kernel is listening & healthy.
+    let mut old_ready = false;
+    for _ in 0..60 {
+        if paths.sock_path.exists() {
+            let h = codex_uds_json_request(
+                &paths.sock_path,
+                Method::GET,
+                "/internal/health",
+                Some(old_token),
+                None,
+                Duration::from_millis(1_000),
+            )
+            .await;
+            if h.ok {
+                old_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        old_ready,
+        "Process A real kin-codex-kernel must start cleanly"
+    );
+
+    // 2. Process B (new color Rust green) starts as Standby -> SIGUSR2 promotes while Process A
+    //    is STILL alive with a different token -> Process B must fail closed without unlinking
+    //    Process A's live socket!
+    let mut sup_b = CodexKernelSupervisor::new(root.clone());
+    sup_b.mode = CodexKernelMode::Shared;
+    sup_b.bin_override = Some(bin.clone());
+    let vms = vec![
+        json!({"id": "vm-bg-01", "enabled": true}),
+        json!({"id": "vm-bg-02", "enabled": true}),
+    ];
+    let routing = json!({});
+
+    let overlap_res = sup_b
+        .reconcile_shared_codex_accounts_verified(&vms, &routing, 1)
+        .await;
+    assert!(
+        !overlap_res.ok,
+        "SIGUSR2 overlap while Process A holds socket with old token must fail closed"
+    );
+    sup_b
+        .startup_reconcile_incomplete
+        .store(true, Ordering::Release);
+    assert!(
+        paths.sock_path.exists(),
+        "Process B must NEVER unlink Process A's live shared socket"
+    );
+    let old_still_ok = codex_uds_json_request(
+        &paths.sock_path,
+        Method::GET,
+        "/internal/health",
+        Some(old_token),
+        None,
+        Duration::from_millis(1_000),
+    )
+    .await;
+    assert!(
+        old_still_ok.ok,
+        "Process A's shared kernel must remain healthy during SIGUSR2 overlap"
+    );
+
+    // 3. Process A exits cleanly (SIGTERM -> wait), releasing `codex-shared-kernel.sock.lock`.
+    let _ = send_signal(old_child.id(), libc::SIGTERM);
+    let _ = old_child.wait();
+
+    // 4. SIGHUP exclusive pass fires on Process B (`recycle_stale_codex_kernels`):
+    //    Process B MUST cleanly spawn real `kin-codex-kernel --shared` without colliding on
+    //    `.sock.lock`, pass `/internal/health` + `/internal/v1/describe`, and register all slots!
+    let recycle = sup_b
+        .recycle_stale_codex_kernels(true, 0, &vms, &routing)
+        .await;
+    assert!(
+        recycle.failed.is_empty(),
+        "SIGHUP handover recovery must succeed with zero failures: {recycle:?}, log={:?}",
+        fs::read_to_string(&paths.log_path).ok()
+    );
+    assert!(
+        recycle.recycled_shared,
+        "SIGHUP handover recovery must start and verify shared daemon: {recycle:?}"
+    );
+    let log_text = fs::read_to_string(&paths.log_path).unwrap_or_default();
+    assert!(
+        !log_text.contains("kernel socket is owned by another process"),
+        "real kin-codex-kernel must NEVER hit lock collision with supervisor: {log_text}"
+    );
+
+    // 5. Verify both Codex slots are registered and pass health checks on Process B's daemon.
+    for id in ["vm-bg-01", "vm-bg-02"] {
+        let h = sup_b.account_health(id).await;
+        assert!(
+            h.ok,
+            "registered slot {id} must be healthy after blue->green handover: {}",
+            h.raw
+        );
+    }
+
+    sup_b.stop_all_codex_kernels().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_2_premature_exit_classifies_error_without_leaking_raw_kernel_log() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("redact");
+    let root = root_guard.0.clone();
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::write(
+        &bin,
+        "#!/bin/sh\necho 'kernel socket is owned by another process: Bearer sk-secret-raw-log-token-9999 /etc/shadow' >&2\nexit 1\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut sup = CodexKernelSupervisor::new(root);
+    sup.mode = CodexKernelMode::Shared;
+    sup.bin_override = Some(bin);
+
+    let err = sup
+        .ensure_shared_codex_kernel(&json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("socket_owned_by_another_process"),
+        "expected classified reason code in error: {err}"
+    );
+    assert!(
+        !err.contains("sk-secret-raw-log-token-9999") && !err.contains("/etc/shadow"),
+        "P2-2: raw kernel log output must NEVER escape into returned error: {err}"
+    );
+
+    let last_err = sup.shared_kernel_info()["last_error"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(last_err.contains("socket_owned_by_another_process"));
+    assert!(
+        !last_err.contains("sk-secret-raw-log-token-9999") && !last_err.contains("/etc/shadow"),
+        "P2-2: raw kernel log output must NEVER escape into shared_kernel_info.last_error: {last_err}"
+    );
+
+    assert_eq!(
+        classify_kernel_premature_exit(Some("socket is listening on path")),
+        "socket_already_listening"
+    );
+    assert_eq!(
+        classify_kernel_premature_exit(Some("secret=abcd1234 unexpected crash")),
+        "exited_prematurely"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p2_2_real_kin_codex_kernel_overlap_retry_recovers_while_old_exits_mid_retry() {
+    let bin = std::env::var("KIN_CODEX_REAL_KERNEL_TEST_BIN")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| is_executable_file(p));
+    let Some(bin) = bin else {
+        eprintln!(
+            "skipping p2_2_real_kin_codex_kernel_overlap_retry_recovers_while_old_exits_mid_retry: KIN_CODEX_REAL_KERNEL_TEST_BIN unset"
+        );
+        return;
+    };
+
+    let root_guard = short_test_root("bg-retry");
+    let root = root_guard.0.clone();
+    let paths = SharedCodexKernelPaths::for_project(&root);
+    fs::create_dir_all(&paths.run_dir).unwrap();
+
+    // 1. Spawn real Process A (`kin-codex-kernel --shared`) with old color's token.
+    let old_token = "old-overlap-token-0123456789abcdef0123456789abcdef";
+    let old_cfg_path = paths.run_dir.join("old-overlap-shared.json");
+    let old_cfg = json!({
+        "socket_path": paths.sock_path.to_string_lossy(),
+        "internal_token": old_token,
+        "max_accounts": 1024,
+        "breaker_cooldown_ms": 30000,
+        "test_endpoints": false,
+    });
+    fs::write(&old_cfg_path, serde_json::to_vec_pretty(&old_cfg).unwrap()).unwrap();
+    let mut old_child = Command::new(&bin)
+        .arg("--shared")
+        .arg(&old_cfg_path)
+        .env_clear()
+        .envs(codex_kernel_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn old color real kin-codex-kernel");
+
+    let mut old_ready = false;
+    for _ in 0..60 {
+        if paths.sock_path.exists() {
+            let h = codex_uds_json_request(
+                &paths.sock_path,
+                Method::GET,
+                "/internal/health",
+                Some(old_token),
+                None,
+                Duration::from_millis(1_000),
+            )
+            .await;
+            if h.ok {
+                old_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        old_ready,
+        "Process A real kin-codex-kernel must start cleanly"
+    );
+
+    // 2. Start Process B's SIGHUP exclusive recovery WHILE Process A is STILL ALIVE!
+    //    Schedule Process A to terminate mid-retry (1650ms, after the first 3-attempt
+    //    `reconcile_shared_codex_accounts_verified` fails with active-peer overlap and enters
+    //    `recycle_stale_codex_kernels`'s transient peer-exit retry loop).
+    let mut sup_b = CodexKernelSupervisor::new(root.clone());
+    sup_b.mode = CodexKernelMode::Shared;
+    sup_b.bin_override = Some(bin.clone());
+    sup_b
+        .startup_reconcile_incomplete
+        .store(true, Ordering::Release);
+    let vms = vec![
+        json!({"id": "vm-retry-01", "enabled": true}),
+        json!({"id": "vm-retry-02", "enabled": true}),
+    ];
+    let routing = json!({});
+
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1_650)).await;
+        let _ = send_signal(old_child.id(), libc::SIGTERM);
+        let _ = tokio::task::spawn_blocking(move || old_child.wait()).await;
+    });
+
+    let recycle = sup_b
+        .recycle_stale_codex_kernels(true, 0, &vms, &routing)
+        .await;
+    let _ = killer.await;
+
+    assert!(
+        recycle.failed.is_empty(),
+        "SIGHUP overlap-retry must recover cleanly once old peer exits mid-retry: {recycle:?}"
+    );
+    assert!(
+        recycle.recycled_shared,
+        "SIGHUP overlap-retry must start and verify shared daemon: {recycle:?}"
+    );
+    assert!(
+        sup_b.stats.reconcile_runs.load(Ordering::Relaxed) >= 4,
+        "expected outer overlap retry loop to execute after initial 3-attempt failure, got {} runs",
+        sup_b.stats.reconcile_runs.load(Ordering::Relaxed)
+    );
+    for id in ["vm-retry-01", "vm-retry-02"] {
+        let h = sup_b.account_health(id).await;
+        assert!(
+            h.ok,
+            "slot {id} must be healthy after overlap-retry recovery: {}",
+            h.raw
+        );
+    }
+
+    sup_b.stop_all_codex_kernels().await;
+}
+
+/// Kills the per-slot kernels of a supervisor, so a failed assertion leaves no mock process behind.
+struct KillPerSlot(Arc<CodexKernelSupervisor>);
+
+impl Drop for KillPerSlot {
+    fn drop(&mut self) {
+        for managed in self.0.per_slot.lock().values_mut() {
+            if let Some(child) = managed.child.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn per_slot_supervisor(root: &Path, bin: &Path) -> Arc<CodexKernelSupervisor> {
+    let mut sup = CodexKernelSupervisor::new(root.to_path_buf());
+    sup.mode = CodexKernelMode::PerSlot;
+    sup.bin_override = Some(bin.to_path_buf());
+    Arc::new(sup)
+}
+
+fn write_slot(root: &Path, record: Value) {
+    let id = record["id"].as_str().unwrap();
+    fs::create_dir_all(root.join("vms").join(id)).unwrap();
+    fs::write(
+        root.join("vms").join(format!("{id}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+}
+
+/// #4891: after a restart only the running local host slots get their kernel back.
+#[tokio::test]
+async fn startup_recovery_starts_only_running_host_slots_and_isolates_failures() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("recover");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+
+    let slot = |id: &str, status: &str, runtime: &str| json!({"id": id, "platform": "openai", "status": status, "runtime": {"type": runtime}});
+    write_slot(&root, slot("vm-bad", "running", "host"));
+    write_slot(&root, slot("vm-docker", "running", "docker"));
+    write_slot(&root, slot("vm-down", "running", "host"));
+    write_slot(&root, slot("vm-live", "running", "host"));
+    write_slot(&root, slot("vm-stopped", "stopped", "host"));
+    let mut remote = slot("vm-remote", "running", "host");
+    remote["node_id"] = json!("node-1");
+    write_slot(&root, remote);
+    // `vm-bad` cannot create its run directory.
+    fs::write(root.join("vms/vm-bad/run"), "").unwrap();
+
+    let sup = per_slot_supervisor(&root, &bin);
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    // The previous process left a dead socket behind.
+    let down = sup.per_slot_paths("vm-down");
+    fs::create_dir_all(&down.run_dir).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&down.sock_path).unwrap());
+    // Another process already serves `vm-live`.
+    let other = per_slot_supervisor(&root, &bin);
+    let _kill_other = KillPerSlot(Arc::clone(&other));
+    let live = other
+        .ensure_per_slot_codex_kernel(&json!({"id": "vm-live"}), &json!({}))
+        .await
+        .unwrap();
+    let live_key = socket_stat_key(&live.socket_path);
+
+    let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+    let out = recover_per_slot_codex_kernels(&sup, &lc).await;
+
+    assert_eq!(out.started, ["vm-down"], "{out:?}");
+    assert_eq!(out.deferred, ["vm-live"], "{out:?}");
+    assert_eq!(out.failed, ["vm-bad"], "{out:?}");
+    assert!(sup.diagnose_kernel("vm-down").await.healthy);
+    assert_eq!(socket_stat_key(&live.socket_path), live_key);
+    let cfg = |id: &str| vec![sup.per_slot_paths(id).cfg_path.display().to_string()];
+    assert_eq!(
+        read_recorded_argvs(&argv_log),
+        [cfg("vm-live"), cfg("vm-down")]
+    );
+}
+
+/// #4891 blue/green: a notification that arrives while the draining peer still serves the slot
+/// must neither start a second kernel nor finish the exclusive pass.
+#[tokio::test]
+async fn exclusive_pass_recovers_per_slot_kernel_once_after_the_peer_exits() {
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("bg-slot");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+    write_slot(
+        &root,
+        json!({"id": "vm-bg", "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+    );
+
+    let old = per_slot_supervisor(&root, &bin);
+    let _kill_old = KillPerSlot(Arc::clone(&old));
+    let served = old
+        .ensure_per_slot_codex_kernel(&json!({"id": "vm-bg"}), &json!({}))
+        .await
+        .unwrap();
+    let old_key = socket_stat_key(&served.socket_path);
+
+    let new = per_slot_supervisor(&root, &bin);
+    let _kill_new = KillPerSlot(Arc::clone(&new));
+    let lc = codex_lifecycle::build(&root, Arc::clone(&new));
+    let coord =
+        HandoverCoordinator::with_options(GatewayRole::Leader, None, root.join("data"), true, 100);
+    let outcomes = Mutex::new(Vec::new());
+    let notify = || {
+        coord.run_exclusive_pass(
+            Vec::new(),
+            async {
+                let out =
+                    recycle_and_recover_codex_kernels(&new, &lc, true, 0, &[], &json!({})).await;
+                let value = out.to_handover_value();
+                outcomes.lock().push(value.clone());
+                value
+            },
+            async { Vec::new() },
+            None,
+        )
+    };
+
+    // The peer drains (it publishes its load) and its kernel is healthy.
+    assert!(!coord.peer_may_be_draining());
+    coord.start_load_writer(None);
+    assert!(coord.peer_may_be_draining());
+    notify().await;
+    assert_eq!(outcomes.lock()[0]["deferred"], json!(["vm-bg"]));
+    assert_eq!(socket_stat_key(&served.socket_path), old_key);
+    assert_eq!(read_recorded_argvs(&argv_log).len(), 1);
+
+    old.shutdown_after_handover().await;
+    coord.stop_load_writer(true);
+    assert!(!coord.peer_may_be_draining());
+    notify().await;
+    assert_eq!(outcomes.lock()[1]["verified"], true);
+    assert!(new.diagnose_kernel("vm-bg").await.healthy);
+
+    // A late duplicate notification finds the pass complete.
+    notify().await;
+    assert_eq!(outcomes.lock().len(), 2);
+    assert_eq!(read_recorded_argvs(&argv_log).len(), 2);
+}
+
+/// #4891: a process that binds the slot's socket between the recovery's check and the start keeps
+/// it, even when it does not answer; a dead socket left in the same window is replaced.
+#[tokio::test]
+async fn recovery_leaves_a_socket_bound_right_before_the_start_alone() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root_guard = short_test_root("late-bind");
+    let root = root_guard.0.clone();
+    let argv_log = root.join("argv.log");
+    let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+    write_strict_mock_kernel(&bin, &argv_log);
+    let sup = per_slot_supervisor(&root, &bin);
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    for id in ["vm-dead", "vm-late"] {
+        write_slot(
+            &root,
+            json!({"id": id, "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        fs::create_dir_all(sup.per_slot_paths(id).run_dir).unwrap();
+    }
+
+    let late = Arc::new(Mutex::new(None));
+    let (paths_of, held) = (Arc::clone(&sup), Arc::clone(&late));
+    let bind = move |id: &str| {
+        let sock = paths_of.per_slot_paths(id).sock_path;
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        if id == "vm-late" {
+            *held.lock() = Some((listener, socket_stat_key(&sock)));
+        }
+    };
+    let lc = codex_lifecycle::build_with(&root, Arc::clone(&sup), Some(Box::new(bind)));
+    let out = recover_per_slot_codex_kernels(&sup, &lc).await;
+
+    assert_eq!(out.deferred, ["vm-late"], "{out:?}");
+    assert_eq!(out.started, ["vm-dead"], "{out:?}");
+    let late_key = late.lock().as_ref().unwrap().1;
+    assert!(late_key.is_some());
+    assert_eq!(
+        socket_stat_key(&sup.per_slot_paths("vm-late").sock_path),
+        late_key
+    );
+    assert_eq!(
+        read_recorded_argvs(&argv_log),
+        [vec![
+            sup.per_slot_paths("vm-dead").cfg_path.display().to_string()
+        ]]
+    );
+}
+
+/// #4891: a leader that boots next to a peer's load file starts nothing while the file keeps
+/// changing, and recovers without any notification once it stops, whatever the file says.
+#[tokio::test]
+async fn startup_recovery_resumes_once_the_peer_load_file_stops_changing() {
+    use crate::foreign_load::{ReaderTimings, foreign_load_path};
+    use crate::handover::{GatewayRole, HandoverCoordinator};
+
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let timings = ReaderTimings {
+        interval: Duration::from_millis(20),
+        stale: Duration::from_secs(1),
+        gone: Duration::from_secs(1),
+    };
+    let future = |n: u64| json!({"at": now_ms() + 86_400_000 + n, "load": {}}).to_string();
+    for (tag, body, refreshes, role, recovers) in [
+        ("future", future(0), 30, GatewayRole::Leader, true),
+        ("corrupt", "{".to_owned(), 0, GatewayRole::Leader, true),
+        ("demoted", "{".to_owned(), 0, GatewayRole::Draining, false),
+    ] {
+        let root_guard = short_test_root(tag);
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        write_slot(
+            &root,
+            json!({"id": "vm-1", "platform": "openai", "status": "running", "runtime": {"type": "host"}}),
+        );
+        let data = root.join("data");
+        let load_file = foreign_load_path(&data);
+        fs::create_dir_all(load_file.parent().unwrap()).unwrap();
+        fs::write(&load_file, body).unwrap();
+
+        let sup = per_slot_supervisor(&root, &bin);
+        let _kill = KillPerSlot(Arc::clone(&sup));
+        let lc = codex_lifecycle::build(&root, Arc::clone(&sup));
+        let coord = Arc::new(HandoverCoordinator::with_options(
+            GatewayRole::Leader,
+            None,
+            data,
+            true,
+            100,
+        ));
+        let recovery = tokio::spawn(startup_per_slot_recovery(
+            Arc::clone(&sup),
+            lc,
+            Arc::clone(&coord),
+            timings,
+        ));
+        // Longer than `stale + gone`.
+        for n in 1..=refreshes {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            fs::write(&load_file, future(n)).unwrap();
+        }
+        assert!(!argv_log.exists(), "{tag}: started next to a live peer");
+        coord.set_role(role);
+        tokio::time::timeout(Duration::from_secs(30), recovery)
+            .await
+            .unwrap_or_else(|_| panic!("{tag}: still waiting"))
+            .unwrap();
+        assert_eq!(sup.diagnose_kernel("vm-1").await.healthy, recovers, "{tag}");
+        assert_eq!(argv_log.exists(), recovers, "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn slow_per_slot_kernels_stop_together() {
+    let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+    let root = short_test_root("slow-stop");
+    let sup = per_slot_supervisor(&root.0, Path::new("/nonexistent"));
+    let _kill = KillPerSlot(Arc::clone(&sup));
+    for id in ["vm-a", "vm-b", "vm-c"] {
+        sup.own_stubborn_per_slot_kernel(id);
+    }
+    let started = Instant::now();
+    sup.stop_all_codex_kernels().await;
+    let took = started.elapsed();
+    assert!(sup.per_slot.lock().is_empty());
+    let one = Duration::from_millis(PER_SLOT_STOP_TERM_MS);
+    assert!(
+        took >= one && took < one * 2,
+        "one kernel takes {one:?}, three took {took:?}"
+    );
 }

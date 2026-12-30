@@ -1,5 +1,5 @@
 //! Claude Code `2.1.337` Native Builder (`CcNativeBuilder`) and upstream SSE event decoder
-//! (`ClaudeUpstreamEventDecoder` / `CcUpstreamEventDecoder`).
+//! (`ClaudeUpstreamEventDecoder`).
 //!
 //! Enforces all CC `2.1.337` capture-verified invariants (#15, #18 C3, #22 Rules 2 & 3):
 //! 1. **Exact 11 top-level JSON keys in wire order**:
@@ -35,25 +35,23 @@ mod protocol;
 mod session_envelope;
 mod system_prompt;
 
-pub use decoder::{CcUpstreamEventDecoder, ClaudeUpstreamEventDecoder};
-pub use headers::{
-    build_cc_2_1_337_wire_headers, build_ordered_anthropic_betas,
-    build_ordered_anthropic_betas_full,
-};
+pub use decoder::ClaudeUpstreamEventDecoder;
+pub(crate) use headers::inline_tool_betas;
+pub use headers::{build_ordered_anthropic_betas, build_ordered_anthropic_betas_full};
 pub use persona_audit::{
     CcPersonaMaskAudit, PERSONA_HIDE_TOKEN_CHAR_DIVISOR, ZERO_CLI_BILLING_INPUT_TOKENS,
-    build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
+    build_cc_persona_mask_audit,
 };
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
     ensure_additional_properties_false, has_assistant_without_signed_thinking_in_open_loop,
+    has_unsigned_thinking_block_in_open_loop, sanitize_inline_anthropic_tool_definition,
     supports_adaptive_thinking_model,
 };
 #[cfg(test)]
 pub(crate) use system_prompt::official_cc_model_line;
 pub use system_prompt::{
     CC_2_1_337_SYSTEM_1_SDK, CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY,
-    DEFAULT_CC_ENV_OS_VERSION, build_cc_2_1_337_fixed_system_blocks,
     build_cc_2_1_337_system_3_guidance,
 };
 
@@ -61,22 +59,23 @@ use cache::{apply_cc_2_1_337_rolling_cache_and_repair, extract_sanitized_top_lev
 use headers::{
     BETA_ADVANCED_TOOL_USE, BETA_CACHE_DIAGNOSIS, BETA_CACHING_SCOPE, BETA_COMPACT_20260112,
     BETA_COMPACT_20260904, BETA_CONTEXT_MGMT, BETA_DANGEROUS_TOOL_USE, BETA_EFFORT,
-    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INLINE_TOOLS, BETA_INTERLEAVED_THINKING,
+    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INTERLEAVED_THINKING,
     BETA_MID_CONV_CLEAR_AT, BETA_MID_CONV_TOOLS, BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK,
-    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_TASK_BUDGETS, BETA_THINKING_BINDING,
-    BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE, build_cc_2_1_337_wire_headers_full,
-    collect_cc_tool_telemetry, count_human_prompt_turns, detect_cc_builtin_task_kind,
-    detect_required_compact_beta, draft_uses_advisor, has_non_empty_safeguards,
-    inbound_has_anthropic_beta, resolve_cc_subagent_telemetry, wire_headers_to_headermap,
+    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_STRUCTURED_OUTPUTS, BETA_TASK_BUDGETS,
+    BETA_THINKING_BINDING, BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE,
+    build_cc_2_1_337_wire_headers_full, collect_cc_tool_telemetry, count_human_prompt_turns,
+    detect_cc_builtin_task_kind, detect_required_compact_beta, draft_uses_advisor,
+    has_non_empty_safeguards, inbound_has_anthropic_beta, resolve_cc_subagent_telemetry,
+    wire_headers_to_headermap,
 };
 use messages::{
     assemble_cc_messages, ends_with_non_directive_assistant,
     extract_caller_pwd_from_env_directives, strip_caller_region,
 };
 use protocol::{
-    build_cc_thinking_value, build_cc_tools_array, build_top_level_output_config,
-    first_real_user_text_from_draft, model_rejects_per_turn_control, normalize_effort,
-    resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
+    OpenLoopThinkingState, build_cc_thinking_value, build_cc_tools_array,
+    build_top_level_output_config, first_real_user_text_from_draft, model_rejects_per_turn_control,
+    normalize_effort, resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
 };
 use session_envelope::{build_cc_metadata, build_cc_transport_envelope, resolve_cc_session_uuid};
 use system_prompt::{
@@ -96,9 +95,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub const CC_NATIVE_VERSION: &str = "2.1.348";
+pub const CC_NATIVE_VERSION: &str = "2.1.354";
 pub const CC_MESSAGES_ENDPOINT_PATH: &str = "/v1/messages?beta=true";
 pub const CC_COUNT_TOKENS_ENDPOINT_PATH: &str = "/v1/messages/count_tokens?beta=true";
+
+/// Use the native builder's output reservation for clients without a token limit.
+pub fn native_output_baseline(draft: &AttemptDraft) -> u32 {
+    let (model, _) = strip_1m_model_suffix(draft.effective_model());
+    resolve_cc_max_tokens(&model.to_ascii_lowercase(), None, &draft.params().thinking)
+}
 
 /// Strongly-typed CC `2.1.337` request body locking the exact official interactive `cli`
 /// top-level field order (`model, messages, system, tools, metadata, max_tokens, thinking,
@@ -172,15 +177,42 @@ fn normalize_cc_preset_name(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn resolve_cc_prompt_mode(_draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
+fn resolve_cc_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> CcPromptMode {
     // Zero passthrough: every inbound CC and non-CC request on CRAG / CC slot traffic is
     // rebuilt into `2.1.337` interactive `cli` structure (never `Passthrough`).
-    match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
+    let base_mode = match normalize_cc_preset_name(ctx.persona_preset.as_deref()) {
         "zero" => CcPromptMode::Zero,
         "custom" => CcPromptMode::Custom,
         "official" => CcPromptMode::Official,
         _ => CcPromptMode::OfficialFull,
+    };
+    // When `AnthropicPreSanitizer` detected and scrubbed an explicit third-party coding agent
+    // system header (Codex / OpenCode / CodeBuddy / LightAI / OpenClaw / T3 Code / etc.) on an
+    // Anthropic OAuth/CRAG slot running `Zero` or `Custom` mode, upgrade the outbound prompt
+    // envelope to official Claude Code (`CcPromptMode::Official`) so scrubbed third-party
+    // instructions are parked in `messages[0]` `<system-reminder>` and official Claude Code
+    // identity occupies `system[]` (WAF-equivalent) while preserving PR #5300 zero-inject
+    // thinking-signature replacement semantics upstream of this builder.
+    let requested_model = draft.facts().requested_model.trim();
+    let is_anthropic_model = gateway_proto::is_anthropic_claude_model(draft.effective_model())
+        && (requested_model.is_empty()
+            || gateway_proto::is_anthropic_claude_model(requested_model));
+    if matches!(
+        ctx.channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && matches!(base_mode, CcPromptMode::Zero | CcPromptMode::Custom)
+        && !draft.facts().client_origin.is_verified_official_cc()
+        && is_anthropic_model
+        && draft
+            .passthrough()
+            .extra_fields
+            .get("third_party_agent_system_scrubbed")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return CcPromptMode::Official;
     }
+    base_mode
 }
 
 /// Environment sub-section toggles for CRAG `prompt_spec` v1 (`sections.environment`).
@@ -635,8 +667,10 @@ impl CcNativeBuilder {
             draft.params().max_tokens,
             &draft.params().thinking,
         );
-        let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
+        let open_loop_thinking = OpenLoopThinkingState {
+            unsigned_assistant: has_assistant_without_signed_thinking_in_open_loop(draft, ctx),
+            unsigned_thinking_block: has_unsigned_thinking_block_in_open_loop(draft),
+        };
         let forced_tool_choice =
             !draft.tools().is_empty() && crate::is_forced_tool_choice(draft.tool_choice());
         let mut thinking_val = if is_non_main_class || forced_tool_choice {
@@ -648,7 +682,7 @@ impl CcNativeBuilder {
                 draft.params().effort.as_deref(),
                 max_tokens,
                 is_official_cc_inbound,
-                has_unsigned_open_loop_assistant,
+                open_loop_thinking,
                 is_count_tokens,
             )
         };
@@ -677,7 +711,6 @@ impl CcNativeBuilder {
         //    11-12 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
         //    betas minus any `sticky_rejected_betas`. When `thinking_val` degrades to `None`,
         //    atomically strip all `thinking-*` and `interleaved-thinking-*` betas.
-        //    Under CC 2.1.337 zero-tool mode (`tools: []`), omit `advanced-tool-use-2025-11-20`.
         let mut active_betas = build_ordered_anthropic_betas_full(
             &model_lower,
             is_auto_model,
@@ -690,9 +723,6 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
-        if !is_count_tokens && draft.tools().is_empty() {
-            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
-        }
         let allow_inbound_beta_override = !is_crag_native_channel;
         // Native CC 2.1.337 compaction & server-side fallback beta parity:
         // - Compaction omits `extended-cache-ttl-2025-04-11`.
@@ -766,7 +796,7 @@ impl CcNativeBuilder {
         {
             active_betas.push(BETA_TASK_BUDGETS.to_owned());
         }
-        if (has_unsigned_open_loop_assistant || is_non_main_class || forced_tool_choice)
+        if (open_loop_thinking.unsigned_assistant || is_non_main_class || forced_tool_choice)
             && thinking_val.is_none()
         {
             active_betas.retain(|b| {
@@ -940,6 +970,10 @@ impl CcNativeBuilder {
                 "content": [{"type": "text", "text": CONTINUE_FALLBACK_TEXT}]
             }));
         }
+
+        // Final structural closure: guarantee zero orphan `tool_use` / `tool_result` blocks reach
+        // Anthropic even if upstream turns were truncated or mid-conversation turns shifted.
+        crate::repair_outbound_anthropic_tool_pairs(&mut messages);
 
         // Entrypoint coherence: ALL rebuilt CRAG / CC slot requests exit exclusively in
         // interactive `cli` mode (`cc_entrypoint=cli` + `claude-cli/2.1.337 (external, cli)`).
@@ -1267,7 +1301,8 @@ impl CcNativeBuilder {
             .speed
             .as_deref()
             .map(|s| Value::String(s.to_owned()))
-            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned());
+            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned())
+            .filter(|_| !gateway_proto::is_claude_56_model_id(&model_lower));
         let service_tier = extra
             .get("service_tier")
             .filter(|v| !v.is_null())
@@ -1306,17 +1341,28 @@ impl CcNativeBuilder {
         ) {
             messages = rectified;
         }
-        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
-        if !rejected_betas.contains(BETA_INLINE_TOOLS)
-            && messages
-                .iter()
-                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
-                .flatten()
-                .any(|block| {
-                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
-                })
+        // Keep advanced-tool-use in its normal wire slot if only an inline tool requires it.
+        let inline_betas = inline_tool_betas(&messages, &spec);
+        if !is_count_tokens
+            && draft.tools().is_empty()
+            && !inline_betas.contains(&BETA_ADVANCED_TOOL_USE)
         {
-            active_betas.push(BETA_INLINE_TOOLS.to_owned());
+            active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
+        }
+        for beta in inline_betas {
+            if rejected_betas.contains(&beta.to_ascii_lowercase())
+                || active_betas.iter().any(|b| b.eq_ignore_ascii_case(beta))
+            {
+                continue;
+            }
+            let position = if beta == BETA_STRUCTURED_OUTPUTS {
+                active_betas
+                    .iter()
+                    .position(|b| matches!(b.as_str(), BETA_DANGEROUS_TOOL_USE | BETA_TASK_BUDGETS))
+            } else {
+                None
+            };
+            active_betas.insert(position.unwrap_or(active_betas.len()), beta.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),

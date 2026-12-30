@@ -3,7 +3,7 @@
 //!
 //! | job | Node | work behind the port |
 //! |---|---|---|
-//! | kernel-install-resume | server.mjs:3514-3540 (15 s, `resuming` flag) | vm2-slot `SlotLifecycle::resume_pending_kernel_installs` |
+//! | kernel-install-resume | server.mjs:3514-3540 (15 s, `resuming` flag) | vm2-slot `resume_decision` + vm2-kernelops `Installer::install` |
 //! | restart-policy-sync | server.mjs:3408 → vm-runtime.mjs:727 `syncLocalSlotRestartPolicies` (one-shot) | Engine API `docker update --restart no` |
 //! | pool-maintenance | pool-scheduler.mjs:960-980 / `maintain()` :1360 (max(1 s, `worker_health_ttl_ms` 5 s)) | kernel health cache (dataplane D3) |
 //! | warmup-monitor | pool/warmup-monitor.mjs (`warmup.interval_sec` 600 s, default off) | usage-log counts + `applyWarmupAction` (P4/D4) |
@@ -13,8 +13,7 @@
 //! | proxy-pool-probe | vm/proxy-pool.mjs:2964 `startScheduler` (`probe_interval_min` 10) | probes + vm2-slot `Pool::apply_probe_result` (S5) |
 //! | credential-refresh-monitor | oauth/credential-refresh-monitor.mjs (300 s, concurrency 3) | vm2-oauth `RefreshMonitor::run_once` (S7) |
 
-use std::sync::Arc;
-
+use futures_util::{StreamExt as _, stream};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::kind::{RuntimeKind, runtime_kind};
 use vm2_slot::naming::is_local_egress_proxy;
@@ -100,31 +99,22 @@ pub trait PoolHealthPort: Send + Sync {
     }
 }
 
-/// Slots per refresh wave (Node fires all at once; DIFFERENCES S9-4).
+/// Slots probed at the same time (Node fires all at once; DIFFERENCES S9-4).
 pub const POOL_MAINTENANCE_CONCURRENCY: usize = 32;
 
 /// `maintain()`: housekeeping, then every running, schedulable, non-Codex slot's health.
 pub async fn pool_maintenance(records: &dyn SlotRecords, port: &dyn PoolHealthPort) {
     port.housekeeping().await;
     let list = records.list();
-    let targets: Vec<&Arc<JsObject>> = list
-        .iter()
-        .filter(|vm| {
-            vm.get("schedulable") != Some(&JsValue::Bool(false))
-                && vm.get("status").and_then(JsValue::as_str) == Some("running")
-                && !vm2_slot::kind::is_codex_vm(&JsValue::Object((***vm).clone()))
-                && !port.node_offline(vm)
-        })
-        .collect();
-    for wave in targets.chunks(POOL_MAINTENANCE_CONCURRENCY) {
-        let mut set = Vec::with_capacity(wave.len());
-        for vm in wave {
-            set.push(port.refresh(vm));
-        }
-        for f in set {
-            f.await;
-        }
-    }
+    let targets = list.iter().filter(|vm| {
+        vm.get("schedulable") != Some(&JsValue::Bool(false))
+            && vm.get("status").and_then(JsValue::as_str) == Some("running")
+            && !vm2_slot::kind::is_codex_vm(&JsValue::Object((***vm).clone()))
+            && !port.node_offline(vm)
+    });
+    stream::iter(targets)
+        .for_each_concurrent(POOL_MAINTENANCE_CONCURRENCY, |vm| port.refresh(vm))
+        .await;
     port.housekeeping().await;
 }
 
@@ -188,11 +178,26 @@ pub enum ProbePlatform {
     Google,
 }
 
+impl ProbePlatform {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Google => "google",
+        }
+    }
+}
+
 /// `normalizeHealthProbeConfig` (the fields the scheduler reads): `(enabled, interval_ms)` per platform
 /// and `realtime_probe`.
 pub fn health_probe_schedule(routing: &JsValue, p: ProbePlatform) -> Option<i64> {
     let hp = routing.get("health_probe");
-    if hp.and_then(|h| h.get("realtime_probe")) == Some(&JsValue::Bool(false)) {
+    if hp.and_then(|h| {
+        h.get(p.name())
+            .and_then(|pc| pc.get("realtime_probe"))
+            .or_else(|| h.get("realtime_probe"))
+    }) == Some(&JsValue::Bool(false))
+    {
         return None;
     }
     let (key, def, min) = match p {
@@ -232,7 +237,7 @@ pub trait HealthProbePort: Send + Sync {
         false
     }
     /// `config.run_on_start` of the live config (`None`: read routing.json).
-    fn run_on_start(&self) -> Option<bool> {
+    fn run_on_start(&self, _p: ProbePlatform) -> Option<bool> {
         None
     }
 }
@@ -287,7 +292,54 @@ pub trait KernelInstallResumePort: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::PatchFn;
+    use std::sync::Arc;
     use vm2_slot::json_bridge::from_serde;
+
+    struct TwoSlots;
+    impl SlotRecords for TwoSlots {
+        fn list(&self) -> Arc<Vec<Arc<JsObject>>> {
+            let vm = |id| Arc::new(JsObject::new().with("id", id).with("status", "running"));
+            Arc::new(vec![vm("vm-1"), vm("vm-2")])
+        }
+        fn get(&self, _id: &str) -> Option<JsObject> {
+            unreachable!()
+        }
+        fn patch<'a>(&'a self, _id: &'a str, _f: PatchFn) -> BoxFut<'a, Option<JsObject>> {
+            unreachable!()
+        }
+        fn run_serial<'a>(&'a self, _id: &'a str, _job: BoxFut<'static, ()>) -> BoxFut<'a, bool> {
+            unreachable!()
+        }
+        fn pending_deletes(&self) -> Vec<String> {
+            unreachable!()
+        }
+        fn routing(&self) -> Arc<JsValue> {
+            unreachable!()
+        }
+    }
+
+    /// No kernel answers before every kernel has been asked.
+    struct AskedTogether(tokio::sync::Barrier);
+    impl PoolHealthPort for AskedTogether {
+        fn housekeeping<'a>(&'a self) -> BoxFut<'a, ()> {
+            Box::pin(async {})
+        }
+        fn refresh<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, ()> {
+            Box::pin(async {
+                self.0.wait().await;
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_kernel_does_not_hold_up_the_probes_of_the_others() {
+        let port = AskedTogether(tokio::sync::Barrier::new(2));
+        let pass = pool_maintenance(&TwoSlots, &port);
+        tokio::time::timeout(std::time::Duration::from_secs(1), pass)
+            .await
+            .expect("the kernels are probed one after another");
+    }
 
     #[test]
     fn health_probe_schedule_supports_openai_platform() {

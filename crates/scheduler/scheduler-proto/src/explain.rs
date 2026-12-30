@@ -102,6 +102,8 @@ pub struct ResolvedPromptPolicy {
     pub client_system_policy: Option<ClientSystemPolicy>,
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
+    #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     pub source: PromptPolicySource,
 }
 
@@ -113,6 +115,7 @@ impl Default for ResolvedPromptPolicy {
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source: PromptPolicySource::ProviderExempt,
         }
     }
@@ -229,6 +232,14 @@ pub struct DecisionExplain {
     pub excluded: Vec<ExcludedEntry>,
     #[serde(skip)]
     pub concurrency_only_exhausted: bool,
+    /// In-process only: some pool still had an admitted candidate before ranking. Busy sticky
+    /// nodes can spill out of `order`, so an empty `order` alone does not mean "no candidate".
+    #[serde(skip)]
+    pub admitted_before_rank: bool,
+    /// In-process only: the daily image limit is what stopped this request, and no other account
+    /// is about to recover. Waiting or retrying before the day resets cannot help.
+    #[serde(skip)]
+    pub daily_image_limit_exhausted: bool,
     pub decide_us: u64,
     /// Present only when this decision served a slot-switch ticket (R4/R5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +317,8 @@ impl DecisionExplain {
             order: Vec::new(),
             excluded: Vec::new(),
             concurrency_only_exhausted: false,
+            admitted_before_rank: false,
+            daily_image_limit_exhausted: false,
             decide_us: 0,
             slot_switch: None,
             sticky_escape: None,

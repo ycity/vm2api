@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { lazy, Suspense, useEffect, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createFileRoute,
@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { resetPanelQuerySession } from '@/lib/query-session'
 import { hasSession } from '@/lib/session'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
 import {
   CardGridSkeleton,
@@ -17,13 +18,59 @@ import {
   SectionSkeleton,
 } from '@/components/page-skeletons'
 import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
+import { PanelCapabilitiesProvider } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
 
+const MobileHeader = lazy(() =>
+  import('@/features/mobile/mobile-shell').then((m) => ({
+    default: m.MobileHeader,
+  }))
+)
+const MobileNav = lazy(() =>
+  import('@/features/mobile/mobile-shell').then((m) => ({
+    default: m.MobileNav,
+  }))
+)
+
+/** 手机上换成精简顶栏和底部导航；电脑上不下载这部分代码。 */
+function PanelLayout({
+  actions,
+  children,
+}: {
+  actions?: ReactNode
+  children?: ReactNode
+}) {
+  const isMobile = useIsMobile()
+  return (
+    <AuthenticatedLayout
+      headerActions={actions}
+      header={
+        isMobile ? (
+          <Suspense
+            fallback={<div className='h-(--app-header-height) shrink-0' />}
+          >
+            <MobileHeader actions={actions} />
+          </Suspense>
+        ) : undefined
+      }
+      bottomNav={
+        isMobile ? (
+          <Suspense fallback={null}>
+            <MobileNav />
+          </Suspense>
+        ) : undefined
+      }
+    >
+      {children}
+    </AuthenticatedLayout>
+  )
+}
+
 function AuthenticatedPending() {
   return (
-    <AuthenticatedLayout>
+    <PanelLayout>
       <main
         id='main-content'
         tabIndex={-1}
@@ -34,7 +81,7 @@ function AuthenticatedPending() {
         <CardGridSkeleton cards={4} />
         <SectionSkeleton rows={4} />
       </main>
-    </AuthenticatedLayout>
+    </PanelLayout>
   )
 }
 
@@ -94,22 +141,24 @@ function Authenticated() {
     return null
   }
   return (
-    <AuthenticatedLayout
-      headerActions={
-        onKernelPage ? null : (
-          <FleetActions
-            onRefresh={
-              onOverviewPage && isAdmin
-                ? async (qc) => {
-                    const { refreshOverviewGemini } =
-                      await import('@/features/overview/refresh')
-                    await refreshOverviewGemini(qc, true)
-                  }
-                : undefined
-            }
-          />
-        )
-      }
-    />
+    <PanelCapabilitiesProvider>
+      <PanelLayout
+        actions={
+          onKernelPage ? null : (
+            <FleetActions
+              onRefresh={
+                onOverviewPage && isAdmin
+                  ? async (qc) => {
+                      const { refreshOverviewGemini } =
+                        await import('@/features/overview/refresh')
+                      await refreshOverviewGemini(qc, true)
+                    }
+                  : undefined
+              }
+            />
+          )
+        }
+      />
+    </PanelCapabilitiesProvider>
   )
 }

@@ -61,7 +61,9 @@ impl SchedulerEngine {
         };
         std::array::from_fn(|i| CodexPanelSample {
             // A promotion can replace a passive reading without adding a new traffic sample.
-            used: st.quota_reading_sampled_ms[i].map(|at| (used[i], at)),
+            used: st.quota_reading_sampled_ms[i]
+                .filter(|_| i != 0 || !st.codex_5h_absent)
+                .map(|at| (used[i], at)),
             reset: resets[i].zip(st.quota_reading_sampled_ms[i + 3]),
             used_pending: pending(i),
             reset_pending: pending(i + 3),
@@ -128,6 +130,12 @@ impl SchedulerEngine {
             .and_then(|rt| rt.live_quota_reset_7d_at_ms())
     }
 
+    pub fn codex_degraded(&self, node_key: &str) -> bool {
+        self.nodes
+            .get(node_key)
+            .is_some_and(|rt| rt.inner.lock().codex_degraded())
+    }
+
     /// Read-only `(used, pending)` daily new-session counts for panel observability.
     pub fn daily_session_counts(
         &self,
@@ -143,6 +151,21 @@ impl SchedulerEngine {
             .unwrap_or(0);
         self.daily_ledger
             .usage_counts(account_key, node_used, reset_tz, now_ms)
+    }
+
+    /// Read-only `(used, pending)` daily image generation counts for observability and tests.
+    pub fn daily_image_counts(&self, account_key: &str, reset_tz: &str, now_ms: u64) -> (u32, u32) {
+        self.daily_image_ledger
+            .usage_counts(account_key, reset_tz, now_ms)
+    }
+
+    /// `(rolling-hour new sessions incl. pending, ms when the oldest one ages out)`.
+    pub fn hourly_session_counts(&self, account_key: &str, now_ms: u64) -> (u32, u64) {
+        (
+            self.daily_ledger.hourly_used(account_key, now_ms),
+            self.daily_ledger
+                .next_hourly_release_ms(account_key, now_ms),
+        )
     }
 
     /// Helper for tests & observability to inspect current active sessions on a node.
@@ -180,7 +203,42 @@ impl SchedulerEngine {
             now,
         )
         .map_or(0, |cd| cd.until_ms);
-        let until = st.node_cooldown_until_ms.max(model_until);
+        let group_keys = admission::applicable_gemini_group_keys(model_group, quota_group);
+        let group_until = group_keys
+            .iter()
+            .filter_map(|&gk| st.model_group_cooldowns.get(gk))
+            .map(|mc| mc.until_ms)
+            .max()
+            .unwrap_or(0);
+        let gemini_health_until = st
+            .gemini_health
+            .as_ref()
+            .map(|health| {
+                health
+                    .groups
+                    .iter()
+                    .filter(|f| match &f.scope {
+                        credential_health::Scope::QuotaGroup(group) => {
+                            group_keys.contains(&group.as_str())
+                        }
+                        credential_health::Scope::Model(m) => model == m,
+                        credential_health::Scope::Account => false,
+                    })
+                    .filter_map(|f| match f.recovery {
+                        credential_health::Recovery::Probe { next_probe_at_ms } => {
+                            Some(next_probe_at_ms)
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let until = st
+            .node_cooldown_until_ms
+            .max(model_until)
+            .max(group_until)
+            .max(gemini_health_until);
         (until > now).then_some(until)
     }
 

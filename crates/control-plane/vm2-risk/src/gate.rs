@@ -26,7 +26,9 @@ use crate::policy::RefusalPolicy;
 use crate::store::{RiskReads, RiskWrites};
 use crate::upstream::is_upstream_refusal;
 use crate::writer::RiskWriter;
+use gateway_store::REFUSAL_GUARD_TTL_MS;
 use gateway_store::vm2_risk_repo::js_compat::iso_from_ms;
+use gateway_store::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt;
 use gateway_store::vm2_risk_repo::policy_device_cooldowns::{
     CooldownRecord, ViolationInput as CooldownViolation,
 };
@@ -34,6 +36,7 @@ use gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput;
 use gateway_store::vm2_risk_repo::refusal_guards::RememberInput;
 use sha2::{Digest, Sha256};
 use vm2_jscompat::json::Value;
+use vm2_review::refusal::is_low_signal_request;
 
 /// The request as the gate sees it (`inbound`, the converted `body` when it differs, lower-cased
 /// `headers` object).
@@ -58,6 +61,34 @@ impl RequestView<'_> {
 /// `process.env.KIN_JEV_PENALTY === '1'`.
 pub fn jev_penalty_enabled() -> bool {
     std::env::var("KIN_JEV_PENALTY").is_ok_and(|v| v == "1")
+}
+
+/// Configurable rollout switch for strict multi-turn-safe MinHash signature extraction
+/// (`vm2_review::refusal::refusal_prompt_signature_strict`).
+/// Checks `policy.risk_audit.refusal_minhash_strict` when `policy` is provided, falling back to
+/// `KIN_REFUSAL_MINHASH_STRICT=1|true`.
+pub fn refusal_minhash_strict_enabled(policy: Option<&RefusalPolicy>) -> bool {
+    if let Some(p) = policy {
+        if let Some(Value::Bool(b)) = p.risk_audit.get("refusal_minhash_strict") {
+            return *b;
+        }
+    }
+    std::env::var("KIN_REFUSAL_MINHASH_STRICT")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Compute the MinHash prompt signature, using [`crate::fingerprint::refusal_prompt_signature_strict`]
+/// when `strict` is enabled to prevent multi-turn Agent MinHash degradation false positives.
+pub fn compute_refusal_prompt_signature(
+    inbound: &Value,
+    body: Option<&Value>,
+    strict: bool,
+) -> Option<String> {
+    if strict {
+        crate::fingerprint::refusal_prompt_signature_strict(inbound, body)
+    } else {
+        refusal_prompt_signature(inbound, body)
+    }
 }
 
 /// `sha256Hex(str)`: `''` for an empty string.
@@ -209,7 +240,13 @@ pub fn match_stored_refusal(
             });
         }
     }
-    if !opts.use_fingerprints {
+    // Device enforcement above does not depend on stored prompt guards.
+    // Avoid normalizing the entire request when nothing can match it.
+    if !opts.use_fingerprints || !index.has_guard_records() {
+        return None;
+    }
+    // Rows stored before low-signal text was filtered out must not block anyone either.
+    if is_low_signal_request(Some(req.inbound), req.body) {
         return None;
     }
     let fingerprint = opts
@@ -226,7 +263,7 @@ pub fn match_stored_refusal(
             row: Some(guard_record_value(&rec)),
         });
     }
-    if !opts.similarity_enabled {
+    if !opts.similarity_enabled || !index.has_guard_signatures() {
         return None;
     }
     let signature = refusal_request_signature(req.inbound, req.body)?;
@@ -398,6 +435,7 @@ pub async fn commit_protocol_block(
     policy: &RefusalPolicy,
     request_id: Option<&str>,
     jev_penalty: bool,
+    low_signal: bool,
 ) -> Disposition {
     let device_id = opt(&decision.device_id);
     let reject = |strikes: Option<f64>| {
@@ -454,7 +492,7 @@ pub async fn commit_protocol_block(
         }
     }
 
-    if decision.remember && policy.enabled {
+    if decision.remember && policy.enabled && !low_signal {
         if let Some(fp) = &fingerprint {
             let _ = writer
                 .guard_remember(RememberInput {
@@ -463,7 +501,9 @@ pub async fn commit_protocol_block(
                     request_id: request_id.filter(|r| !r.is_empty()).map(str::to_string),
                     error_message: decision.error_message.clone().filter(|m| !m.is_empty()),
                     preview: decision.preview.clone().filter(|p| !p.is_empty()),
-                    expires_at: None,
+                    expires_at: Some(iso_from_ms(
+                        vm2_jscompat::time::now_millis() as i64 + REFUSAL_GUARD_TTL_MS,
+                    )),
                     signature: decision.signature.clone().filter(|s| !s.is_empty()),
                     chunk_signatures: None,
                 })
@@ -598,7 +638,15 @@ pub async fn commit_and_stamp(
     jev_penalty: bool,
     req: &RequestView<'_>,
 ) -> Disposition {
-    let mut d = commit_protocol_block(writer, decision, policy, request_id, jev_penalty).await;
+    let mut d = commit_protocol_block(
+        writer,
+        decision,
+        policy,
+        request_id,
+        jev_penalty,
+        is_low_signal_request(Some(req.inbound), req.body),
+    )
+    .await;
     if d.device_id.is_none() {
         d.device_id = opt(&req.device_id());
     }
@@ -631,7 +679,16 @@ pub struct RememberRefusalOutcome {
     pub upstream_refusal: bool,
     /// The device cooldown this refusal started (`null` otherwise).
     pub disposition: Option<Disposition>,
+    /// The `refusal_guards` key this call wrote, so a later false-positive verdict removes the
+    /// same row (`None` when nothing was written).
+    pub guard_fingerprint: Option<String>,
+    /// The cooldown marker this call wrote, so the same verdict can take it back.
+    pub cooldown: Option<UpstreamMarkerReceipt>,
 }
+
+/// Default provisional TTL (2h) for heuristic upstream `stop_reason="refusal"` hits so a single
+/// transient false positive does not permanently lock a prompt globally.
+pub const PROVISIONAL_REFUSAL_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
 /// handle-protocol.mjs:1284 `rememberRefusal(...)`.
 pub async fn remember_refusal(
@@ -642,6 +699,8 @@ pub async fn remember_refusal(
     let none = RememberRefusalOutcome {
         upstream_refusal: content_refusal,
         disposition: None,
+        guard_fingerprint: None,
+        cooldown: None,
     };
     if !input.refusal_enabled {
         return none;
@@ -651,6 +710,9 @@ pub async fn remember_refusal(
         return none;
     }
     let req = input.req;
+    if is_low_signal_request(Some(req.inbound), req.body) {
+        return none;
+    }
     let fingerprint = js::as_str(get(input.log_bag, "refusal_fingerprint"))
         .filter(|s| !s.is_empty())
         .map(rs)
@@ -659,6 +721,12 @@ pub async fn remember_refusal(
         let n = js::number(js::path(Some(input.result), &["policy", "refusalTtlMs"]));
         if n.is_nan() { 0.0 } else { n }
     };
+    let is_stop_reason_refusal = js::as_str(get(Some(input.result), "stopReason"))
+        .or_else(|| js::as_str(get(input.log_bag, "stop_reason")))
+        .is_some_and(|sr| {
+            let s = rs(sr);
+            s.to_ascii_lowercase().starts_with("refusal")
+        });
     let now = writer.store().now_ms();
     let model = js::or(
         get(Some(req.body()), "model"),
@@ -668,6 +736,15 @@ pub async fn remember_refusal(
         get(input.log_bag, "error_message"),
         js::path(Some(input.result), &["body", "error", "message"]),
     );
+    let expires_at = Some(iso_from_ms(
+        now + if ttl > 0.0 {
+            ttl as i64
+        } else if content_refusal && is_stop_reason_refusal {
+            PROVISIONAL_REFUSAL_TTL_MS
+        } else {
+            REFUSAL_GUARD_TTL_MS
+        },
+    ));
     let remembered = writer
         .guard_remember(RememberInput {
             fingerprint: fingerprint.clone(),
@@ -678,22 +755,29 @@ pub async fn remember_refusal(
                 .map(str::to_string),
             error_message: js::truthy(error_message).then(|| rs(&js::string(error_message))),
             preview: Some(refusal_preview(req.body(), Some(req.inbound))).filter(|p| !p.is_empty()),
-            expires_at: if content_refusal || ttl <= 0.0 {
-                None
-            } else {
-                Some(iso_from_ms(now + ttl as i64))
-            },
-            signature: refusal_prompt_signature(req.inbound, req.body),
+            expires_at,
+            signature: compute_refusal_prompt_signature(
+                req.inbound,
+                req.body,
+                refusal_minhash_strict_enabled(None),
+            ),
             chunk_signatures: None,
         })
         .await;
-    if remembered.is_err() || !content_refusal || !input.device_block_enabled {
+    if remembered.is_err() {
         return none;
     }
+    let cooled = if content_refusal && input.device_block_enabled {
+        cool_upstream_refusal_device(writer, &req.device_id(), Some(fingerprint.clone())).await
+    } else {
+        None
+    };
+    let (disposition, cooldown) = cooled.map_or((None, None), |(d, receipt)| (Some(d), receipt));
     RememberRefusalOutcome {
         upstream_refusal: content_refusal,
-        disposition: cool_upstream_refusal_device(writer, &req.device_id(), Some(fingerprint))
-            .await,
+        disposition,
+        guard_fingerprint: Some(fingerprint),
+        cooldown,
     }
 }
 
@@ -702,7 +786,7 @@ pub async fn cool_upstream_refusal_device(
     writer: &RiskWriter,
     device_id: &str,
     fingerprint: Option<String>,
-) -> Option<Disposition> {
+) -> Option<(Disposition, Option<UpstreamMarkerReceipt>)> {
     if device_id.is_empty() {
         return None;
     }
@@ -711,14 +795,15 @@ pub async fn cool_upstream_refusal_device(
         .await
         .ok()??;
     let record = cooled.record?;
-    Some(disp(DispositionInput {
+    let disposition = disp(DispositionInput {
         action: Some("cooldown".into()),
         is_new: cooled.started,
         device_id: Some(device_id.to_string()),
         expires_at: Some(record.cooldown_expires_at),
         basis: Some("upstream".into()),
         ..Default::default()
-    }))
+    });
+    Some((disposition, cooled.receipt))
 }
 
 /// `{ kind, deviceId, fingerprint?, score?, row }` as the Node match object (tests / logs).
@@ -734,3 +819,7 @@ pub fn match_value(m: &RefusalMatch) -> Value {
     }
     o.set("row", m.row.clone().unwrap_or(Value::Null)).done()
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

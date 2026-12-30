@@ -125,6 +125,7 @@ impl RoutingFacts {
         self.tail_text_8kb = truncate_utf8_tail(raw, MAX_TAIL_TEXT_BYTES).to_owned();
     }
 
+    #[cfg(test)]
     /// Builder-style helper for setting bounded `tail_text_8kb`.
     pub fn with_tail_text(mut self, raw: &str) -> Self {
         self.set_tail_text_truncated(raw);
@@ -135,12 +136,6 @@ impl RoutingFacts {
     /// valid UTF-8 character boundary.
     pub fn set_system_preview_truncated(&mut self, raw: &str) {
         self.system_preview = truncate_utf8_head(raw, MAX_SYSTEM_PREVIEW_BYTES).to_owned();
-    }
-
-    /// Builder-style helper for setting bounded `system_preview`.
-    pub fn with_system_preview(mut self, raw: &str) -> Self {
-        self.set_system_preview_truncated(raw);
-        self
     }
 }
 
@@ -258,6 +253,18 @@ pub struct SlotContext {
     /// zero-JSON-parse SSE fast path.
     #[serde(default)]
     pub crag_memory_aligns_to_caller_cwd: bool,
+    /// True only when the running CRAG worker reported `caller_paths_verbatim_v1` in its live
+    /// health (vm2api#4806): it shows the forwarded caller cwd verbatim on every OS pairing and
+    /// takes `# Memory` from a forwarded client memory dir, so the gateway forwards the client cwd
+    /// unmapped and records no slot-path reverse aliases. False = old (or unknown) kernel.
+    #[serde(default)]
+    pub crag_caller_paths_verbatim: bool,
+    /// True when VM/KVM 2-layer home-path unification is enabled for this slot
+    /// (`routing.compatibility.home_path_unify == true`), unifying inbound caller home paths
+    /// (macOS, Linux, Windows, WSL) into the target slot's OS account directory and restoring
+    /// them symmetrically in responses and tool calls.
+    #[serde(default)]
+    pub home_path_unify: bool,
     /// Optional persona preset (`official` | `official_full` | `zero` | `custom`).
     pub persona_preset: Option<CompactString>,
     /// Optional target model override (e.g. from `Downgrade` gate or `endpoint.model_map`).
@@ -265,6 +272,16 @@ pub struct SlotContext {
     /// Optional previous Anthropic `message.id` (`msg_...`) for `--resume` / multi-turn `diagnostics.previous_message_id`.
     #[serde(default)]
     pub previous_message_id: Option<String>,
+    /// Optional pool-level override for Anthropic thinking-signature pool replacement
+    /// (populated only for `zero_inject` pools):
+    /// - `None`: inherit global `routing.anthropic.thinking_signature_pool` (`enabled` + `account_ids`)
+    /// - `Some(true)`: force enable when global signature library is non-empty
+    /// - `Some(false)`: force disable even when global `enabled` is true
+    #[serde(default)]
+    pub thinking_signature_replace_override: Option<bool>,
+    /// The API key and session this request belongs to, hashed. Empty without a stable session.
+    #[serde(default)]
+    pub ciphertext_scope: CompactString,
 }
 
 impl Default for SlotContext {
@@ -290,9 +307,13 @@ impl Default for SlotContext {
             effective_work_root: None,
             slot_guest_home: None,
             crag_memory_aligns_to_caller_cwd: false,
+            crag_caller_paths_verbatim: false,
+            home_path_unify: false,
             persona_preset: None,
             model_override: None,
             previous_message_id: None,
+            thinking_signature_replace_override: None,
+            ciphertext_scope: CompactString::default(),
         }
     }
 }
@@ -332,8 +353,10 @@ impl SlotContext {
             && !self.session_purified
             && self.reset_generation == 0
             && !self.slot_rewrite_required
+            && !self.home_path_unify
             && !self.needs_signature_strip
             && !self.needs_advisor_strip
+            && self.thinking_signature_replace_override != Some(true)
             && self.sticky_rejected_betas.is_empty()
             && !facts.has_remote_images
     }

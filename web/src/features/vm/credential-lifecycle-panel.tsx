@@ -91,7 +91,8 @@ export function CredentialLifecycleStrip({
         {reqs > 0 ? ` (${successRateText(reqs, ok)})` : ''}
       </span>
       <span className='tabular-nums'>
-        累计消耗 {fmtUsd(Number(lifecycle.total_cost || 0), 2)}
+        累计消耗{' '}
+        {fmtUsd(Number(lifecycle.actual_cost ?? lifecycle.total_cost ?? 0), 2)}
       </span>
       {refreshCount > 0 ? (
         <span className='tabular-nums'>
@@ -323,18 +324,16 @@ export function CredentialLifecyclePanel({
             </div>
 
             <div className='rounded-lg border border-border/50 bg-muted/30 px-2.5 py-2'>
-              <div className='text-[11px] text-muted-foreground'>
-                累计费用（官方价）
-              </div>
+              <div className='text-[11px] text-muted-foreground'>累计实扣</div>
               <div className='mt-0.5 font-mono text-sm font-semibold tabular-nums'>
-                {fmtUsd(totalCost, 2)}
+                {fmtUsd(actualCost ?? totalCost, 2)}
               </div>
               <div className='mt-0.5 truncate text-[11px] text-muted-foreground tabular-nums'>
                 {actualCost != null && Math.abs(actualCost - totalCost) > 0.005
-                  ? `实收 ${fmtUsd(actualCost, 2)}`
+                  ? `基础价 ${fmtUsd(totalCost, 2)}`
                   : reqs > 0 && Number(lifecycle.avg_duration_ms) > 0
                     ? `均值 ${fmtMs(lifecycle.avg_duration_ms)}${Number(lifecycle.avg_ttft_ms) > 0 ? ` · TTFT ${fmtMs(lifecycle.avg_ttft_ms)}` : ''}`
-                    : '按官方价计'}
+                    : '按网关记录'}
               </div>
             </div>
 
@@ -398,7 +397,7 @@ export function CredentialLifecyclePanel({
           </span>{' '}
           ·{' '}
           <span className='font-mono font-medium text-foreground'>
-            {fmtUsd(aggregate.total_cost, 2)}
+            {fmtUsd(aggregate.actual_cost ?? aggregate.total_cost, 2)}
           </span>
           {aggregate.active_ms != null
             ? ` · 累计活跃 ${formatLifecycleDuration(aggregate.active_ms)}`
@@ -412,7 +411,7 @@ export function CredentialLifecyclePanel({
             历史凭证统计（{hist.length}）
           </summary>
           <div className='mt-2 overflow-x-auto'>
-            <table className='w-full text-xs'>
+            <table className='m-cards w-full text-xs'>
               <thead>
                 <tr className='border-b text-[11px] text-muted-foreground'>
                   <th className='py-1 pr-2 text-left font-medium'>
@@ -437,12 +436,16 @@ export function CredentialLifecyclePanel({
                   return (
                     <tr key={item.lifecycle_id}>
                       <td
-                        className='max-w-[160px] truncate py-1.5 pr-2 font-sans'
+                        data-m='head'
+                        className='max-w-[160px] truncate py-1.5 pr-2 font-sans max-md:text-wrap'
                         title={item.email || item.credential_key}
                       >
                         {item.email || item.credential_key}
                       </td>
-                      <td className='py-1.5 pr-2 font-sans whitespace-nowrap'>
+                      <td
+                        data-m='end'
+                        className='py-1.5 pr-2 font-sans whitespace-nowrap'
+                      >
                         <span
                           className={cn(
                             'rounded-[4px] px-1.5 py-0.5 text-[10px] leading-none font-semibold',
@@ -452,19 +455,27 @@ export function CredentialLifecyclePanel({
                           {itemMeta.label}
                         </span>
                       </td>
-                      <td className='py-1.5 pr-2 text-[11px] whitespace-nowrap text-muted-foreground'>
+                      <td
+                        data-m='full'
+                        data-label='起止时间'
+                        className='py-1.5 pr-2 text-[11px] whitespace-nowrap text-muted-foreground'
+                      >
                         {item.loaded_at ? fmtExpiresAt(item.loaded_at) : '—'}
                         {item.ended_at
                           ? ` ~ ${fmtExpiresAt(item.ended_at)}`
                           : ''}
                       </td>
                       <td
+                        data-label='结束原因'
                         className='max-w-[160px] truncate py-1.5 pr-2 font-sans text-muted-foreground'
                         title={itemTip}
                       >
                         {lifecycleEndReasonLabel(item.end_reason)}
                       </td>
-                      <td className='py-1.5 pr-2 text-right whitespace-nowrap'>
+                      <td
+                        data-label='请求'
+                        className='py-1.5 pr-2 text-right whitespace-nowrap'
+                      >
                         {fmtNum(itemReq)}
                         {itemReq > 0 ? (
                           <span className='ml-1 text-[10.5px] text-muted-foreground'>
@@ -472,13 +483,22 @@ export function CredentialLifecyclePanel({
                           </span>
                         ) : null}
                       </td>
-                      <td className='py-1.5 pr-2 text-right whitespace-nowrap text-muted-foreground'>
+                      <td
+                        data-label='Token'
+                        className='py-1.5 pr-2 text-right whitespace-nowrap text-muted-foreground'
+                      >
                         {fmtNum(item.total_tokens)}
                       </td>
-                      <td className='py-1.5 pr-2 text-right font-medium whitespace-nowrap'>
-                        {fmtUsd(item.total_cost, 2)}
+                      <td
+                        data-label='费用'
+                        className='py-1.5 pr-2 text-right font-medium whitespace-nowrap'
+                      >
+                        {fmtUsd(item.actual_cost ?? item.total_cost, 2)}
                       </td>
-                      <td className='py-1.5 text-right whitespace-nowrap text-muted-foreground'>
+                      <td
+                        data-label='活跃'
+                        className='py-1.5 text-right whitespace-nowrap text-muted-foreground'
+                      >
                         {formatLifecycleDuration(item.active_ms)}
                       </td>
                     </tr>

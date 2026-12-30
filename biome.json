@@ -7,11 +7,9 @@
   },
   "files": {
     "includes": [
-      "legacy/node/src/**",
-      "legacy/node/test/**",
-      "legacy/scripts/**/*.mjs",
       "test/**",
       "scripts/**/*.mjs",
+      "tools/**/*.mjs",
       "package.json",
       "biome.json",
       "!test/fixtures/**",

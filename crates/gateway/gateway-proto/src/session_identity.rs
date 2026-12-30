@@ -51,6 +51,7 @@ const GEMINI_CLI_USER_ID_HEADER: &str = "x-gemini-api-privileged-user-id";
 /// Ordered explicit caller session HTTP header keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-claude-code-session-id",
+    "x-litellm-session-id",
     "x-session-id",
     "session-id",
     "session_id",
@@ -59,17 +60,23 @@ pub const CALLER_SESSION_HEADER_KEYS: &[&str] = &[
     "x-session-affinity",
     "x-opencode-session",
     "x-opencode-session-id",
+    "x-thread-id",
     "thread-id",
+    "x-chat-id",
+    "x-client-session-id",
 ];
 
 /// Ordered explicit caller session body/metadata keys (SSOT shared with Node `identity-rewrite.mjs`).
 pub const CALLER_SESSION_BODY_KEYS: &[&str] = &[
     "prompt_cache_key",
+    "litellm_session_id",
     "conversation_id",
     "conversationId",
     "conversation",
     "session_id",
+    "sessionId",
     "thread_id",
+    "threadId",
 ];
 
 /// Transient per-request trace/request headers that must NEVER act as a session_id.
@@ -1234,6 +1241,10 @@ pub fn normalize_static_system_text(body: &Value) -> String {
     MULTI_WS_RE.replace_all(&s, " ").trim().to_owned()
 }
 
+/// Minimum normalized static system prompt length (in Unicode scalar values) required before
+/// a request participates in cross-session system-prefix sticky affinity fallback.
+pub const SYSTEM_PREFIX_AFFINITY_MIN_CHARS: usize = 2048;
+
 /// Compute a stable 128-bit lowercase hex fingerprint of the static `system` prompt.
 /// Returns an empty `CompactString` when no static `system` content exists.
 pub fn static_system_fingerprint(body: &Value) -> CompactString {
@@ -1248,6 +1259,24 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
         let _ = write!(&mut hex, "{b:02x}");
     }
     CompactString::from(hex)
+}
+
+/// Compute a 128-bit lowercase hex affinity key for long static `system` / `systemInstruction`
+/// prompts (>= [`SYSTEM_PREFIX_AFFINITY_MIN_CHARS`] chars after stripping dynamic noise).
+/// Returns `None` when the static system prompt is absent or shorter than the threshold so
+/// generic short system prompts never collapse unrelated sessions onto one account.
+pub fn static_system_prefix_affinity_key(body: &Value) -> Option<CompactString> {
+    let normalized = normalize_static_system_text(body);
+    if normalized.chars().count() < SYSTEM_PREFIX_AFFINITY_MIN_CHARS {
+        return None;
+    }
+    let digest = sha256(normalized.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(CompactString::from(hex))
 }
 
 fn responses_input_has_additional_tools(eff: &Value) -> bool {
@@ -1469,6 +1498,10 @@ static TITLE_BILLING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TITLE_ENV_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^# Environment\nYou have been invoked in the following environment: ?\n - Platform: (?:win32|darwin|linux)\n\n").unwrap()
 });
+// Keep the optional SDK summary line in sync with vm2-admission's title check (#4929).
+static CLI_TITLE_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:<tools-used-before-summary>[^<\r\n\u{2028}\u{2029}]{0,4000}</tools-used-before-summary>\n)?<session>\n").unwrap()
+});
 
 fn strict_system_text_only(value: Option<&Value>) -> Option<String> {
     let val = value?;
@@ -1510,10 +1543,10 @@ fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> b
     if core_system.starts_with(CLI_SESSION_TITLE_SYSTEM_PREFIX)
         && core_system.contains("Return JSON with a single \"title\" field.")
     {
-        let Some(rest) = raw_text.strip_prefix("<session>\n") else {
+        let Some(open) = CLI_TITLE_OPEN_RE.find(raw_text) else {
             return false;
         };
-        let Some(inner) = rest.strip_suffix(CLI_SESSION_TITLE_SUFFIX) else {
+        let Some(inner) = raw_text[open.end()..].strip_suffix(CLI_SESSION_TITLE_SUFFIX) else {
             return false;
         };
         let inner_lower = inner.to_ascii_lowercase();
@@ -1923,7 +1956,7 @@ fn extract_gemini_cli_session(headers: &HeaderMap, eff: &Value) -> Option<Compac
 
 /// Extract sanitized direct caller session ID (`metadata.user_id` -> headers -> body -> metadata ->
 /// `client_metadata` -> `x-codex-window-id`), used for both Tier 1 routing and audit logging.
-fn extract_direct_caller_session(
+pub fn extract_direct_caller_session(
     explicit_metadata_session_id: &str,
     headers: &HeaderMap,
     eff: &Value,
@@ -2044,6 +2077,61 @@ fn resolve_claude_code_agent_id(
     Some(CompactString::from(out))
 }
 
+fn codex_field<'a>(
+    headers: &'a HeaderMap,
+    eff: &'a Value,
+    outer: Option<&'a Value>,
+    header: &str,
+    body_keys: &[&str],
+) -> Option<&'a str> {
+    header_non_empty(headers, header).or_else(|| {
+        [Some(eff), outer]
+            .into_iter()
+            .flatten()
+            .flat_map(|src| [Some(src), src.get("client_metadata")])
+            .flatten()
+            .find_map(|obj| {
+                body_keys
+                    .iter()
+                    .find_map(|k| obj.get(*k)?.as_str().and_then(sanitize_explicit_session_id))
+            })
+    })
+}
+
+/// Root session a Codex request declares (`session-id`), whatever its cache key says.
+pub fn codex_root_session_id<'a>(
+    headers: &'a HeaderMap,
+    eff: &'a Value,
+    outer: Option<&'a Value>,
+) -> Option<&'a str> {
+    codex_field(headers, eff, outer, "session-id", &["session_id"])
+}
+
+/// Codex Responses child thread (`spawn_agent`, guardian, review): children share the root's
+/// `session-id` but carry their own thread ID plus a parent thread ID. Callers must apply
+/// this only to OpenAI Responses requests (Claude agents use `resolve_claude_code_agent_id`). Returns
+/// `(root_session, thread)`; the root comes from `session-id` because guardian children
+/// send `prompt_cache_key = "guardian:<root>"`. Reads `client_metadata` too because WS
+/// turns lose the upgrade-scoped headers.
+pub fn resolve_codex_subthread_id(
+    headers: &HeaderMap,
+    eff: &Value,
+    outer: Option<&Value>,
+    caller: &str,
+) -> Option<(CompactString, CompactString)> {
+    let parent = codex_field(
+        headers,
+        eff,
+        outer,
+        "x-codex-parent-thread-id",
+        &["x-codex-parent-thread-id", "parent_thread_id"],
+    )?;
+    let thread = codex_field(headers, eff, outer, "thread-id", &["thread_id"])?;
+    let root = codex_root_session_id(headers, eff, outer).unwrap_or(caller);
+    (thread != root && thread != caller && thread != parent)
+        .then(|| (CompactString::from(root), CompactString::from(thread)))
+}
+
 /// Resolve scheduler `session_id`, `legacy_session_id`, `audit_session_id`, `parent_session_id`,
 /// and `session_id_source` across all 3 platforms (Anthropic, OpenAI/Codex, Gemini).
 pub fn resolve_scheduler_session_identity(
@@ -2113,13 +2201,21 @@ pub fn resolve_scheduler_session_identity_with_model(
         .or_else(|| extract_gemini_cli_session(input.headers, eff))
         .or_else(|| extract_valid_previous_response_id(eff, outer));
 
+    let parent_for = |sid: &str| {
+        input
+            .explicit_parent_session_id
+            .and_then(sanitize_explicit_session_id)
+            .filter(|parent| *parent != sid)
+            .map(CompactString::from)
+    };
     if let Some(root) = explicit_root {
+        let explicit_parent = parent_for(&root);
         if let Some(aid) = agent_id {
             return ResolvedSessionIdentity {
                 session_id: derive_agent_session_id(&root, &aid),
                 legacy_session_id: None,
                 audit_session_id,
-                parent_session_id: Some(root),
+                parent_session_id: explicit_parent.or(Some(root)),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: false,
                 is_ephemeral_probe,
@@ -2129,16 +2225,11 @@ pub fn resolve_scheduler_session_identity_with_model(
                 first_user_anchor,
             };
         }
-        let parent = input
-            .explicit_parent_session_id
-            .and_then(sanitize_explicit_session_id)
-            .filter(|p| *p != root.as_str())
-            .map(CompactString::from);
         return ResolvedSessionIdentity {
             session_id: root,
             legacy_session_id: None,
             audit_session_id,
-            parent_session_id: parent,
+            parent_session_id: explicit_parent,
             session_id_source: Some(CompactString::const_new("explicit")),
             generated: false,
             is_ephemeral_probe,
@@ -2179,7 +2270,7 @@ pub fn resolve_scheduler_session_identity_with_model(
                 session_id: derive_agent_session_id(&base_session, &aid),
                 legacy_session_id: legacy_base.map(|lb| derive_agent_session_id(&lb, &aid)),
                 audit_session_id: None,
-                parent_session_id: Some(base_session),
+                parent_session_id: parent_for(&base_session).or(Some(base_session)),
                 session_id_source: Some(CompactString::const_new("subagent")),
                 generated: true,
                 is_ephemeral_probe: false,
@@ -2195,10 +2286,10 @@ pub fn resolve_scheduler_session_identity_with_model(
             CompactString::const_new("derived_first_turn")
         };
         return ResolvedSessionIdentity {
+            parent_session_id: parent_for(&base_session),
             session_id: base_session,
             legacy_session_id: legacy_base,
             audit_session_id: None,
-            parent_session_id: None,
             session_id_source: Some(source),
             generated: true,
             is_ephemeral_probe: false,
@@ -2214,7 +2305,7 @@ pub fn resolve_scheduler_session_identity_with_model(
         session_id: CompactString::from(input.request_id),
         legacy_session_id: None,
         audit_session_id: None,
-        parent_session_id: None,
+        parent_session_id: parent_for(input.request_id),
         session_id_source: None,
         generated: true,
         is_ephemeral_probe,
@@ -2776,6 +2867,65 @@ mod tests {
         assert_eq!(sub.session_id_source.as_deref(), Some("subagent"));
         assert_eq!(sub.parent_session_id.as_deref(), Some("sess-explicit-123"));
         assert_ne!(sub.session_id, "sess-explicit-123");
+    }
+
+    #[test]
+    fn cc_raw_child_and_derived_id_share_the_declared_parent() {
+        let raw = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let parent = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", HeaderValue::from_static(raw));
+        let body = json!({
+            "model":"claude-sonnet-4-6",
+            "system":"x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;",
+            "metadata":{"user_id":{"session_id":raw,"parent_session_id":parent}},
+            "tools":[{"name":"Read"}],
+            "messages":[{"role":"user","content":"Compare the two example documents in detail."}]
+        });
+        let result = resolve_scheduler_session_identity(&SessionIdentityInput {
+            request_id: "child",
+            pool_id: "p",
+            api_key_id: "A",
+            machine_id: None,
+            explicit_metadata_session_id: raw,
+            explicit_parent_session_id: Some(parent),
+            headers: &headers,
+            body_json: &body,
+        });
+        assert!(!result.is_ephemeral_probe);
+        assert_eq!(result.audit_session_id.as_deref(), Some(raw));
+        assert_eq!(result.parent_session_id.as_deref(), Some(parent));
+        assert_eq!(result.session_id, "b1927721-6a8d-4f8c-aab6-dde718785598");
+    }
+
+    #[test]
+    fn derived_child_preserves_explicit_parent_and_rejects_self_parent() {
+        let headers = HeaderMap::new();
+        let body = json!({"model":"claude-sonnet-4-6", "system":"x-anthropic-billing-header: cc_version=2.1.337; cc_is_subagent=true;",
+            "messages":[{"role":"user","content":"Compare the two example documents in detail."}]});
+        let mut input = SessionIdentityInput {
+            request_id: "example-turn",
+            pool_id: "pool",
+            api_key_id: "example-id",
+            machine_id: None,
+            explicit_metadata_session_id: "",
+            explicit_parent_session_id: Some("example-parent"),
+            headers: &headers,
+            body_json: &body,
+        };
+        let resolved = resolve_scheduler_session_identity(&input);
+        assert_eq!(
+            resolved.parent_session_id.as_deref(),
+            Some("example-parent")
+        );
+        let ordinary = json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Summarize the first example document."}]});
+        input.body_json = &ordinary;
+        input.explicit_metadata_session_id = "example-parent";
+        assert!(
+            resolve_scheduler_session_identity(&input)
+                .parent_session_id
+                .is_none()
+        );
     }
 
     #[test]
@@ -3913,5 +4063,154 @@ mod tests {
                 "distinct_session_pairs collided: {a} vs {b}"
             );
         }
+    }
+
+    #[test]
+    fn static_system_prefix_affinity_key_requires_threshold_and_ignores_dynamic_dates() {
+        let short_body = json!({
+            "systemInstruction": {"parts": [{"text": "You are a helpful assistant."}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        assert_eq!(static_system_prefix_affinity_key(&short_body), None);
+
+        let base_sys = "Static system prompt instructions. ".repeat(80);
+        assert!(base_sys.chars().count() >= SYSTEM_PREFIX_AFFINITY_MIN_CHARS);
+        let body_a = json!({
+            "systemInstruction": {"parts": [{"text": format!("{base_sys}\n2026-12-24T07:15:00Z")}]},
+            "contents": [{"role": "user", "parts": [{"text": "rolling turn 1"}]}]
+        });
+        let body_b = json!({
+            "systemInstruction": {"parts": [{"text": format!("{base_sys}\n2026-12-24T08:45:00Z")}]},
+            "contents": [{"role": "user", "parts": [{"text": "rolling turn 2"}]}]
+        });
+        let key_a = static_system_prefix_affinity_key(&body_a);
+        let key_b = static_system_prefix_affinity_key(&body_b);
+        assert!(key_a.is_some());
+        assert_eq!(key_a, key_b);
+    }
+
+    #[test]
+    fn caller_session_supports_litellm_and_multi_framework_headers_and_body_fields() {
+        let header_cases = [
+            ("x-litellm-session-id", "litellm-sess-1"),
+            ("x-thread-id", "langgraph-thread-2"),
+            ("x-chat-id", "openwebui-chat-3"),
+            ("x-client-session-id", "client-sess-4"),
+        ];
+        for (hdr_name, hdr_val) in header_cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::HeaderName::from_bytes(hdr_name.as_bytes()).unwrap(),
+                http::header::HeaderValue::from_str(hdr_val).unwrap(),
+            );
+            let body = json!({
+                "model": "gemini-4-carbon",
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+            });
+            let resolved = resolve_scheduler_session_identity_with_model(
+                &SessionIdentityInput {
+                    request_id: "req-hdr",
+                    pool_id: "pool-a",
+                    api_key_id: "key-1",
+                    machine_id: None,
+                    explicit_metadata_session_id: "",
+                    explicit_parent_session_id: None,
+                    headers: &headers,
+                    body_json: &body,
+                },
+                Some("gemini-4-carbon"),
+            );
+            assert_eq!(
+                resolved.session_id_source.as_deref(),
+                Some("explicit"),
+                "header {hdr_name} should resolve as explicit"
+            );
+            assert_eq!(
+                resolved.audit_session_id.as_deref(),
+                Some(hdr_val),
+                "header {hdr_name} audit_session_id mismatch"
+            );
+            assert!(
+                !resolved.session_id.is_empty(),
+                "header {hdr_name} should produce a non-empty session_id"
+            );
+        }
+
+        let body_cases = [
+            (
+                "body-litellm-1",
+                json!({"litellm_session_id": "body-litellm-1", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "meta-litellm-2",
+                json!({"metadata": {"litellm_session_id": "meta-litellm-2"}, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "cmeta-litellm-3",
+                json!({"client_metadata": {"litellm_session_id": "cmeta-litellm-3"}, "contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            ),
+            (
+                "camel-sess-4",
+                json!({"sessionId": "camel-sess-4", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "camel-thread-5",
+                json!({"threadId": "camel-thread-5", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ];
+        let empty_headers = HeaderMap::new();
+        for (expected, body) in body_cases {
+            let resolved = resolve_scheduler_session_identity_with_model(
+                &SessionIdentityInput {
+                    request_id: "req-body",
+                    pool_id: "pool-a",
+                    api_key_id: "key-1",
+                    machine_id: None,
+                    explicit_metadata_session_id: "",
+                    explicit_parent_session_id: None,
+                    headers: &empty_headers,
+                    body_json: &body,
+                },
+                Some("gpt-5"),
+            );
+            assert_eq!(
+                resolved.session_id_source.as_deref(),
+                Some("explicit"),
+                "body case {expected} should resolve as explicit"
+            );
+            assert_eq!(
+                resolved.audit_session_id.as_deref(),
+                Some(expected),
+                "body case {expected} audit_session_id mismatch"
+            );
+        }
+
+        // Ephemeral trace header alone must NOT become an explicit session.
+        let mut trace_only = HeaderMap::new();
+        trace_only.insert(
+            "x-request-id",
+            http::header::HeaderValue::from_static("req-trace-999"),
+        );
+        let body = json!({
+            "model": "gemini-4-carbon",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let resolved_trace = resolve_scheduler_session_identity_with_model(
+            &SessionIdentityInput {
+                request_id: "req-trace",
+                pool_id: "pool-a",
+                api_key_id: "key-1",
+                machine_id: None,
+                explicit_metadata_session_id: "",
+                explicit_parent_session_id: None,
+                headers: &trace_only,
+                body_json: &body,
+            },
+            Some("gemini-4-carbon"),
+        );
+        assert_ne!(
+            resolved_trace.session_id_source.as_deref(),
+            Some("explicit")
+        );
     }
 }

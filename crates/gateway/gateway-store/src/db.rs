@@ -31,7 +31,93 @@ use tokio_rustls::TlsConnector;
 const DEFAULT_PG_WAIT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_PG_RECYCLE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_PG_KEEPALIVE_IDLE_SECS: u64 = 30;
+/// Linux closes a TCP connection whose data, or whose keepalive probe, stays
+/// unacknowledged for this long. The kernel of the server acknowledges, so a
+/// slow query does not count. Without it unanswered data is resent for about
+/// 15 minutes. It has to leave room for several probes after the idle time:
+/// once it has passed, a single lost probe closes a healthy idle connection.
+const PG_TCP_USER_TIMEOUT: Duration = Duration::from_secs(45);
+const PG_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_PG_APPLICATION_NAME: &str = "vm2api-gateway";
+/// Longest wait for a query behind a lock which other requests need, equal to
+/// the settlement's `statement_timeout`. A dead connection never answers, so PG
+/// cannot end the wait. The pool wait has its own limit and does not count: a
+/// busy pool is no failed query. Close the connection afterwards, since the
+/// pool would hand it to the next caller.
+pub(crate) const LOCKED_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// The same limit inside PG, which would otherwise keep a query nobody waits
+/// for. A little shorter: when PG answers in time, the connection stays usable.
+pub(crate) const LIMIT_STATEMENT_SQL: &str = "SET LOCAL statement_timeout='2500ms'";
+
+/// Longest try to end a statement in PG. Nobody waits for it.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Closes a connection which may still run a statement nobody waits for, and
+/// asks PG in the background to end it. PG would not notice the closed
+/// connection while the statement waits for a lock.
+pub(crate) fn abandon(client: deadpool_postgres::Client) {
+    let running = client.cancel_token();
+    // Closed first: the request can then only hit what this client left.
+    drop(deadpool_postgres::Object::take(client));
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        let Some(tls) = cancel_tls() else { return };
+        let sent = tokio::time::timeout(CANCEL_TIMEOUT, running.cancel_query(tls)).await;
+        if !matches!(sent, Ok(Ok(()))) {
+            tracing::warn!("could not ask PostgreSQL to end an abandoned statement");
+        }
+    });
+}
+
+/// The driver only uses it where the closed connection was allowed to. It does
+/// not check the certificate: such a request carries no data and gets no answer.
+fn cancel_tls() -> Option<PgMakeTlsConnect> {
+    static TLS: std::sync::OnceLock<Option<PgMakeTlsConnect>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let ssl_mode = PgSslMode::Require;
+        let config = build_rustls_client_config(ssl_mode, None).ok()?;
+        Some(PgMakeTlsConnect { ssl_mode, config })
+    })
+    .clone()
+}
+
+/// A client in the middle of its work. Without [`InUse::release`], after a
+/// timeout, a cancelled caller or a panic, it does not go back to the pool.
+pub struct InUse(Option<deadpool_postgres::Client>);
+
+impl InUse {
+    pub fn new(client: deadpool_postgres::Client) -> Self {
+        Self(Some(client))
+    }
+
+    /// The work has ended, with whatever result.
+    pub fn release(mut self) -> deadpool_postgres::Client {
+        self.0.take().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::Deref for InUse {
+    type Target = deadpool_postgres::Client;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("only release and drop take it")
+    }
+}
+
+impl std::ops::DerefMut for InUse {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("only release and drop take it")
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Some(client) = self.0.take() {
+            abandon(client);
+        }
+    }
+}
 
 /// Production PostgreSQL 18 pool and TCP keepalive tuning options.
 #[derive(Clone, Debug)]
@@ -202,6 +288,12 @@ pub fn parse_pg_connection(
     pg_cfg.connect_timeout(opts.connect_timeout);
     pg_cfg.keepalives(opts.keepalives);
     pg_cfg.keepalives_idle(opts.keepalives_idle);
+    if pg_cfg.get_keepalives_interval().is_none() {
+        pg_cfg.keepalives_interval(PG_KEEPALIVE_INTERVAL);
+    }
+    if pg_cfg.get_tcp_user_timeout().is_none() {
+        pg_cfg.tcp_user_timeout(PG_TCP_USER_TIMEOUT);
+    }
     if !opts.application_name.is_empty() {
         pg_cfg.application_name(&opts.application_name);
     }
@@ -211,15 +303,6 @@ pub fn parse_pg_connection(
         ssl_mode,
         ssl_root_cert,
     })
-}
-
-/// Parse a PostgreSQL URL into a `tokio_postgres::Config` hardened with connect timeout,
-/// TCP keepalive, and `application_name`.
-pub fn configure_pg_client_config(
-    database_url: &str,
-    opts: &PgPoolOptions,
-) -> Result<tokio_postgres::Config, StoreError> {
-    Ok(parse_pg_connection(database_url, opts)?.pg_config)
 }
 
 #[derive(Debug)]
@@ -622,25 +705,31 @@ impl StoreDatabase {
         let st = self.pool().status();
         Some((st.size, st.available))
     }
+}
 
-    pub fn as_postgres(&self) -> Option<&PgPool> {
-        Some(self.pool())
-    }
+/// Database address for the tests that need PostgreSQL, shared by every crate's tests. Without it
+/// they skip, except in CI, where a skipped test would be reported as passed.
+pub fn test_pg_url() -> Option<String> {
+    let url = std::env::var("VM2API_TEST_PG_URL")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    assert!(
+        url.is_some() || std::env::var_os("CI").is_none(),
+        "VM2API_TEST_PG_URL is required when CI is set"
+    );
+    url
 }
 
 #[cfg(test)]
 pub(crate) mod test_pg {
     use super::*;
 
-    pub(crate) fn test_pg_url() -> Option<String> {
-        ["TEST_PG_URL", "VM2API_TEST_PG_URL"]
-            .into_iter()
-            .find_map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .map(|v| v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-            })
+    pub(crate) use super::test_pg_url;
+
+    /// The ignored cases which start processes only accept a local PG.
+    pub(crate) fn is_loopback(url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"))
     }
 
     pub(crate) fn with_search_path(base_url: &str, schema: &str) -> String {
@@ -979,6 +1068,15 @@ mod tests {
             tokio_postgres::config::SslMode::Require
         );
         assert_eq!(parsed.pg_config.get_options(), Some("-csearch_path=s1"));
+        // A dead network: 30 seconds idle, then several probes before the end.
+        let config = &parsed.pg_config;
+        assert_eq!(
+            (
+                config.get_tcp_user_timeout().copied(),
+                config.get_keepalives_interval()
+            ),
+            (Some(Duration::from_secs(45)), Some(Duration::from_secs(5)))
+        );
 
         let parsed_ca = parse_pg_connection(
             "postgresql://vm2api:secret@db.example.com:5432/vm2api?sslmode=verify-ca",

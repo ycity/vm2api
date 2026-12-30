@@ -13,7 +13,7 @@ use gateway_store::{
     ApiKeyAuthRecord, KeyRecentCursor, KeyUsagePeriodSpec, QuotaCheckVerdict, WINDOW_1D_MS,
     WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
 };
-use gateway_upstream::format_utc_rfc3339_ms;
+use gateway_upstream::{format_utc_rfc3339_ms, round8 as round_money};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -556,10 +556,6 @@ pub fn decode_cursor(raw: Option<&str>) -> Result<Option<KeyRecentCursor>, Inval
     }))
 }
 
-fn round_money(n: f64) -> f64 {
-    (n * 1_000_000.0).round() / 1_000_000.0
-}
-
 fn limit_view_f64(limit: Option<f64>, used: f64) -> Value {
     match limit.filter(|&l| l.is_finite() && l > 0.0) {
         Some(lim) => json!({
@@ -782,7 +778,7 @@ async fn authorize_self_service(
     };
 
     let operation = match uri.path() {
-        "/v1/me/quota" => crate::proxy::KeyOperation::SelfQuota,
+        "/v1/me/quota" | "/api/usage/token" => crate::proxy::KeyOperation::SelfQuota,
         "/v1/me/usage" => crate::proxy::KeyOperation::SelfUsage,
         _ => crate::proxy::KeyOperation::Other,
     };
@@ -843,6 +839,29 @@ async fn authorize_self_service(
     Ok(api_key)
 }
 
+/// New API expresses one USD as 500,000 units. Never substitute the owner's
+/// balance or a rolling window for a key without a lifetime USD limit.
+fn token_usage(rec: &ApiKeyAuthRecord) -> Response {
+    let units = |usd: f64| (usd.max(0.0) * 500_000.0).round() as u64;
+    let granted = rec.quota_limit.map(units);
+    let used = units(rec.quota_used);
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "code": true,
+            "message": "ok",
+            "data": {
+                "object": "token_usage",
+                "total_granted": granted,
+                "total_used": used,
+                "total_available": granted.map(|limit| limit.saturating_sub(used)),
+                "unlimited_quota": granted.is_none(),
+            }
+        })),
+    )
+        .into_response()
+}
+
 pub async fn handle_me_quota(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
@@ -853,6 +872,9 @@ pub async fn handle_me_quota(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if uri.path() == "/api/usage/token" {
+        return token_usage(&rec);
+    }
     let now_ms = current_time_ms();
     let (rpm_now, (key_inflight, user_inflight)) = tokio::join!(
         dp.auth_store.peek_rpm_count(rec.id.as_str(), now_ms),

@@ -2,65 +2,27 @@ use crate::node_state::NodeRuntimeState;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
-    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, MainPoolKind, MemberRole, NodeKey,
-    PoolBindingMode, PoolConfig, PoolId, PoolRole, PromptMaskMode, PromptPolicySource,
-    ProviderScope, ResolvedPromptPolicy, ScheduleError, SystemPromptMode,
+    ApiKeyScope, BackendNodeConfig, ConfigSnapshot, NodeKey, PoolBindingMode, PoolConfig, PoolId,
+    PoolRole, PromptMaskMode, PromptPolicySource, ProviderScope, ResolvedPromptPolicy,
+    ScheduleError, SystemPromptMode, ThinkingSignatureReplaceMode,
 };
 use smallvec::SmallVec;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-pub struct TierSlice {
-    pub role_ord: u8,
-    pub weight_tier: u16,
-    pub start: usize,
-    pub end: usize,
-}
-
-pub struct CompiledMember {
-    pub member_idx: usize,
-    pub node_idx: Option<usize>,
-    pub node_rt: Option<Arc<NodeRuntimeState>>,
-    pub effective_weight_tier: u16,
-    pub sub_weight: u32,
-    pub role_ord: u8,
-    pub member_order: i32,
-}
-
-impl std::fmt::Debug for CompiledMember {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompiledMember")
-            .field("member_idx", &self.member_idx)
-            .field("node_idx", &self.node_idx)
-            .field("effective_weight_tier", &self.effective_weight_tier)
-            .field("sub_weight", &self.sub_weight)
-            .field("role_ord", &self.role_ord)
-            .field("member_order", &self.member_order)
-            .finish()
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct PoolCompiledIndex {
-    pub pool_idx: usize,
-    pub main_pool: Option<MainPoolKind>,
-    pub members: Vec<CompiledMember>,
-    pub tier_slices: SmallVec<[TierSlice; 10]>,
-}
-
 /// Compiled read-optimized view of `ConfigSnapshot` stored inside `ArcSwap`.
-/// Pre-resolves `NodeRuntimeState` pointers, per-pool tier slices, and reverse `node_pools`
+/// Pre-resolves `NodeRuntimeState` pointers and reverse `node_pools`
 /// so the acquire & release hot paths never touch `DashMap::entry()`.
 #[derive(Debug, Default)]
 pub struct IndexedSnapshot {
+    vendor_pools: HashMap<PoolId, HashMap<scheduler_proto::ModelFamily, PoolConfig>>,
     pub raw: ConfigSnapshot,
     pools_by_id: HashMap<PoolId, usize>,
     nodes_by_key: HashMap<NodeKey, usize>,
+    node_generations: Vec<u64>,
     node_rts: Vec<Option<Arc<NodeRuntimeState>>>,
-    pool_indices: Vec<PoolCompiledIndex>,
     node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>>,
+    exclusive_pool_nodes: HashMap<NodeKey, PoolId>,
     trusted_downgrade_pools: HashSet<PoolId>,
     overlay_reenabled_nodes: HashSet<NodeKey>,
     overlay_added_models: HashMap<NodeKey, Vec<CompactString>>,
@@ -68,6 +30,13 @@ pub struct IndexedSnapshot {
 }
 
 impl IndexedSnapshot {
+    /// Time zone whose midnight resets the daily gates.
+    pub(crate) fn daily_reset_timezone(&self) -> &str {
+        self.raw.anthropic_quota.as_ref().map_or("UTC", |q| {
+            q.quota.daily_session_gate.reset_timezone.as_str()
+        })
+    }
+
     pub fn from_config(raw: ConfigSnapshot) -> Self {
         let empty = DashMap::new();
         Self::from_config_with_nodes(raw, &empty)
@@ -115,110 +84,125 @@ impl IndexedSnapshot {
             node_rts.push(rt);
         }
 
-        let mut pool_indices = Vec::with_capacity(raw.pools.len());
         let mut node_pools: HashMap<NodeKey, SmallVec<[PoolId; 4]>> =
             HashMap::with_capacity(raw.nodes.len());
-
-        for (pool_idx, pool) in raw.pools.iter().enumerate() {
-            let mut compiled_members = Vec::with_capacity(pool.members.len());
-            for (member_idx, member) in pool.members.iter().enumerate() {
+        let mut exclusive_pool_nodes: HashMap<NodeKey, PoolId> = HashMap::new();
+        for pool in &raw.pools {
+            let is_exclusive_custom = pool.enabled
+                && pool.exclusive_members
+                && !Self::is_builtin_virtual_pool_id(&pool.id);
+            for member in &pool.members {
                 if member.enabled {
                     let pools_list = node_pools.entry(member.node_key.clone()).or_default();
                     if !pools_list.contains(&pool.id) {
                         pools_list.push(pool.id.clone());
                     }
+                    if is_exclusive_custom {
+                        exclusive_pool_nodes
+                            .entry(member.node_key.clone())
+                            .or_insert_with(|| pool.id.clone());
+                    }
                 }
-                let node_idx = nodes_by_key.get(&member.node_key).copied();
-                let node_rt = node_idx
-                    .and_then(|ni| node_rts.get(ni).and_then(|o| o.clone()))
-                    .or_else(|| nodes_map.get(&member.node_key).map(|r| Arc::clone(&r)));
-                let (effective_weight_tier, sub_weight) =
-                    if let Some(node) = node_idx.and_then(|ni| raw.nodes.get(ni)) {
-                        (
-                            member
-                                .weight_tier_override
-                                .unwrap_or_else(|| node.effective_base_weight_tier())
-                                .clamp(1, 10),
-                            member
-                                .sub_weight_override
-                                .unwrap_or(node.sub_weight)
-                                .clamp(1, 1000),
-                        )
-                    } else {
-                        (
-                            member.weight_tier_override.unwrap_or(5).clamp(1, 10),
-                            member.sub_weight_override.unwrap_or(10).clamp(1, 1000),
-                        )
-                    };
-                let role_ord = match member.member_role {
-                    MemberRole::Active => 0,
-                    MemberRole::Standby => 1,
-                };
-                compiled_members.push(CompiledMember {
-                    member_idx,
-                    node_idx,
-                    node_rt,
-                    effective_weight_tier,
-                    sub_weight,
-                    role_ord,
-                    member_order: member.member_order,
-                });
             }
-
-            compiled_members.sort_by(|a, b| {
-                a.role_ord
-                    .cmp(&b.role_ord)
-                    .then_with(|| {
-                        Reverse(a.effective_weight_tier).cmp(&Reverse(b.effective_weight_tier))
-                    })
-                    .then_with(|| a.member_order.cmp(&b.member_order))
-                    .then_with(|| {
-                        let ka = &pool.members[a.member_idx].node_key;
-                        let kb = &pool.members[b.member_idx].node_key;
-                        ka.cmp(kb)
-                    })
-            });
-
-            let mut tier_slices = SmallVec::<[TierSlice; 10]>::new();
-            let mut idx = 0usize;
-            while idx < compiled_members.len() {
-                let role_ord = compiled_members[idx].role_ord;
-                let weight_tier = compiled_members[idx].effective_weight_tier;
-                let start = idx;
-                while idx < compiled_members.len()
-                    && compiled_members[idx].role_ord == role_ord
-                    && compiled_members[idx].effective_weight_tier == weight_tier
-                {
-                    idx += 1;
-                }
-                tier_slices.push(TierSlice {
-                    role_ord,
-                    weight_tier,
-                    start,
-                    end: idx,
-                });
-            }
-
-            pool_indices.push(PoolCompiledIndex {
-                pool_idx,
-                main_pool: pool.resolved_main_pool(),
-                members: compiled_members,
-                tier_slices,
-            });
         }
 
+        // Preserve identity, authorization, membership and prompt policy of the
+        // mixed pool. Only admission and scheduling depend on the request vendor.
+        use scheduler_proto::ModelFamily;
+        let mut vendor_pools = HashMap::new();
+        for mixed in raw
+            .pools
+            .iter()
+            .filter(|p| matches!(p.id.as_str(), "__virtual_api__" | "__virtual_all__"))
+        {
+            let mut variants = HashMap::new();
+            for (family, id) in [
+                (ModelFamily::Claude, "__virtual_claude__"),
+                (ModelFamily::Openai, "__virtual_codex__"),
+                (ModelFamily::Gemini, "__virtual_gemini__"),
+            ] {
+                let Some(policy) = raw.pools.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                variants.insert(
+                    family,
+                    PoolConfig {
+                        intra_tier_strategy: policy.intra_tier_strategy,
+                        session_queue_max: policy.session_queue_max,
+                        session_queue_timeout_ms: policy.session_queue_timeout_ms,
+                        queue_wait_ms: policy.queue_wait_ms,
+                        queue_max: policy.queue_max,
+                        sticky_escape_enabled: policy.sticky_escape_enabled,
+                        sticky_escape_ttft_ms: policy.sticky_escape_ttft_ms,
+                        sticky_escape_error_rate: policy.sticky_escape_error_rate,
+                        sticky_escape_cooldown_ms: policy.sticky_escape_cooldown_ms,
+                        machine_sticky_enabled: policy.machine_sticky_enabled,
+                        machine_ttl_seconds: policy.machine_ttl_seconds,
+                        session_sticky_enabled: policy.session_sticky_enabled,
+                        session_ttl_seconds: policy.session_ttl_seconds,
+                        session_busy_wait_ms: policy.session_busy_wait_ms,
+                        session_overflow_policy: policy.session_overflow_policy,
+                        ..mixed.clone()
+                    },
+                );
+            }
+            vendor_pools.insert(mixed.id.clone(), variants);
+        }
         Self {
+            vendor_pools,
+            node_generations: vec![raw.config_version; raw.nodes.len()],
             raw,
             pools_by_id,
             nodes_by_key,
             node_rts,
-            pool_indices,
             node_pools,
+            exclusive_pool_nodes,
             trusted_downgrade_pools,
             overlay_reenabled_nodes,
             overlay_added_models,
             overlay_bypass_crag_license,
         }
+    }
+
+    pub(crate) fn request_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> &'a PoolConfig {
+        self.vendor_pool(pool, Self::settings_family(req))
+    }
+
+    /// The vendor whose settings a request follows inside a mixed pool.
+    pub(crate) fn settings_family(
+        req: &scheduler_proto::AcquireRequest,
+    ) -> scheduler_proto::ModelFamily {
+        use scheduler_proto::ModelFamily;
+        match req.model_family {
+            ModelFamily::Other if req.protocol.starts_with("openai") => ModelFamily::Openai,
+            ModelFamily::Other if req.protocol.starts_with("google") => ModelFamily::Gemini,
+            ModelFamily::Other => ModelFamily::Claude,
+            family => family,
+        }
+    }
+
+    fn vendor_pool<'a>(
+        &'a self,
+        pool: &'a PoolConfig,
+        family: scheduler_proto::ModelFamily,
+    ) -> &'a PoolConfig {
+        self.vendor_pools
+            .get(&pool.id)
+            .and_then(|v| v.get(&family))
+            .unwrap_or(pool)
+    }
+
+    /// `get_pool` with the settings of `family` when the pool is mixed.
+    pub fn get_vendor_pool(
+        &self,
+        pool_id: &str,
+        family: scheduler_proto::ModelFamily,
+    ) -> Option<&PoolConfig> {
+        self.get_pool(pool_id).map(|p| self.vendor_pool(p, family))
     }
 
     #[inline]
@@ -252,10 +236,36 @@ impl IndexedSnapshot {
             .and_then(|&idx| self.raw.pools.get(idx))
     }
 
-    pub fn get_pool_compiled(&self, pool_id: &str) -> Option<&PoolCompiledIndex> {
-        self.pools_by_id
-            .get(pool_id)
-            .and_then(|&idx| self.pool_indices.get(idx))
+    // A replan may skip several snapshots. A name that disappeared and
+    // returned must not inherit an unbound permit from the previous node.
+    pub(crate) fn inherit_node_generations(&mut self, previous: &Self) {
+        for (i, node) in self.raw.nodes.iter().enumerate() {
+            let key = node.node_key.as_str();
+            let binding = |snap: &Self| {
+                snap.raw
+                    .gemini_turn_bindings
+                    .get(key)
+                    .map(|b| (b.credential_generation.clone(), b.api_key))
+            };
+            if let Some(old) = previous.get_node(key)
+                && old.node_id == node.node_id
+                && old.node_type == node.node_type
+                && old.owner_id == node.owner_id
+                && old.provider == node.provider
+                && old.protocol == node.protocol
+                && old.account_session_key == node.account_session_key
+                && binding(previous) == binding(self)
+                && let Some(generation) = previous.node_generation(key)
+            {
+                self.node_generations[i] = generation;
+            }
+        }
+    }
+
+    pub(crate) fn node_generation(&self, key: &str) -> Option<u64> {
+        self.nodes_by_key
+            .get(key)
+            .map(|&i| self.node_generations[i])
     }
 
     pub fn get_node(&self, node_key: &str) -> Option<&BackendNodeConfig> {
@@ -281,6 +291,11 @@ impl IndexedSnapshot {
             .and_then(|o| o.as_ref())
     }
 
+    pub(crate) fn is_enabled_member(&self, pool: &PoolId, node: &NodeKey) -> bool {
+        self.get_node(node).is_some_and(|cfg| cfg.enabled)
+            && self.pools_for_node(node).contains(pool)
+    }
+
     pub fn pools_for_node(&self, node_key: &str) -> &[PoolId] {
         self.node_pools
             .get(node_key)
@@ -303,6 +318,26 @@ impl IndexedSnapshot {
                 | "__virtual_api__"
                 | "__virtual_all__"
         )
+    }
+
+    /// Nodes belonging to an enabled custom pool with `exclusive_members == true` must not be
+    /// poached by unbound requests scheduling through built-in `__virtual_*` pools.
+    /// Only explicit routing through that custom pool, admin diagnostic probes, and explicit
+    /// `pin_node_key` probes may address those nodes.
+    #[inline]
+    pub fn excluded_from_virtual_by_exclusive_pool(
+        &self,
+        pool_id: &str,
+        node_key: &NodeKey,
+        req: &scheduler_proto::AcquireRequest,
+    ) -> Option<&PoolId> {
+        if !Self::is_builtin_virtual_pool_id(pool_id)
+            || req.is_admin_diagnostic
+            || req.pin_node_key.as_ref() == Some(node_key)
+        {
+            return None;
+        }
+        self.exclusive_pool_nodes.get(node_key)
     }
 
     /// Fail-Closed pool authorization and liveness validation.
@@ -427,6 +462,7 @@ impl IndexedSnapshot {
                         &pool.system_prompt_text,
                         pool.client_system_policy,
                         member_mask().unwrap_or(pool.prompt_mask_mode),
+                        ThinkingSignatureReplaceMode::Inherit,
                         PromptPolicySource::Pool,
                     );
                 }
@@ -452,6 +488,7 @@ impl IndexedSnapshot {
                 text: None,
                 client_system_policy: None,
                 prompt_mask_mode,
+                thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
                 source: PromptPolicySource::ProviderExempt,
             };
         }
@@ -466,9 +503,16 @@ impl IndexedSnapshot {
                 &g.text,
                 g.client_system_policy,
                 resolved_mask,
+                ThinkingSignatureReplaceMode::Inherit,
                 PromptPolicySource::Global,
             );
         }
+
+        let resolved_thinking_sig = if pool.system_prompt_mode == SystemPromptMode::ZeroInject {
+            pool.thinking_signature_replace_mode
+        } else {
+            ThinkingSignatureReplaceMode::Inherit
+        };
 
         build_prompt_policy(
             pool.system_prompt_mode,
@@ -476,6 +520,7 @@ impl IndexedSnapshot {
             &pool.system_prompt_text,
             pool.client_system_policy,
             resolved_mask,
+            resolved_thinking_sig,
             PromptPolicySource::Pool,
         )
     }
@@ -522,6 +567,7 @@ fn build_prompt_policy(
     text: &str,
     client_policy: scheduler_proto::ClientSystemPolicy,
     prompt_mask_mode: PromptMaskMode,
+    thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
     source: PromptPolicySource,
 ) -> ResolvedPromptPolicy {
     match mode {
@@ -535,6 +581,7 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::ZeroInject | SystemPromptMode::Passthrough => ResolvedPromptPolicy {
@@ -543,6 +590,11 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: if mode == SystemPromptMode::ZeroInject {
+                thinking_signature_replace_mode
+            } else {
+                ThinkingSignatureReplaceMode::Inherit
+            },
             source,
         },
         SystemPromptMode::Custom => ResolvedPromptPolicy {
@@ -555,6 +607,7 @@ fn build_prompt_policy(
             text: None,
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::Override => ResolvedPromptPolicy {
@@ -563,6 +616,7 @@ fn build_prompt_policy(
             text: Some(text.to_owned()),
             client_system_policy: Some(client_policy),
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
         SystemPromptMode::Append => ResolvedPromptPolicy {
@@ -572,6 +626,7 @@ fn build_prompt_policy(
             // Append always appends at tail to preserve Prompt Cache prefix.
             client_system_policy: None,
             prompt_mask_mode,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             source,
         },
     }
@@ -623,8 +678,8 @@ mod tests {
     fn resolve_prompt_policy_precedence_and_provider_exempt() {
         use compact_str::CompactString;
         use scheduler_proto::{
-            BackendNodeConfig, NodeCapacityConfig, NodeType, PoolMemberConfig, PromptMaskMode,
-            PromptPolicySource, Provider, WeightTierMode,
+            BackendNodeConfig, MemberRole, NodeCapacityConfig, NodeType, PoolMemberConfig,
+            PromptMaskMode, PromptPolicySource, Provider, WeightTierMode,
         };
 
         let mut raw = ConfigSnapshot::default();
@@ -793,5 +848,98 @@ mod tests {
             PromptPolicySource::ProviderExempt
         );
         assert_eq!(resolved_exempt_node.prompt_mask_mode, PromptMaskMode::Off);
+    }
+
+    #[test]
+    fn resolve_prompt_policy_carries_thinking_signature_replace_mode_only_for_zero_inject_pools() {
+        use scheduler_proto::{NodeCapacityConfig, NodeType, Provider, WeightTierMode};
+
+        let mut raw = ConfigSnapshot::default();
+        raw.global_prompt_policy.mode = SystemPromptMode::ZeroInject;
+        let snap = IndexedSnapshot::from_config(raw);
+        let anth_node = BackendNodeConfig {
+            node_key: CompactString::const_new("claude_vm:vm-1"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm-1"),
+            provider: Provider::Anthropic,
+            protocol: Some(CompactString::const_new("anthropic")),
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: Vec::new(),
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: Vec::new(),
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+
+        for mode in [
+            ThinkingSignatureReplaceMode::Inherit,
+            ThinkingSignatureReplaceMode::On,
+            ThinkingSignatureReplaceMode::Off,
+        ] {
+            let zero_pool = PoolConfig {
+                id: CompactString::const_new("p-zero"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: SystemPromptMode::ZeroInject,
+                thinking_signature_replace_mode: mode,
+                ..Default::default()
+            };
+            let resolved = snap.resolve_prompt_policy(&zero_pool, &anth_node);
+            assert_eq!(resolved.mode, SystemPromptMode::ZeroInject);
+            assert_eq!(resolved.source, PromptPolicySource::Pool);
+            assert_eq!(resolved.thinking_signature_replace_mode, mode);
+        }
+
+        // Non-zero_inject pools (including inherit_global even when global mode is zero_inject)
+        // must always resolve thinking_signature_replace_mode to Inherit.
+        for prompt_mode in [
+            SystemPromptMode::Official,
+            SystemPromptMode::Override,
+            SystemPromptMode::Append,
+            SystemPromptMode::Passthrough,
+            SystemPromptMode::InheritGlobal,
+        ] {
+            let other_pool = PoolConfig {
+                id: CompactString::const_new("p-other"),
+                provider_scope: ProviderScope::Anthropic,
+                system_prompt_mode: prompt_mode,
+                thinking_signature_replace_mode: ThinkingSignatureReplaceMode::On,
+                ..Default::default()
+            };
+            let resolved = snap.resolve_prompt_policy(&other_pool, &anth_node);
+            assert_eq!(
+                resolved.thinking_signature_replace_mode,
+                ThinkingSignatureReplaceMode::Inherit,
+                "non-zero_inject pool ({prompt_mode:?}) must not apply pool thinking_signature_replace_mode"
+            );
+        }
+
+        // Prompt-locked providers (OpenAI / Google) always stay Inherit.
+        let openai_pool = PoolConfig {
+            id: CompactString::const_new("p-openai"),
+            provider_scope: ProviderScope::Openai,
+            system_prompt_mode: SystemPromptMode::ZeroInject,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::On,
+            ..Default::default()
+        };
+        assert_eq!(
+            snap.resolve_prompt_policy(&openai_pool, &anth_node)
+                .thinking_signature_replace_mode,
+            ThinkingSignatureReplaceMode::Inherit
+        );
     }
 }

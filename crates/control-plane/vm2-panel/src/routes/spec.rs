@@ -2,7 +2,6 @@
 //!
 //! Every `/api/panel/*` and `/admin/*` endpoint that the Rust panel keeps (inventory/panel-api.json,
 //! `scope: keep`, 388 entries) is listed once in its group module as `get("/path/:id")` & co.
-//! `tools/frontend_coverage.mjs` parses these `get("...").flag(),` entries.
 //!
 //! Flags document cross-cutting behavior the handler must honor:
 //! * `.done()`        — a Rust handler is registered (otherwise the endpoint answers 501);
@@ -120,22 +119,6 @@ impl RouteSpec {
             .split('/')
             .map(|seg| match seg.strip_prefix(':') {
                 Some(name) => format!("{{{name}}}"),
-                None => seg.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-
-    /// A concrete path for tests (`:id` -> `vm-1`, `:keyId` -> `k-2`, ...).
-    pub fn sample_path(&self) -> String {
-        self.path
-            .split('/')
-            .map(|seg| match seg.strip_prefix(':') {
-                Some("id") => "vm-1".to_owned(),
-                Some("keyId") => "k-2".to_owned(),
-                Some("containerId") => "c-3".to_owned(),
-                Some("runId") => "r-4".to_owned(),
-                Some(_) => "x".to_owned(),
                 None => seg.to_owned(),
             })
             .collect::<Vec<_>>()

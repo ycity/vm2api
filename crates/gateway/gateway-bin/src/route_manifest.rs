@@ -1,18 +1,14 @@
 //! Route ownership manifest (`contracts/routes.json`).
 //!
-//! By default every route group is owned by Rust and no Node child runs (zero-Node mode): a request
-//! Rust does not answer gets a 404. `KIN_CONTROL_PLANE=node`, `KIN_ROUTE_OWNER_<GROUP>=node` or a
-//! narrowed dataplane hand groups back to the hosted Node child, and the gateway then forwards every
-//! path it does not answer to that child. The manifest says which route belongs to which group, so
-//! the split is explicit instead of "whatever Rust does not recognise goes to Node":
-//! - [`RouteOwnership::observe_forward`] classifies a request that reached the Node fallback as
+//! Every route group is owned by Rust: a request no handler answers gets a 404.
+//! - [`RouteOwnership::observe_forward`] classifies a request that reached that fallback as
 //!   registered, covered by the static-file catch-all, or unregistered (a path nobody wrote down);
-//! - [`OwnerConfig`] reads `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>` and refuses to start when
-//!   a group is switched to `rust` while it still has routes that are not ported;
-//! - [`RouteOwnership::needs_node`] says whether any route still needs the Node child.
+//! - [`OwnerConfig`] checks `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`, whose only value is
+//!   `rust` (`node` is refused earlier by `cli_ops::node_preflight`);
+//! - [`RouteOwnership::validate`] refuses a manifest with routes Rust cannot serve.
 //!
 //! The embedded copy under `assets/` is byte-identical to `contracts/routes.json`
-//! (`scripts/ci/check-contracts.mjs` fails on drift).
+//! (`tools/ci/check-contracts.mjs` fails on drift).
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -22,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 const EMBEDDED_MANIFEST: &str = include_str!("../assets/routes.json");
+const EXTENSIONS: &str = include_str!(concat!(env!("OUT_DIR"), "/extensions.json"));
 /// Groups that make up the control plane (everything except inference and the health/static extras).
 pub const CONTROL_PLANE_GROUPS: &[&str] = &[
     "panel",
@@ -33,30 +30,6 @@ pub const CONTROL_PLANE_GROUPS: &[&str] = &[
 ];
 const MAX_UNREGISTERED_SAMPLES: usize = 64;
 const CATCH_ALL_PATTERN: &str = "/**";
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Owner {
-    Rust,
-    Node,
-}
-
-impl Owner {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "rust" => Some(Self::Rust),
-            "node" => Some(Self::Node),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::Node => "node",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,8 +55,6 @@ pub struct RouteEntry {
     pub aliases: Vec<String>,
     pub group: String,
     pub status: RouteStatus,
-    #[serde(default)]
-    pub owner_default: Option<Owner>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,10 +108,17 @@ impl Compiled {
             }
             segs.push(if raw.starts_with(':') {
                 Seg::Param
-            } else if let (Some(open), Some(close)) = (raw.find('{'), raw.find('}')) {
-                Seg::Template {
-                    prefix: raw[..open].to_owned(),
-                    suffix: raw[close + 1..].to_owned(),
+            } else if let Some((prefix, tail)) = raw.split_once('{')
+                && let Some((_, suffix)) = tail.split_once('}')
+            {
+                // Only a literal prefix or suffix makes a template more specific than `:id`.
+                if prefix.is_empty() && suffix.is_empty() {
+                    Seg::Param
+                } else {
+                    Seg::Template {
+                        prefix: prefix.to_owned(),
+                        suffix: suffix.to_owned(),
+                    }
                 }
             } else {
                 Seg::Literal(raw.to_owned())
@@ -212,18 +190,54 @@ pub struct RouteManifest {
 
 impl RouteManifest {
     pub fn parse(json_text: &str) -> Result<Self, String> {
-        let raw: RawManifest =
+        Self::parse_with_extensions(json_text, "[]")
+    }
+
+    fn parse_with_extensions(json_text: &str, extensions: &str) -> Result<Self, String> {
+        let mut raw: RawManifest =
             serde_json::from_str(json_text).map_err(|e| format!("route manifest: {e}"))?;
         if raw.schema != 1 {
             return Err(format!("route manifest: unsupported schema {}", raw.schema));
         }
+        let extra: Vec<RawManifest> = serde_json::from_str(extensions)
+            .map_err(|e| format!("route manifest extensions: {e}"))?;
+        let base_len = raw.routes.len();
+        for extension in extra {
+            if extension.schema != raw.schema {
+                return Err(format!("unsupported extension schema {}", extension.schema));
+            }
+            raw.routes.extend(extension.routes);
+        }
         let mut by_method: HashMap<String, Vec<Compiled>> = HashMap::new();
         for (idx, entry) in raw.routes.iter().enumerate() {
+            let extension = idx >= base_len;
+            if extension && !CONTROL_PLANE_GROUPS.contains(&entry.group.as_str()) {
+                return Err(format!(
+                    "unsupported extension group {} for {}",
+                    entry.group, entry.path
+                ));
+            }
             for pattern in std::iter::once(&entry.path).chain(entry.aliases.iter()) {
-                by_method
+                if pattern.split('/').any(|part| matches!(part, "." | "..")) {
+                    return Err(format!("invalid dot segment in {} {pattern}", entry.method));
+                }
+                let list = by_method
                     .entry(entry.method.to_ascii_uppercase())
-                    .or_default()
-                    .push(Compiled::new(idx, pattern));
+                    .or_default();
+                let route = Compiled::new(idx, pattern);
+                if extension
+                    && list.iter().any(|prior| {
+                        prior.segs == route.segs
+                            && prior.rest == route.rest
+                            && prior.any_path == route.any_path
+                    })
+                {
+                    return Err(format!(
+                        "duplicate extension route {} {pattern}",
+                        entry.method
+                    ));
+                }
+                list.push(route);
             }
         }
         for list in by_method.values_mut() {
@@ -236,7 +250,8 @@ impl RouteManifest {
     }
 
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_MANIFEST).expect("embedded routes.json must parse")
+        Self::parse_with_extensions(EMBEDDED_MANIFEST, EXTENSIONS)
+            .expect("embedded route manifests must parse")
     }
 
     pub fn entries(&self) -> &[RouteEntry] {
@@ -267,121 +282,43 @@ impl RouteManifest {
     }
 }
 
-/// Who answers each group. `Default` (no environment, same as [`Self::from_vars`] with nothing set)
-/// is `rust` everywhere. An explicit `KIN_ROUTE_OWNER_<GROUP>` wins; otherwise `inference` is `node`
-/// when `KIN_RUST_DATAPLANE_MODE` / `KIN_RUST_DATAPLANE_PLATFORMS` narrow the dataplane, and the
-/// control-plane groups plus `other` follow `KIN_CONTROL_PLANE`.
-#[derive(Debug, Clone)]
-pub struct OwnerConfig {
-    control_plane: Option<Owner>,
-    dataplane_all: bool,
-    groups: BTreeMap<String, Owner>,
-}
-
-impl Default for OwnerConfig {
-    fn default() -> Self {
-        Self {
-            control_plane: None,
-            dataplane_all: true,
-            groups: BTreeMap::new(),
-        }
-    }
-}
+/// The ownership settings an operator may still carry. Every group is Rust, so there is nothing to
+/// store: reading them only rejects a mistyped group or value.
+pub struct OwnerConfig;
 
 impl OwnerConfig {
-    /// Every group of `manifest` pinned to `node`: the gateway answers only what it serves
-    /// unconditionally and forwards everything else to the Node address it was given.
-    pub fn all_node(manifest: &RouteManifest) -> Self {
-        Self {
-            control_plane: Some(Owner::Node),
-            dataplane_all: false,
-            groups: manifest
-                .groups()
-                .into_iter()
-                .map(|g| (g.to_owned(), Owner::Node))
-                .collect(),
-        }
-    }
-
-    /// `vars` is the process environment (or a test double): `KIN_CONTROL_PLANE`,
-    /// `KIN_RUST_DATAPLANE_MODE`, `KIN_RUST_DATAPLANE_PLATFORMS` and `KIN_ROUTE_OWNER_<GROUP>` are
-    /// read. The dataplane pair is resolved exactly like `GatewayConfig::from_env`
-    /// ([`crate::config::resolve_dataplane`]), so the inference owner always matches the platforms
-    /// the gateway actually serves.
     pub fn from_vars<I: IntoIterator<Item = (String, String)>>(
         manifest: &RouteManifest,
         vars: I,
-    ) -> Result<Self, String> {
+    ) -> Result<(), String> {
         let known = manifest.groups();
-        let mut cfg = Self::default();
-        let mut dataplane_mode: Option<String> = None;
-        let mut dataplane_platforms: Option<String> = None;
         for (key, value) in vars {
-            if key == "KIN_CONTROL_PLANE" {
-                if value.trim().is_empty() {
-                    continue;
-                }
-                cfg.control_plane = Some(Owner::parse(&value).ok_or_else(|| {
-                    format!("KIN_CONTROL_PLANE must be `rust` or `node`, got `{value}`")
-                })?);
-            } else if key == "KIN_RUST_DATAPLANE_MODE" {
-                dataplane_mode = Some(value);
-            } else if key == "KIN_RUST_DATAPLANE_PLATFORMS" {
-                dataplane_platforms = Some(value);
-            } else if let Some(suffix) = key.strip_prefix("KIN_ROUTE_OWNER_") {
-                if value.trim().is_empty() {
-                    continue;
-                }
-                let group = suffix.to_ascii_lowercase();
-                if !known.contains(group.as_str()) {
-                    return Err(format!(
-                        "{key}: unknown route group `{group}` (known: {})",
-                        known.iter().copied().collect::<Vec<_>>().join(", ")
-                    ));
-                }
-                let owner = Owner::parse(&value)
-                    .ok_or_else(|| format!("{key} must be `rust` or `node`, got `{value}`"))?;
-                cfg.groups.insert(group, owner);
+            let group = key.strip_prefix("KIN_ROUTE_OWNER_");
+            if (key != "KIN_CONTROL_PLANE" && group.is_none()) || value.trim().is_empty() {
+                continue;
+            }
+            if let Some(group) = group.map(str::to_ascii_lowercase)
+                && !known.contains(group.as_str())
+            {
+                return Err(format!(
+                    "{key}: unknown route group `{group}` (known: {})",
+                    known.iter().copied().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if !value.trim().eq_ignore_ascii_case("rust") {
+                return Err(format!("{key} must be `rust`, got `{value}`"));
             }
         }
-        let (_, platforms) = crate::config::resolve_dataplane(
-            dataplane_mode.as_deref(),
-            dataplane_platforms.as_deref(),
-        );
-        cfg.dataplane_all = platforms.all_enabled();
-        Ok(cfg)
+        Ok(())
     }
 
-    pub fn from_env(manifest: &RouteManifest) -> Result<Self, String> {
+    pub fn from_env(manifest: &RouteManifest) -> Result<(), String> {
         Self::from_vars(manifest, std::env::vars())
-    }
-
-    /// The owner the configuration asks for, or `None` when the group was left alone. `inference`
-    /// always resolves: `rust` with the all-platform dataplane, `node` once it is narrowed.
-    fn requested(&self, group: &str) -> Option<Owner> {
-        if let Some(owner) = self.groups.get(group).copied() {
-            return Some(owner);
-        }
-        if group == "inference" {
-            return Some(if self.dataplane_all {
-                Owner::Rust
-            } else {
-                Owner::Node
-            });
-        }
-        self.control_plane
-            .filter(|_| group == "other" || CONTROL_PLANE_GROUPS.contains(&group))
-    }
-
-    /// Effective owner: the requested owner, otherwise `rust` (the zero-Node default).
-    pub fn owner_of(&self, group: &str) -> Owner {
-        self.requested(group).unwrap_or(Owner::Rust)
     }
 }
 
 pub struct RouteOwnership {
     manifest: RouteManifest,
-    owners: OwnerConfig,
     registered: AtomicU64,
     catch_all: AtomicU64,
     unregistered: AtomicU64,
@@ -389,10 +326,9 @@ pub struct RouteOwnership {
 }
 
 impl RouteOwnership {
-    pub fn new(manifest: RouteManifest, owners: OwnerConfig) -> Self {
+    pub fn new(manifest: RouteManifest) -> Self {
         Self {
             manifest,
-            owners,
             registered: AtomicU64::new(0),
             catch_all: AtomicU64::new(0),
             unregistered: AtomicU64::new(0),
@@ -400,32 +336,28 @@ impl RouteOwnership {
         }
     }
 
-    /// Embedded manifest with every group pinned to Node ([`OwnerConfig::all_node`]): the library
-    /// default of `GatewayHttpState::new`, which forwards everything it does not answer to the Node
-    /// address it was given. The `kin-gateway` binary always installs [`Self::from_env`] instead.
+    /// Embedded manifest without reading the environment: the library default of `GatewayHttpState::new`.
+    /// The `kin-gateway` binary always installs [`Self::from_env`] instead.
     pub fn embedded_default() -> Self {
-        let manifest = RouteManifest::embedded();
-        let owners = OwnerConfig::all_node(&manifest);
-        Self::new(manifest, owners)
+        Self::new(RouteManifest::embedded())
     }
 
-    /// Embedded manifest plus the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*` /
-    /// dataplane narrowing; nothing set means every group on Rust and no Node child. Fails when a
-    /// group asked to be `rust` still has routes Rust cannot serve.
+    /// Embedded manifest after checking the operator's `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`.
+    /// Fails on a bad setting, or when a route cannot be served by Rust.
     pub fn from_env() -> Result<Self, String> {
         let manifest = RouteManifest::embedded();
-        let owners = OwnerConfig::from_env(&manifest)?;
-        let me = Self::new(manifest, owners);
+        OwnerConfig::from_env(&manifest)?;
+        let me = Self::new(manifest);
         me.validate()?;
         Ok(me)
     }
 
-    /// Refuse an owner the code cannot honour: a group that is `rust` (requested or by default)
-    /// must have every route `ported` (or `gated` behind a dataplane platform).
+    /// Refuse a manifest with a route Rust cannot serve: every one must be `ported` (or `gated`
+    /// behind a dataplane platform).
     pub fn validate(&self) -> Result<(), String> {
         let mut problems: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for entry in self.manifest.entries() {
-            if self.owners.owner_of(&entry.group) == Owner::Rust && !entry.status.rust_can_serve() {
+            if !entry.status.rust_can_serve() {
                 problems
                     .entry(entry.group.as_str())
                     .or_default()
@@ -447,58 +379,14 @@ impl RouteOwnership {
         Err(msg)
     }
 
-    /// True while any route is still owned by Node (unported, pinned to `node` by
-    /// `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*` / a narrowed dataplane, or marked `node` in the
-    /// manifest). `false` with no environment: zero-Node mode, no hosted Node child.
-    pub fn needs_node(&self) -> bool {
-        self.manifest.entries().iter().any(|e| {
-            self.owners.owner_of(&e.group) == Owner::Node
-                && (e.status != RouteStatus::Ported
-                    || self.owners.requested(&e.group) == Some(Owner::Node)
-                    || e.owner_default == Some(Owner::Node))
-        })
-    }
-
-    /// Effective owner of a route group (`Owner::Rust` unless handed back to Node via env).
-    pub fn owner_of(&self, group: &str) -> Owner {
-        self.owners.owner_of(group)
-    }
-
-    /// True when at least one control-plane group is owned by `rust`: the default, unless
-    /// `KIN_CONTROL_PLANE=node` / `KIN_ROUTE_OWNER_<GROUP>=node` hand every one of them to Node.
-    pub fn any_control_plane_rust(&self) -> bool {
-        CONTROL_PLANE_GROUPS
-            .iter()
-            .any(|g| self.owners.owner_of(g) == Owner::Rust)
-    }
-
-    /// True when `ControlPlaneRuntime` should be mounted in `kin-gateway` (either a control-plane
-    /// group or `other` is owned by `rust`, or Node is completely disabled).
-    pub fn any_rust_mounted(&self) -> bool {
-        self.any_control_plane_rust()
-            || self.owners.owner_of("other") == Owner::Rust
-            || !self.needs_node()
-    }
-
-    /// True when the `other` route group (`OPTIONS *`, `GET /`, `GET /cc`, `POST /admin/models/refresh`,
-    /// `GET /**`) is owned by Rust (or Node is completely disabled).
-    pub fn other_owned_by_rust(&self) -> bool {
-        self.owners.owner_of("other") == Owner::Rust || !self.needs_node()
-    }
-
     /// True when `POST /admin/models/refresh` (in the `other` group) should be handled by Rust.
     pub fn should_serve_other_admin_in_rust(&self, method: &str, path: &str) -> bool {
-        self.other_owned_by_rust()
-            && method.eq_ignore_ascii_case("POST")
-            && path == "/admin/models/refresh"
+        method.eq_ignore_ascii_case("POST") && path == "/admin/models/refresh"
     }
 
     /// True when a catch-all `GET`/`HEAD` request (`GET /**`) that did not match any static file
     /// or API/inference route should receive Rust's 404 instead of forwarding to Node.
     pub fn should_serve_catchall_in_rust(&self, method: &str, path: &str) -> bool {
-        if !self.other_owned_by_rust() {
-            return false;
-        }
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
@@ -511,14 +399,10 @@ impl RouteOwnership {
     /// True when an HTTP `(method, path)` belongs to a control-plane group assigned to `rust`
     /// and its manifest status is `ported`.
     pub fn should_serve_control_plane_http_in_rust(&self, method: &str, path: &str) -> bool {
-        if !self.any_control_plane_rust() {
-            return false;
-        }
         match self.manifest.classify(method, path) {
             RouteClass::Registered(idx) => {
                 let entry = &self.manifest.entries()[idx];
                 CONTROL_PLANE_GROUPS.contains(&entry.group.as_str())
-                    && self.owners.owner_of(&entry.group) == Owner::Rust
                     && entry.status.rust_can_serve()
             }
             RouteClass::CatchAll | RouteClass::Unregistered => false,
@@ -528,14 +412,10 @@ impl RouteOwnership {
     /// True when a WebSocket upgrade `path` belongs to a control-plane group assigned to `rust`
     /// and its manifest `WS` entry is `ported`.
     pub fn should_serve_control_plane_ws_in_rust(&self, path: &str) -> bool {
-        if !self.any_control_plane_rust() {
-            return false;
-        }
         match self.manifest.classify("WS", path) {
             RouteClass::Registered(idx) => {
                 let entry = &self.manifest.entries()[idx];
                 CONTROL_PLANE_GROUPS.contains(&entry.group.as_str())
-                    && self.owners.owner_of(&entry.group) == Owner::Rust
                     && entry.status.rust_can_serve()
             }
             RouteClass::CatchAll | RouteClass::Unregistered => false,
@@ -548,12 +428,6 @@ impl RouteOwnership {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return false;
         }
-        if self.owners.owner_of("other") != Owner::Rust
-            && self.owners.owner_of("panel") != Owner::Rust
-            && self.needs_node()
-        {
-            return false;
-        }
         !crate::cp_routes::other_routes::should_skip_web_dist_path(path)
     }
 
@@ -561,9 +435,8 @@ impl RouteOwnership {
         &self.manifest
     }
 
-    /// Called for every request that reaches the Node fallback (forwarded while a Node child is
-    /// needed, answered 404 in zero-Node mode). Counts it and warns once per unregistered
-    /// `(method, path)` (bounded), never changes where the request goes.
+    /// Called for every request that no Rust handler answered. Counts it and warns once per
+    /// unregistered `(method, path)` (bounded), never changes the answer.
     pub fn observe_forward(&self, method: &str, path: &str) -> RouteClass {
         let class = self.manifest.classify(method, path);
         match class {
@@ -578,7 +451,7 @@ impl RouteOwnership {
                 let sample = format!("{method} {path}");
                 let mut samples = self.samples.lock();
                 if samples.len() < MAX_UNREGISTERED_SAMPLES && !samples.contains(&sample) {
-                    warn!(route = %sample, "forwarded to Node but not in the route manifest");
+                    warn!(route = %sample, "unanswered request is not in the route manifest");
                     samples.push(sample);
                 }
             }
@@ -591,11 +464,12 @@ impl RouteOwnership {
             .manifest
             .groups()
             .into_iter()
-            .map(|g| (g, self.owners.owner_of(g).as_str()))
+            .map(|g| (g, "rust"))
             .collect();
         json!({
             "manifest_routes": self.manifest.entries().len(),
-            "needs_node": self.needs_node(),
+            // Constant; `tools/ci/route-ownership/probe.py` reads it.
+            "needs_node": false,
             "owners": groups,
             "forwarded": {
                 "registered": self.registered.load(Ordering::Relaxed),
@@ -711,6 +585,76 @@ mod tests {
     }
 
     #[test]
+    fn extensions_participate_in_matching_and_owner_resolution() {
+        let base = r#"{"schema":1,"routes":[{"method":"GET","path":"/x/:id","group":"panel","status":"ported"}]}"#;
+        let extra = r#"[{"schema":1,"routes":[{"method":"GET","path":"/x/info","aliases":["/info"],"group":"integration","status":"ported"}]}]"#;
+        let empty = RouteManifest::parse_with_extensions(base, "[]").unwrap();
+        assert_eq!(empty.classify("GET", "/x/info"), RouteClass::Registered(0));
+        let m = RouteManifest::parse_with_extensions(base, extra).unwrap();
+        assert_eq!(m.classify("GET", "/x/info"), RouteClass::Registered(1));
+        assert_eq!(m.classify("GET", "/info"), RouteClass::Registered(1));
+        let ownership = RouteOwnership::new(m);
+        assert!(ownership.should_serve_control_plane_http_in_rust("GET", "/info"));
+        assert!(ownership.should_serve_control_plane_http_in_rust("GET", "/x/123"));
+        assert!(
+            RouteManifest::parse_with_extensions(base, r#"[{"schema":2,"routes":[]}]"#).is_err()
+        );
+    }
+
+    fn extension(path: &str, aliases: &[&str], group: &str) -> Value {
+        json!({"schema": 1, "routes": [{
+            "method": "GET", "path": path, "aliases": aliases, "group": group, "status": "ported"
+        }]})
+    }
+
+    #[test]
+    fn extensions_reject_equivalent_parameters_in_paths_and_aliases() {
+        let vm = "/api/panel/vms/{model}";
+        let first = extension("/extension/:id", &["/alias/{name}"], "panel");
+        for extra in [
+            json!([extension(vm, &[], "panel")]),
+            json!([extension("/extension", &["/ok", vm], "panel")]),
+            json!([first, extension("/extension/{name}", &[], "integration")]),
+            json!([first, extension("/other", &["/alias/:key"], "integration")]),
+        ] {
+            assert!(
+                matches!(
+                    RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string()),
+                    Err(e) if e.contains("duplicate extension route")
+                ),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn extensions_require_a_dispatched_control_plane_group() {
+        for group in ["extra", "inference", "other"] {
+            let extra = json!([extension("/extension", &[], group)]);
+            assert!(
+                RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn extensions_reject_dot_segments_in_paths_and_aliases() {
+        for path in ["/x/./info", "/x/../info", "/x/**/.."] {
+            for row in [
+                extension(path, &[], "panel"),
+                extension("/extension", &[path], "panel"),
+            ] {
+                let extra = json!([row]);
+                assert!(
+                    RouteManifest::parse_with_extensions(EMBEDDED_MANIFEST, &extra.to_string())
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn embedded_manifest_covers_every_route_it_lists() {
         let m = RouteManifest::embedded();
         let mut checked = 0;
@@ -719,7 +663,7 @@ mod tests {
                 if pattern == "*" {
                     continue;
                 }
-                // The same substitution scripts/ci/route-ownership/probe.py makes.
+                // The same substitution tools/ci/route-ownership/probe.py makes.
                 let concrete: String = pattern
                     .replace("{model}", "gemini-2.5-pro")
                     .split('/')
@@ -750,65 +694,19 @@ mod tests {
     }
 
     #[test]
-    fn owners_default_to_rust_and_env_overrides_apply_by_group() {
+    fn ownership_settings_accept_only_rust() {
         let m = RouteManifest::embedded();
-        let none = OwnerConfig::from_vars(&m, vars(&[("HOME", "/x")])).unwrap();
-        assert!(m.groups().iter().all(|g| none.owner_of(g) == Owner::Rust));
-        assert!(
-            m.groups()
-                .iter()
-                .all(|g| OwnerConfig::default().owner_of(g) == Owner::Rust)
-        );
-        let all_node = OwnerConfig::all_node(&m);
-        assert!(
-            m.groups()
-                .iter()
-                .all(|g| all_node.owner_of(g) == Owner::Node)
-        );
-
-        let node_cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap();
-        assert!(m.groups().iter().all(|g| node_cp.owner_of(g)
-            == if *g == "inference" {
-                Owner::Rust
-            } else {
-                Owner::Node
-            }));
-
-        let narrowed =
-            OwnerConfig::from_vars(&m, vars(&[("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic")]))
-                .unwrap();
-        assert_eq!(narrowed.owner_of("inference"), Owner::Node);
-        assert_eq!(narrowed.owner_of("panel"), Owner::Rust);
-        let narrowed_pinned = OwnerConfig::from_vars(
-            &m,
-            vars(&[
-                ("KIN_RUST_DATAPLANE_MODE", "off"),
-                ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(narrowed_pinned.owner_of("inference"), Owner::Rust);
-
-        let cp = OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "rust")])).unwrap();
-        assert_eq!(cp.owner_of("panel"), Owner::Rust);
-        assert_eq!(cp.owner_of("vm_cluster"), Owner::Rust);
-        assert_eq!(
-            cp.owner_of("inference"),
-            Owner::Rust,
-            "the default all-platform dataplane owns inference"
-        );
-        assert_eq!(cp.owner_of("other"), Owner::Rust);
-
-        let mixed = OwnerConfig::from_vars(
-            &m,
-            vars(&[
-                ("KIN_CONTROL_PLANE", "rust"),
-                ("KIN_ROUTE_OWNER_VM_CLUSTER", "node"),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(mixed.owner_of("panel"), Owner::Rust);
-        assert_eq!(mixed.owner_of("vm_cluster"), Owner::Node);
+        for env in [
+            vars(&[("HOME", "/x")]),
+            vars(&[("KIN_CONTROL_PLANE", "Rust ")]),
+            vars(&[("KIN_ROUTE_OWNER_INFERENCE", "rust")]),
+        ] {
+            assert!(OwnerConfig::from_vars(&m, env.clone()).is_ok(), "{env:?}");
+        }
+        for key in ["KIN_CONTROL_PLANE", "KIN_ROUTE_OWNER_PANEL"] {
+            let err = OwnerConfig::from_vars(&m, vars(&[(key, "node")])).unwrap_err();
+            assert!(err.contains(key), "{err}");
+        }
     }
 
     #[test]
@@ -841,11 +739,8 @@ mod tests {
             row("GET", "/api/panel/vms", "vm_cluster", "ported")
         );
         let m = manifest(&rows);
-        let owners =
-            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_INTEGRATION", "rust")])).unwrap();
-        let err = RouteOwnership::new(manifest(&rows), owners)
-            .validate()
-            .unwrap_err();
+        OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_INTEGRATION", "rust")])).unwrap();
+        let err = RouteOwnership::new(m).validate().unwrap_err();
         assert!(err.contains("group `integration` is set to rust"), "{err}");
         assert!(err.contains("not ported"), "{err}");
         assert!(
@@ -857,86 +752,26 @@ mod tests {
     }
 
     #[test]
-    fn needs_node_follows_the_owners_of_unported_routes() {
-        let rows = format!(
-            "{},{}",
-            row("GET", "/api/panel/a", "panel", "ported"),
-            row("GET", "/v1/models", "inference", "gated")
-        );
-        let ported_only = manifest(&row("GET", "/api/panel/a", "panel", "ported"));
-        assert!(!RouteOwnership::new(ported_only, OwnerConfig::default()).needs_node());
-
-        let m = manifest(&rows);
-        let rust_panel =
-            OwnerConfig::from_vars(&m, vars(&[("KIN_ROUTE_OWNER_PANEL", "rust")])).unwrap();
-        // inference defaults to rust (all dataplane platforms): Node is no longer needed for it.
-        assert!(!RouteOwnership::new(manifest(&rows), rust_panel).needs_node());
-        let all_rust = OwnerConfig::from_vars(
-            &m,
-            vars(&[
-                ("KIN_ROUTE_OWNER_PANEL", "rust"),
-                ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
-            ]),
-        )
-        .unwrap();
-        let ownership = RouteOwnership::new(manifest(&rows), all_rust);
-        ownership.validate().unwrap();
-        assert!(
-            !ownership.needs_node(),
-            "every route is rust-served, no Node child needed"
-        );
-
-        assert!(RouteOwnership::embedded_default().needs_node());
-
-        let embedded = RouteManifest::embedded();
-        let zero_node = RouteOwnership::new(
-            RouteManifest::embedded(),
-            OwnerConfig::from_vars(&embedded, vars(&[("HOME", "/x")])).unwrap(),
-        );
-        zero_node.validate().unwrap();
-        assert!(!zero_node.needs_node(), "no environment: zero-Node mode");
-        assert!(zero_node.any_control_plane_rust());
-        for (env, expect) in [
-            (vec![("KIN_CONTROL_PLANE", "node")], true),
-            (vec![("KIN_ROUTE_OWNER_BILLING_SHOP", "node")], true),
-            (vec![("KIN_RUST_DATAPLANE_PLATFORMS", "anthropic")], true),
-            (vec![("KIN_RUST_DATAPLANE_MODE", "off")], true),
-            (
-                vec![
-                    ("KIN_RUST_DATAPLANE_MODE", "off"),
-                    ("KIN_ROUTE_OWNER_INFERENCE", "rust"),
-                ],
-                false,
-            ),
-            (vec![("KIN_CONTROL_PLANE", "rust")], false),
+    fn remediation_and_mortality_routes_reach_the_panel() {
+        let o = RouteOwnership::embedded_default();
+        for (method, path) in [
+            ("POST", "/api/panel/remediation/recover"),
+            ("GET", "/api/panel/analytics/pool-mortality"),
         ] {
-            let owners = OwnerConfig::from_vars(&embedded, vars(&env)).unwrap();
-            assert_eq!(
-                RouteOwnership::new(RouteManifest::embedded(), owners).needs_node(),
-                expect,
-                "{env:?}"
+            assert!(
+                o.should_serve_control_plane_http_in_rust(method, path),
+                "{method} {path}"
             );
         }
-        let node_cp = RouteOwnership::new(
-            RouteManifest::embedded(),
-            OwnerConfig::from_vars(&embedded, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap(),
-        );
-        assert!(
-            !node_cp.any_rust_mounted(),
-            "KIN_CONTROL_PLANE=node restores the hosted-Node control plane"
-        );
     }
 
     #[test]
     fn observe_forward_counts_each_class_and_samples_unregistered_once() {
-        let o = RouteOwnership::new(
-            manifest(&format!(
-                "{},{}",
-                row("GET", "/**", "other", "todo"),
-                row("POST", "/api/panel/a", "panel", "todo")
-            )),
-            OwnerConfig::default(),
-        );
+        let o = RouteOwnership::new(manifest(&format!(
+            "{},{}",
+            row("GET", "/**", "other", "todo"),
+            row("POST", "/api/panel/a", "panel", "todo")
+        )));
         assert!(matches!(
             o.observe_forward("POST", "/api/panel/a"),
             RouteClass::Registered(_)
@@ -964,10 +799,7 @@ mod tests {
 
     #[test]
     fn unregistered_samples_are_bounded() {
-        let o = RouteOwnership::new(
-            manifest(&row("GET", "/x", "panel", "todo")),
-            OwnerConfig::default(),
-        );
+        let o = RouteOwnership::new(manifest(&row("GET", "/x", "panel", "todo")));
         for i in 0..(MAX_UNREGISTERED_SAMPLES + 20) {
             o.observe_forward("POST", &format!("/nope/{i}"));
         }

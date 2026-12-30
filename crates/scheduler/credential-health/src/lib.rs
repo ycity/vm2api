@@ -15,6 +15,8 @@ const HISTORY: usize = 3;
 pub const BAN_SUSPECT_QUARANTINE_MS: u64 = 300_000;
 pub const BAN_SUSPECT_CONFIRM_WINDOW_MS: u64 = 1_800_000;
 pub const LONG_LIVED_CAPACITY_THRESHOLD_MS: u64 = 60_000;
+pub const CONSECUTIVE_403_STRIKE_THRESHOLD: u8 = 3;
+pub const CONSECUTIVE_403_STRIKE_WINDOW_MS: u64 = 600_000;
 
 #[derive(Clone, Copy)]
 enum Effect {
@@ -93,19 +95,6 @@ struct Entry {
     strike_window_ms: u64,
 }
 
-impl Entry {
-    fn metadata_ineligible_only(&self) -> bool {
-        self.current.code == AccountIneligible
-            && self.current.source == Source::KernelHealth
-            && self
-                .history
-                .iter()
-                .rev()
-                .take_while(|ev| !matches!(effect(ev.code), Some(Effect::Clear(_))))
-                .all(|ev| ev.source == Source::KernelHealth && ev.code == AccountIneligible)
-    }
-}
-
 fn sanitize_message(raw: Option<String>) -> Option<String> {
     let raw = raw?;
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -137,17 +126,21 @@ fn strike_progress(entry: &Entry) -> Option<StrikeProgress> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthState {
+    last_test: Option<GeminiModelTest>,
     channel: Channel,
     entries: BTreeMap<(Axis, Scope), Entry>,
     operator_pause: Option<OperatorPause>,
+    auth_403_strikes: Vec<u64>,
 }
 
 impl HealthState {
     pub fn new(channel: Channel) -> Self {
         Self {
             channel,
+            last_test: None,
             entries: BTreeMap::new(),
             operator_pause: None,
+            auth_403_strikes: Vec::new(),
         }
     }
 
@@ -260,13 +253,94 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         || observation.observed_at_ms > now_ms
         || now_ms > MAX_WIRE_MS
         || observation.source == Source::Timer
+        || observation.source == Source::ModelTest && state.channel != Channel::GeminiHost
     {
         return Transition { state, events };
     }
 
     let source = observation.source;
+    let is_gemini_host_inference_signal = |code: ReasonCode| {
+        matches!(
+            code,
+            AccountBanned
+                | CredentialRevoked
+                | BanSuspected
+                | Reauth
+                | AuthRejected
+                | InferenceSucceeded
+        )
+    };
+    if state.channel == Channel::GeminiHost
+        && source != Source::ModelTest
+        && !(source == Source::Refresh
+            && observation
+                .signals
+                .iter()
+                .all(|s| matches!(s.code, Reauth | ProxyEgress | PathRestored)))
+        && !(source == Source::Inference
+            && !observation.signals.is_empty()
+            && observation
+                .signals
+                .iter()
+                .all(|s| is_gemini_host_inference_signal(s.code)))
+    {
+        return Transition { state, events };
+    }
+    if state.channel == Channel::GeminiHost
+        && source == Source::Inference
+        && observation
+            .signals
+            .iter()
+            .all(|s| s.code == InferenceSucceeded)
+    {
+        // Inference success on GeminiHost never validates an untested credential,
+        // but it does reset the consecutive non-edge 403 strike counter.
+        state.auth_403_strikes.clear();
+        return Transition { state, events };
+    }
     let observed_at_ms = observation.observed_at_ms;
+    if source == Source::ModelTest
+        && state
+            .last_test
+            .as_ref()
+            .is_some_and(|test| test.observed_at_ms > observed_at_ms)
+    {
+        return Transition { state, events };
+    }
     for signal in observation.signals {
+        // A local binding check can only clear the missing binding it retried.
+        if state.channel == Channel::GeminiHost
+            && source == Source::Refresh
+            && signal.code == PathRestored
+            && !state
+                .entries
+                .get(&(Axis::Path, Scope::Account))
+                .is_some_and(|entry| {
+                    entry.current.source == Source::Refresh
+                        && entry.current.code == ProxyEgress
+                        && entry.until_ms <= observed_at_ms
+                })
+        {
+            continue;
+        }
+        if state.channel == Channel::GeminiHost
+            && source == Source::Refresh
+            && signal.code == ProxyEgress
+        {
+            // A manual retry or a concurrent onboarding step can hit the same
+            // missing binding. Keep the original deadline and any reauth verdict.
+            if state
+                .entries
+                .get(&(Axis::Credential, Scope::Account))
+                .is_some_and(|e| e.current.code == Reauth)
+                || state
+                    .entries
+                    .get(&(Axis::Path, Scope::Account))
+                    .is_some_and(|e| e.current.code == ProxyEgress && observed_at_ms < e.until_ms)
+            {
+                continue;
+            }
+        }
         if signal.code == InferenceSucceeded && source != Source::Inference
             || signal.code == CredentialReplaced
                 && !matches!(source, Source::Refresh | Source::Inference)
@@ -303,7 +377,38 @@ pub fn apply(mut state: HealthState, observation: Observation, now_ms: u64) -> T
         }
         accept(&mut state, signal, source, observed_at_ms, &mut events);
     }
+    if source == Source::ModelTest {
+        reconcile_gemini_limit(&mut state);
+    }
     Transition { state, events }
+}
+
+// A later scoped 429 replaces the account failure's retry deadline. It cannot
+// restore the validation that preceded that failure. Also reconcile old PG rows.
+fn reconcile_gemini_limit(state: &mut HealthState) {
+    let account = (Axis::Capacity, Scope::Account);
+    let Some(failure) = state.entries.get(&account) else {
+        return;
+    };
+    if !matches!(failure.current.code, Overloaded | RateLimited) {
+        return;
+    }
+    let failed_at = failure.current.observed_at_ms;
+    if !state.entries.iter().any(|((axis, scope), e)| {
+        *axis == Axis::Capacity
+            && *scope != Scope::Account
+            && e.current.code == RateLimited
+            && e.current.observed_at_ms > failed_at
+    }) {
+        return;
+    }
+    state.entries.remove(&account);
+    let credential = (Axis::Credential, Scope::Account);
+    if state.entries.get(&credential).is_some_and(|e| {
+        e.current.code == CredentialValidated && e.current.observed_at_ms <= failed_at
+    }) {
+        state.entries.remove(&credential);
+    }
 }
 
 /// Reset state for a newly imported/replaced credential, clearing prior credential faults and capacity windows.
@@ -379,6 +484,7 @@ pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) ->
     entry.strike_timestamps_ms.clear();
     entry.strike_threshold = 0;
     entry.strike_window_ms = 0;
+    state.auth_403_strikes.clear();
     push_history(&mut entry.history, evidence);
     events.push(Accepted {
         axis: Axis::Credential,
@@ -388,8 +494,7 @@ pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) ->
     Transition { state, events }
 }
 
-/// Operator unrest clears capacity, path, recoverable faults and Gemini inference
-/// reauth locks. Other action-required and banned/revoked states need `clear_ban`.
+/// Operator unrest clears capacity, path and recoverable faults. Other action-required and banned/revoked states need `clear_ban`.
 pub fn clear_recoverable(
     mut state: HealthState,
     clear_ban: bool,
@@ -403,12 +508,13 @@ pub fn clear_recoverable(
     state
         .entries
         .retain(|(axis, _), _| *axis != Axis::Capacity && *axis != Axis::Path);
+    state.auth_403_strikes.clear();
     let key = (Axis::Credential, Scope::Account);
     if let Some(held) = state.entries.get(&key) {
         let should_clear = match held.current.code {
             AuthRejected | BanSuspected => true,
             Reauth
-                if state.channel.platform() == Platform::Gemini
+                if state.channel == Channel::GeminiNative
                     && held.current.source == Source::Inference =>
             {
                 true
@@ -478,41 +584,81 @@ fn accept(
         code: signal.code,
         observed_at_ms,
     };
-    // An older in-flight turn or a metadata refresh can finish after an
-    // explicit rejection. Only replacement or operator unrest clears it.
-    if state.channel.platform() == Platform::Gemini
+    if matches!(
+        signal.code,
+        InferenceSucceeded | CredentialValidated | CredentialReplaced
+    ) {
+        state.auth_403_strikes.clear();
+    }
+    // Consecutive non-edge 403 strike tracking (Claude + Gemini): 1..threshold-1 hits
+    // do not quarantine or clobber a valid credential; reaching threshold within the
+    // sliding window escalates to B-class `Reauth` (`NeedsUserAction`, quarantined=true).
+    if signal.code == AuthRejected
+        && let Some(threshold) = signal.strike_threshold.filter(|&t| t >= 2)
+    {
+        let window_ms = signal
+            .strike_window_ms
+            .unwrap_or(CONSECUTIVE_403_STRIKE_WINDOW_MS)
+            .max(1);
+        let min_ts = observed_at_ms.saturating_sub(window_ms);
+        state.auth_403_strikes.retain(|&ts| ts >= min_ts);
+        state.auth_403_strikes.push(observed_at_ms);
+        if state.auth_403_strikes.len() < threshold as usize {
+            return;
+        }
+        let reauth_evidence = Evidence {
+            source,
+            code: Reauth,
+            observed_at_ms,
+        };
+        let reauth_effect = Effect::Action(UserAction::Reauth);
+        if state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| !can_replace(entry, reauth_evidence, reauth_effect, false))
+        {
+            return;
+        }
+        let cleaned_message = sanitize_message(signal.message);
+        let until_ms = observed_at_ms.saturating_add(RETRY_MS).min(MAX_WIRE_MS);
+        let strikes = state.auth_403_strikes.clone();
+        let entry = state.entries.entry(key).or_insert_with(|| Entry {
+            current: reauth_evidence,
+            until_ms,
+            confirm_deadline_ms: 0,
+            history: Vec::with_capacity(HISTORY),
+            http_status: None,
+            message: None,
+            action_url: None,
+            strike_timestamps_ms: Vec::new(),
+            strike_threshold: 0,
+            strike_window_ms: 0,
+        });
+        entry.current = reauth_evidence;
+        entry.until_ms = until_ms;
+        entry.confirm_deadline_ms = 0;
+        entry.http_status = signal.http_status;
+        entry.message = cleaned_message;
+        entry.action_url = signal.action_url;
+        entry.strike_timestamps_ms = strikes;
+        entry.strike_threshold = threshold;
+        entry.strike_window_ms = window_ms;
+        push_history(&mut entry.history, reauth_evidence);
+        events.push(Accepted {
+            axis,
+            scope,
+            evidence: reauth_evidence,
+        });
+        return;
+    }
+    // An in-flight success may clear a passive latch, never an explicit rejection.
+    if state.channel == Channel::GeminiNative
         && matches!(signal.code, InferenceSucceeded | CredentialValidated)
         && state.entries.get(&key).is_some_and(|entry| {
             entry.current.code == Reauth && entry.current.source == Source::Inference
         })
     {
         return;
-    }
-    if state.channel == Channel::GeminiHost && source == Source::KernelHealth {
-        let held = state.entries.get(&key);
-        // A tier recheck can only retract an older metadata-only finding. Check
-        // history too: older releases could replace an inference fault with a
-        // later, weaker metadata observation before persisting the slot.
-        if signal.code == CredentialValidated
-            && held.is_some_and(|entry| {
-                entry.current.observed_at_ms >= observed_at_ms || !entry.metadata_ineligible_only()
-            })
-        {
-            return;
-        }
-        // Don't downgrade stronger evidence or evict it from the bounded history
-        // with repeated probes. Other metadata diagnoses can still change.
-        if signal.code == AccountIneligible
-            && held.is_some_and(|entry| {
-                let prev = entry.current;
-                !matches!(self::effect(prev.code), Some(Effect::Clear(_)))
-                    && (prev.source != Source::KernelHealth
-                        || matches!(prev.code, Reauth | VerifyAccount | BanSuspected)
-                        || (prev.code == AccountIneligible && !entry.metadata_ineligible_only()))
-            })
-        {
-            return;
-        }
     }
     if state
         .entries
@@ -523,6 +669,17 @@ fn accept(
     }
 
     let cleaned_message = sanitize_message(signal.message);
+    if source == Source::ModelTest
+        && let (Some(model), Some(http_status)) = (signal.model, signal.http_status)
+    {
+        state.last_test = Some(GeminiModelTest {
+            model,
+            http_status,
+            observed_at_ms,
+            reason: cleaned_message.clone(),
+            action_url: signal.action_url.clone(),
+        });
+    }
 
     if signal.code == CredentialReplaced {
         state
@@ -707,7 +864,7 @@ fn accept(
     // A newer report never shortens a capacity window already held for the same scope: a late or already-expired
     // report must not release a slot that an earlier report says is still limited. (A window that already ended
     // stays ended either way, because the verdict skips expired windows.)
-    if matches!(effect, Effect::Capacity) {
+    if source != Source::ModelTest && matches!(effect, Effect::Capacity) {
         if let Some(held) = state.entries.get(&key) {
             if matches!(self::effect(held.current.code), Some(Effect::Capacity)) {
                 until_ms = until_ms.max(held.until_ms);
@@ -735,6 +892,14 @@ fn accept(
     entry.strike_timestamps_ms.clear();
     entry.strike_threshold = 0;
     entry.strike_window_ms = 0;
+    if axis == Axis::Credential
+        || matches!(
+            signal.code,
+            InferenceSucceeded | CredentialValidated | CredentialReplaced
+        )
+    {
+        state.auth_403_strikes.clear();
+    }
     push_history(&mut entry.history, evidence);
     events.push(Accepted {
         axis,
@@ -765,6 +930,16 @@ pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<Persiste
         .entries
         .iter()
         .filter(|(_, entry)| {
+            if state.channel == Channel::GeminiHost {
+                return matches!(
+                    entry.current.code,
+                    AccountBanned | CredentialRevoked | Reauth
+                ) || (entry.current.source == Source::ModelTest
+                    && matches!(
+                        entry.current.code,
+                        CredentialValidated | RateLimited | Overloaded
+                    ));
+            }
             is_long_lived_entry(
                 entry.current.code,
                 entry.current.observed_at_ms,
@@ -773,6 +948,10 @@ pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<Persiste
             )
         })
         .map(|((axis, scope), entry)| PersistedHealthSlot {
+            last_test: state.last_test.clone(),
+            http_status: entry.http_status,
+            message: entry.message.clone(),
+            action_url: entry.action_url.clone(),
             channel: state.channel,
             axis: *axis,
             scope: scope.clone(),
@@ -805,7 +984,32 @@ pub fn hydrate_from_persisted(
         if eff.axis() != slot.axis {
             continue;
         }
-        if !is_long_lived_entry(slot.code, slot.observed_at_ms, slot.until_ms, now_ms) {
+        if channel == Channel::GeminiHost {
+            // Rows of an earlier build. Without them the account is simply tested again.
+            if adapters::gemini::is_retested_rejection(slot.code) {
+                continue;
+            }
+            let is_ab_credential = matches!(slot.code, AccountBanned | CredentialRevoked | Reauth);
+            if slot.source != Source::ModelTest
+                && !(slot.source == Source::Inference && is_ab_credential)
+                && !(slot.source == Source::Refresh
+                    && slot.code == Reauth
+                    && matches!(
+                        slot.message.as_deref(),
+                        Some("invalid_grant" | "host_reauth_required")
+                    ))
+            {
+                continue;
+            }
+            if let Some(test) = &slot.last_test
+                && state
+                    .last_test
+                    .as_ref()
+                    .is_none_or(|prev| prev.observed_at_ms < test.observed_at_ms)
+            {
+                state.last_test = Some(test.clone());
+            }
+        } else if !is_long_lived_entry(slot.code, slot.observed_at_ms, slot.until_ms, now_ms) {
             continue;
         }
         let scope = match (slot.axis, slot.code) {
@@ -851,15 +1055,18 @@ pub fn hydrate_from_persisted(
                     until_ms,
                     confirm_deadline_ms,
                     history,
-                    http_status: None,
-                    message: None,
-                    action_url: None,
+                    http_status: slot.http_status,
+                    message: slot.message.clone(),
+                    action_url: slot.action_url.clone(),
                     strike_timestamps_ms: Vec::new(),
                     strike_threshold: 0,
                     strike_window_ms: 0,
                 },
             );
         }
+    }
+    if channel == Channel::GeminiHost {
+        reconcile_gemini_limit(&mut state);
     }
     state
 }
@@ -914,7 +1121,9 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
                 credential = CredentialState::Banned;
                 (Severity::Terminal, Recovery::Manual)
             }
-            Effect::Capacity if until_ms <= now_ms => continue,
+            Effect::Capacity if until_ms <= now_ms && entry.current.source != Source::ModelTest => {
+                continue;
+            }
             Effect::Capacity => {
                 capacity.push(match code {
                     RateLimited => CapacityState::RateLimited {
@@ -927,7 +1136,16 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
                     },
                     _ => CapacityState::Overloaded { until_ms },
                 });
-                (Severity::Temporary, Recovery::Auto { until_ms })
+                (
+                    Severity::Temporary,
+                    if entry.current.source == Source::ModelTest {
+                        Recovery::Probe {
+                            next_probe_at_ms: until_ms,
+                        }
+                    } else {
+                        Recovery::Auto { until_ms }
+                    },
+                )
             }
             Effect::Path(fault) => {
                 path = PathState::Fault { fault };
@@ -973,9 +1191,12 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             strikes: None,
         });
     }
-    let schedulability = if findings
-        .iter()
-        .any(|finding| finding.scope == Scope::Account)
+    let initializing =
+        state.channel == Channel::GeminiHost && credential == CredentialState::Unknown;
+    let schedulability = if initializing
+        || findings
+            .iter()
+            .any(|finding| finding.scope == Scope::Account)
     {
         Schedulability::Blocked
     } else if findings.is_empty() {
@@ -998,7 +1219,80 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             | CredentialState::Revoked
             | CredentialState::Banned
     );
+    let gemini = (state.channel == Channel::GeminiHost).then(|| {
+        let cred_finding = findings
+            .iter()
+            .find(|f| f.scope == Scope::Account && f.axis == Axis::Credential);
+        let account = findings
+            .iter()
+            .find(|f| f.scope == Scope::Account && f.axis == Axis::Capacity);
+        let path = findings.iter().find(|f| f.axis == Axis::Path);
+        let initial_limit = findings
+            .iter()
+            .filter(|f| initializing && f.axis == Axis::Capacity && f.scope != Scope::Account)
+            .max_by_key(|f| f.since);
+        let (status, reason) = if quarantined {
+            match credential {
+                CredentialState::Banned => ("account_banned", Some("account_banned".to_owned())),
+                CredentialState::SuspectedBan { .. } => {
+                    ("ban_suspected", Some("ban_suspected".to_owned()))
+                }
+                CredentialState::Revoked => ("reauth_required", Some("oauth_revoked".to_owned())),
+                _ => ("reauth_required", Some("reauth_required".to_owned())),
+            }
+        } else if let Some(fault) = account.or(initial_limit) {
+            ("restricted", fault.message.clone())
+        } else if initializing && path.is_some_and(|p| p.code == ProxyEgress) {
+            ("initializing", None)
+        } else if initializing {
+            ("initializing", Some("model_test_pending".to_owned()))
+        } else {
+            ("available", None)
+        };
+        let probe_at = |f: &Finding| match f.recovery {
+            Recovery::Probe { next_probe_at_ms } => Some(next_probe_at_ms),
+            _ => None,
+        };
+        // A group cannot be retested until both the account and the path permit it.
+        // Banned, revoked and re-login accounts must not loop probes.
+        let blocked_until = account.into_iter().chain(path).filter_map(probe_at).max();
+        let next_probe_at_ms = if let CredentialState::SuspectedBan { until_ms, .. } = credential {
+            // A recovery test that failed for another reason sets a later time.
+            Some(until_ms).max(blocked_until)
+        } else if matches!(
+            credential,
+            CredentialState::Banned
+                | CredentialState::Revoked
+                | CredentialState::NeedsUserAction { .. }
+        ) {
+            None
+        } else {
+            blocked_until.or_else(|| findings.iter().filter_map(probe_at).min())
+        };
+        GeminiHealth {
+            last_test: state.last_test.clone(),
+            status,
+            initial_group_limit: account.is_none() && path.is_none() && initial_limit.is_some(),
+            reason,
+            next_probe_at_ms,
+            action_url: cred_finding
+                .or(account)
+                .or(initial_limit)
+                .and_then(|f| f.action_url.clone()),
+            runtime_fault: path.map(|f| {
+                f.message
+                    .clone()
+                    .unwrap_or_else(|| "transport_error".into())
+            }),
+            groups: findings
+                .iter()
+                .filter(|f| f.scope != Scope::Account)
+                .cloned()
+                .collect(),
+        }
+    });
     Verdict {
+        gemini,
         credential,
         quarantined,
         capacity,

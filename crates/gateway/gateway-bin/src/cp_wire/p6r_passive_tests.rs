@@ -220,9 +220,10 @@ async fn feed_publishes_changed_windows_once_and_skips_unchanged_ones() {
 fn pg_round_trip(row: &Map<String, Value>) -> Map<String, Value> {
     let extra: Value = serde_json::from_str(&vm2_store::repos::accounts::build_extra(row)).unwrap();
     let mut rec = serde_json::to_value(vm2_store::repos::accounts::AccountRecord {
-        account_id: "acct".into(),
-        vm_id: Some("vm-a".into()),
+        account_id: row["account_id"].as_str().unwrap().into(),
+        vm_id: row["vm_id"].as_str().map(str::to_owned),
         email: None,
+        org_uuid: extra["org_uuid"].as_str().map(str::to_owned),
         name: None,
         platform: "claude".into(),
         kind: "oauth".into(),
@@ -327,6 +328,232 @@ fn engine_with_node(account: &str) -> SchedulerEngine {
 }
 
 #[test]
+fn claude_legacy_windows_only_fill_a_missing_compatible_organization() {
+    use vm2_panel::handlers::slots::view::{AccountIndex, find_account};
+    use vm2_schedcfg::claude::{find_account_for_vm, resolve_account_session_key};
+
+    let mut vm = json!({"id":"vm-a", "account_uuid":"acct"});
+    assert_eq!(resolve_account_session_key(&vm), "acct");
+    vm["org_uuid"] = json!("team");
+    let key = resolve_account_session_key(&vm);
+    let engine = engine_with_node(&key);
+    let now = engine.now_ms() as i64;
+    let mut old = acct::new_row("acct", Some("vm-a"), None, 2.0, 0.0);
+    old["unified"]["headers"] = json!({"5h":{"utilization":1,"reset":iso(now + HOUR)}});
+    for (org, ok) in [(None, true), (Some("team"), true), (Some("pro"), false)] {
+        old.insert("org_uuid".into(), json!(org));
+        let rows = [Value::Object(pg_round_trip(&old))];
+        let index = AccountIndex::new(&rows);
+        assert_eq!(index.find(&rows, &vm).is_some(), ok);
+        assert_eq!(find_account(&rows, &vm).is_some(), ok);
+        assert_eq!(find_account_for_vm(&vm, &rows).is_some(), ok);
+        let n = seed_scheduler_from_accounts(&engine, [pg_round_trip(&old)], now as f64);
+        assert_eq!(n, usize::from(ok));
+    }
+}
+
+/// Account rows in memory; the configured defaults are 2 concurrent requests and 30 RPM.
+struct MemRows {
+    rows: Mutex<HashMap<String, Map<String, Value>>>,
+    slots: Vec<Value>,
+}
+
+impl MemRows {
+    fn new(old: &Map<String, Value>, slots: Vec<Value>) -> Self {
+        Self {
+            rows: Mutex::new(HashMap::from([("acct".to_owned(), old.clone())])),
+            slots,
+        }
+    }
+}
+
+impl acct::AccountRows for MemRows {
+    fn get(&self, id: &str) -> Option<Map<String, Value>> {
+        self.rows.lock().get(id).cloned()
+    }
+    fn list(&self) -> Vec<Map<String, Value>> {
+        self.rows.lock().values().cloned().collect()
+    }
+    fn save(&self, acc: Map<String, Value>) {
+        let id = acc["account_id"].as_str().unwrap().to_owned();
+        self.rows.lock().insert(id, acc);
+    }
+    fn defaults(&self) -> (f64, f64) {
+        (2.0, 30.0)
+    }
+    fn slot(&self, vm_id: &str) -> Option<Value> {
+        self.slots.iter().find(|vm| vm["id"] == vm_id).cloned()
+    }
+}
+
+/// The pre-upgrade row of a Max slot: plan RPM, pinned concurrency and a used 5h window.
+fn legacy_max_row() -> Map<String, Value> {
+    let mut old = acct::new_row("acct", Some("vm-a"), None, 2.0, 120.0);
+    acct::set_max_concurrency(&mut old, 9.0, true);
+    old["unified"]["headers"] = json!({"5h":{"utilization":0.5}});
+    old
+}
+
+fn limits_of(row: &Map<String, Value>) -> [Value; 4] {
+    [
+        "max_rpm",
+        "rpm_override",
+        "max_concurrency",
+        "concurrency_override",
+    ]
+    .map(|k| row[k].clone())
+}
+
+#[test]
+fn claude_org_row_keeps_the_limits_of_its_pre_upgrade_row() {
+    use acct::AccountRows as _;
+    let key = "claude:acct:team";
+    let slot = json!({"id":"vm-a","claude":{"account_uuid":"acct","org_uuid":"team"},
+        "policy":{"maxRpm":120,"rpmOverride":false,"maxConcurrency":2,"concurrencyOverride":false}});
+    for slots in [vec![], vec![slot]] {
+        let rows = MemRows::new(&legacy_max_row(), slots);
+        let row = acct::ensure(&rows, key, Some("vm-a"), None);
+        assert_eq!(limits_of(&row), [120, 0, 9, 1].map(|n| json!(n)));
+    }
+
+    // The first write after the upgrade may be a single limit.
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_concurrency_of(&rows, key, Some("vm-a"), 4.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [120, 0, 4, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+
+    let rows = MemRows::new(&legacy_max_row(), vec![]);
+    acct::set_max_rpm_of(&rows, key, Some("vm-a"), 80.0, true);
+    let row = rows.get(key).unwrap();
+    assert_eq!(limits_of(&row), [80, 1, 9, 1].map(|n| json!(n)));
+    assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0.5);
+}
+
+#[test]
+fn claude_org_row_never_takes_the_limits_of_another_organization() {
+    let mut slot = json!({"id":"vm-b","claude":{"account_uuid":"acct","org_uuid":"pro"},
+        "policy":{"maxRpm":60,"rpmOverride":false,"maxConcurrency":3,"concurrencyOverride":true}});
+    let mut tagged = legacy_max_row();
+    tagged.insert("org_uuid".into(), json!("team"));
+    tagged.insert("vm_id".into(), json!("vm-b"));
+    // Untagged but bound to the other slot, then tagged with the other organization.
+    for old in [legacy_max_row(), tagged] {
+        let rows = MemRows::new(&old, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [60, 0, 3, 1].map(|n| json!(n)));
+        assert!(row["unified"].get("headers").is_none());
+        // A late write for an organization the slot has left takes neither.
+        let row = acct::ensure(&rows, "claude:acct:left", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [30, 0, 2, 0].map(|n| json!(n)));
+    }
+    // Both slots wrote the shared row and this one was bound last: the RPM is the other plan's.
+    let mut shared = legacy_max_row();
+    shared.insert("vm_id".into(), json!("vm-b"));
+    for rpm in [60, 0] {
+        slot["policy"]["maxRpm"] = json!(rpm);
+        let rows = MemRows::new(&shared, vec![slot.clone()]);
+        let row = acct::ensure(&rows, "claude:acct:pro", Some("vm-b"), None);
+        assert_eq!(limits_of(&row), [rpm, 0, 3, 1].map(|n| json!(n)));
+    }
+}
+
+#[test]
+fn claude_org_headers_panel_restart_and_session_limits_are_independent() {
+    use scheduler_core::daily_gate::{DailySessionLedger, SessionGateLimits};
+    use vm2_panel::handlers::slots::{ListInputs, view::enrich_vm};
+    use vm2_schedcfg::claude::resolve_account_session_key;
+
+    let slot = |id: &str, org: &str| {
+        json!({"id":id,"platform":"anthropic","status":"running","has_token":true,
+            "has_refresh":true,"schedulable":true,"account_uuid":"acct","org_uuid":org})
+    };
+    let team = slot("vm-a", "team");
+    let pro = slot("vm-b", "pro");
+    let a = resolve_account_session_key(&team);
+    let b = resolve_account_session_key(&pro);
+    let mut config = engine_with_node(&a).config_snapshot().raw.clone();
+    let mut second = config.nodes[0].clone();
+    second.node_key = "claude_vm:vm-b".into();
+    second.node_id = "vm-b".into();
+    second.account_session_key = Some(b.clone().into());
+    config.nodes.push(second);
+    let engine = SchedulerEngine::new(Default::default());
+    engine.bootstrap(scheduler_proto::BootstrapRequest {
+        controller_epoch: "ep-5309".into(),
+        role: scheduler_proto::Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config,
+        ..Default::default()
+    });
+    let now = engine.now_ms() as i64;
+    let book = AccountQuotaBook::new(None);
+    for (id, key, used, hours) in [("vm-a", &a, 1.0, 2), ("vm-b", &b, 0.2, 4)] {
+        book.load(acct::new_row(key, Some(id), None, 2.0, 0.0));
+        let mut ev = event(now);
+        ev.vm_id = id.into();
+        ev.account_id = key.as_str().into();
+        ev.five_hour = Some(win(Some(used), Some(now + hours * HOUR), None));
+        ev.seven_day = Some(win(Some(used), Some(now + hours * 24 * HOUR), None));
+        ev.seven_day_oi = None;
+        book.ingest_passive_headers(&ev, now as f64).unwrap();
+    }
+    let rows: Vec<_> = book.accounts().iter().map(pg_round_trip).collect();
+    let inputs = ListInputs {
+        account_snapshot: Some(json!({"accounts":rows})),
+        ..Default::default()
+    };
+    let full = enrich_vm(&team, &inputs, "admin", now as f64);
+    let free = enrich_vm(&pro, &inputs, "admin", now as f64);
+    assert_eq!(full["availability"]["accept"], false);
+    assert_eq!(free["availability"]["accept"], true);
+    assert_eq!(free["utilization_5h"], 0.2);
+    assert_eq!(free["utilization_7d"], 0.2);
+    assert_ne!(full["quota_observations"], free["quota_observations"]);
+    assert_ne!(full["reset_7d"], free["reset_7d"]);
+    let accounts = inputs.account_snapshot.as_ref().unwrap()["accounts"]
+        .as_array()
+        .unwrap();
+    let windows = vm2_panel::handlers::slots::billing::account_windows_for_billing(
+        accounts,
+        &[team, pro],
+        now as f64,
+    );
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0]["account_id"], "acct");
+    assert_eq!(windows[0]["reset_7d"], full["reset_7d"]);
+    assert_eq!(windows[1]["reset_7d"], free["reset_7d"]);
+    let legacy = acct::new_row("acct", Some("vm-a"), None, 2.0, 0.0);
+    let persisted = std::iter::once(legacy).chain(rows);
+    assert_eq!(
+        seed_scheduler_from_accounts(&engine, persisted, now as f64),
+        2
+    );
+    for node in engine.live_snapshot().nodes {
+        assert_eq!(node.restricted, node.node_key == "claude_vm:vm-a");
+    }
+    let ledger = DailySessionLedger::new();
+    let snapshot = engine.config_snapshot();
+    let keys: Vec<_> = snapshot
+        .raw
+        .nodes
+        .iter()
+        .map(DailySessionLedger::account_key)
+        .collect();
+    let now = now as u64;
+    ledger.commit(&keys[0], &"lease".into(), &"sid".into(), "UTC", now);
+    for (key, used) in [(&keys[0], 1), (&keys[1], 0)] {
+        assert_eq!(ledger.usage_counts(key, 0, "UTC", now), (used, 0));
+        assert_eq!(ledger.hourly_used(key, now), used);
+        for (daily, hourly) in [(1, 0), (0, 1)] {
+            let limits = SessionGateLimits { daily, hourly };
+            let open = ledger.is_available_gated(key, limits, 0, Some("next"), false, "UTC", now);
+            assert_eq!(open, used == 0);
+        }
+    }
+}
+
+#[test]
 fn restart_seed_restores_the_scheduler_gate_without_entering_the_passive_sample_cache() {
     let engine = engine_with_node("acct");
     let now = engine.now_ms() as i64;
@@ -383,7 +610,7 @@ fn engine_with_node_clock_and_quota(
                 provider: scheduler_proto::Provider::Anthropic,
                 protocol: None,
                 owner_id: None,
-                plan_tier: None,
+                plan_tier: Some(CompactString::const_new("max")),
                 weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
                 weight_tier: 8,
                 auto_weight_tier: None,
@@ -722,6 +949,103 @@ fn precise_snapshot_wins_over_the_lossy_engine_sample_of_the_same_response() {
         .unwrap();
     assert_eq!(row["unified"]["headers"]["7d"]["utilization"], json!(0.42));
     assert_eq!(row["unified"]["headers"]["7d"]["status"], "allowed_warning");
+}
+
+#[test]
+fn late_official_result_does_not_revert_a_newer_probe() {
+    let book = book_with_row();
+    let deliver = |at, five| {
+        book.ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, five, 0.3),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    let latest = deliver(NOW + 5000, 0.66);
+    let saved = deliver(NOW, 0.10);
+    assert_eq!(saved["unified"]["last_probe"], latest["last_probe"]);
+    assert_eq!(
+        saved["unified"]["official"]["5h"]["utilization"],
+        json!(0.66)
+    );
+    let limited = |at| {
+        book.ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status": 429, "probed_at": iso(at)}),
+            &Default::default(),
+            (NOW + 6000) as f64,
+        )
+        .unwrap()
+        .0
+    };
+    assert!(limited(NOW)["unified"]["usage_rate_limited_until"].is_null());
+    let paused = limited(NOW + 6000);
+    let cached = deliver(NOW + 5000, 0.66);
+    assert_eq!(cached["last_probe"], paused["last_probe"]);
+    assert_eq!(
+        cached["unified"]["usage_rate_limited_until"],
+        paused["unified"]["usage_rate_limited_until"]
+    );
+}
+
+#[test]
+fn stale_account_edit_keeps_probe_and_check_clocks_independent() {
+    let book = book_with_row();
+    let mut edit = book.account("acct").unwrap();
+    let at = NOW + 5000;
+    let (mut probed, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &probe_doc(at, 0.66, 0.3),
+            &Default::default(),
+            at as f64,
+        )
+        .unwrap();
+    probed["unified"]["last_probe_check"] = json!({"at":iso(at), "ok":true});
+    book.load(probed.clone());
+    let saved = book.load(edit.clone());
+    assert_eq!(saved["last_probe"], probed["last_probe"]);
+    assert_eq!(
+        saved["unified"]["last_probe_check"],
+        probed["unified"]["last_probe_check"]
+    );
+
+    // A later check can use passive headers without doing a new official probe.
+    edit["unified"]["last_probe_check"] = json!({"at":iso(at + 500), "via":"passive-headers"});
+    let saved = book.load(edit);
+    assert_eq!(
+        saved["unified"]["last_probe_check"]["via"],
+        "passive-headers"
+    );
+    assert_eq!(saved["unified"]["last_probe"], probed["last_probe"]);
+    assert_eq!(saved["unified"]["usage_probe_attempted_at"], iso(at));
+    assert_eq!(
+        quota_of(&saved, at + 1000)["last_probe"],
+        probed["last_probe"]
+    );
+
+    // /usage 429 advances attempted_at but keeps the last good sample's at.
+    let (limited, _) = book
+        .ingest_oauth_usage(
+            "acct",
+            &json!({"usage_status":429,"probed_at":iso(at + 2000)}),
+            &Default::default(),
+            (at + 2000) as f64,
+        )
+        .unwrap();
+    let mut kept = book.load(saved);
+    assert_eq!(kept["unified"]["last_probe"], limited["last_probe"]);
+    assert_eq!(
+        kept["unified"]["usage_rate_limited_until"],
+        limited["unified"]["usage_rate_limited_until"]
+    );
+    assert_eq!(acct::clear_usage_flags(&mut kept), Some((true, false)));
+    let cleared = book.load(kept);
+    assert_eq!(cleared["unified"]["last_probe"]["rate_limited"], false);
+    assert!(cleared["unified"]["usage_rate_limited_until"].is_null());
 }
 
 #[test]

@@ -36,7 +36,7 @@ H1 尚不支持撤回绑定。删除已绑定槽后，控制面保留已确认�
 
 本机 `CRAGU1` 通用授权也通过同一个受管理的投影发布，只传入已验证的通用许可，不生成设备绑定或消耗宿主订阅额度，保留原有离线授权语义。已使用受管理投影的本机槽可在 U1 与 S1 间切换，仍须通过目标发行包和对应授权检查。
 
-启动、重启和授权推理前会核对并同步副本。主动变更订阅前先关闭并发发布并阻断已有 guest 副本；同步按槽串行执行，以 `sync-pending` 阻断中间状态，文件原子替换完成后才开放。撤回、过期、身份不符和同步失败时不放行新的推理请求。Authority 已提交而 guest 同步失败时会明确报错，不伪造回滚；修复 guest 连接后可再次启动或重试授权请求。H2 的停机动作本身不释放名额；删除需确认运行实例已销毁，按需回收需核实目标确已停止且没有正在启动或安装的操作。
+启动、重启和授权推理前会核对并同步副本。主动变更订阅前先关闭并发发布并阻断已有 guest 副本；同步按槽串行执行，以 `sync-pending` 阻断中间状态，文件原子替换完成后才开放。撤回、过期、身份不符和同步失败时不放行新的推理请求。Authority 已提交而 guest 同步失败时会明确报错，不伪造回滚；修复 guest 连接后可再次启动或重试授权请求。H2 槽停机后，核实目标确已停止且没有正在启动或安装的操作，即释放名额；删除需确认运行实例已销毁。
 
 本机 S1 订阅授权要求记录中的 `fingerprint.guest_machine_id`、持久 `machine-id` 文件和 guest 的 `/etc/machine-id` 一致，使用 32 位小写十六进制且不为全零。发现旧槽身份记录不一致时会拒绝授权，不自动改写机器身份。guest 需要 Python 3、tmpfs 和 root guest 执行通道；正常槽用户仍不获得 root 权限。就绪检查在 guest 内执行实际 bootstrap 的 `--license-capabilities`，并验证只读许可挂载及订阅机器身份。
 
@@ -48,9 +48,9 @@ H1 尚不支持撤回绑定。删除已绑定槽后，控制面保留已确认�
 
 ## Guest 启动脚本升级（`kin-guest-setup`）
 
-KVM 来宾的 9p 挂载、`kincli` 用户与 payload 软链由 `kin-guest-setup.service` 在**每次来宾启动**时执行。cidata seed 在 **kin-kvm runner 容器每次启动**时由 `kin-kvm-entry` 的 `write_seed()` 生成：把镜像内 `/opt/kin-kvm/guest/`（`docker/kin-kvm/Dockerfile` 的 `COPY guest/`）打进 `seed.iso`。只升级 Node 控制面**不会**替换已存在槽位的 runner 容器，容器内仍是旧镜像里的 guest 脚本。
+KVM 来宾的 9p 挂载、`kincli` 用户与 payload 软链由 `kin-guest-setup.service` 在**每次来宾启动**时执行。cidata seed 在 **kin-kvm runner 容器每次启动**时由 `kin-kvm-entry` 的 `write_seed()` 生成：把镜像内 `/opt/kin-kvm/guest/`（`docker/kin-kvm/Dockerfile` 的 `COPY guest/`）打进 `seed.iso`。只升级控制面**不会**替换已存在槽位的 runner 容器，容器内仍是旧镜像里的 guest 脚本。
 
-面板 **停槽 / 起槽**（`POST /vms/:id/stop`、`/start`）与 **恢复服务**（`slot-recovery.mjs`：`stopSlot` → `docker stop`，再 `powerOnSlot` → `docker start`）**不会**重建 runner：`vm-runtime.mjs` 的 `shouldReplaceSlotContainer` 对已停止容器仅当 `recreate: true`、镜像名不等或网络/运行时变更等条件满足时才 `docker rm`；对已存在容器比较的是 `Config.Image` 与目录中的期望标签（如 `ghcr.io/dofastted/kin-kvm-ubuntu:24.04`），同一标签下 **pull 新 digest 不会触发替换**。`ensureSlotImage`（`docker pull`）仅在**新建** runner 容器路径调用，普通 `docker start` 不会拉取镜像。
+面板 **停槽 / 起槽**（`POST /vms/:id/stop`、`/start`）与 **恢复服务**（先 `docker stop`，再 `docker start`）**不会**重建 runner：`vm2-slot/src/recreate.rs` 对已停止容器仅当 `recreate: true`、镜像名不等或网络/运行时变更等条件满足时才 `docker rm`；对已存在容器比较的是 `Config.Image` 与目录中的期望标签（如 `ghcr.io/dofastted/kin-kvm-ubuntu:24.04`），同一标签下 **pull 新 digest 不会触发替换**。`ensureSlotImage`（`docker pull`）仅在**新建** runner 容器路径调用，普通 `docker start` 不会拉取镜像。
 
 要让 seed 携带新 `kin-guest-setup`：**先**使槽位 runner 跑在新 kin-kvm 镜像上（`.github/workflows/guest-images.yml` 在 push `main` 且改动 `docker/kin-kvm/**` 时构建，或由 workflow_dispatch 触发；`release.yml` 不构建该镜像）。宿主 `docker pull` 对应 `kin-kvm-*` 标签后，须 **重建 runner 容器**（`docker rm` 后由控制面重新创建）。仓库内会带 `recreate: true` 的路径包括：`POST /api/panel/vms/:id/reset`（会销毁容器并按模式重建，默认还会清空家目录，一般不用于仅换 runner）、`/wrap-cli/sync` 的 `mode: "traits"` 重建、以及 `reloadSlotWorker` 在判定 `slotWorkerNeedsRecreate` 时触发的替换。若面板无合适入口，可按 [DEPLOY.md](DEPLOY.md) 的 KVM 说明维护窗口操作：**停槽 → `docker pull` → `docker rm -f` 该槽 runner 容器（`vms/<id>/run` 与 `vms/<id>/kvm` 磁盘绑定保留）→ 再起槽**，新建容器路径会 `ensureSlotImage` 并打包当前镜像内的 guest 文件。
 

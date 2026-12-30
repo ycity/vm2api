@@ -696,7 +696,19 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         has_refresh_presence(c)
     };
-    let global_openai = normalize_openai_quota_policy(path(routing, &["codex", "quota"]));
+    // ChatGPT sign-in metadata: onboarded but not a Codex credential, so `has_token` stays false.
+    let siwc = match at(cx, "siwc") {
+        Some(s @ Value::Object(_)) if is_codex => s.clone(),
+        _ => Value::Null,
+    };
+    let limits = vm2_core::routing::capacity::Capacity::resolve(
+        routing.unwrap_or(&Value::Null),
+        vm,
+        None,
+        is_codex,
+    );
+    let mut global_openai = normalize_openai_quota_policy(path(routing, &["codex", "quota"]));
+    global_openai["max_concurrency"] = limits.defaults["max_concurrency"].clone();
     let openai_eff = if is_codex {
         Some(effective_openai_policy(vm, Some(&global_openai)))
     } else {
@@ -846,6 +858,9 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     if truthy(vm.get("shm_profile")) {
         o.set("shm_profile", vm["shm_profile"].clone());
     }
+    if siwc.is_object() {
+        o.set("siwc", siwc.clone());
+    }
     if let Some(b @ Value::Bool(_)) = vm.get("native_multisession") {
         o.set("native_multisession", b.clone());
     }
@@ -866,7 +881,11 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "email",
             if is_codex {
-                or_null(&[at(cx, "email"), vm.get("email")])
+                or_null(&[
+                    at(cx, "email"),
+                    vm.get("email"),
+                    path(cx, &["siwc", "email"]),
+                ])
             } else {
                 or_null(&[at(c, "email"), vm.get("email")])
             },
@@ -932,7 +951,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "credential_mode",
             if is_codex {
-                json!("oauth")
+                json!(if siwc.is_object() { "siwc" } else { "oauth" })
             } else {
                 or(&[at(c, "mode")])
                     .filter(|v| truthy(Some(v)))
@@ -1066,31 +1085,23 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         )
         .set(
             "max_primary_sessions",
-            if is_codex {
-                Value::Null
-            } else {
-                coalesce(&[at(policy, "maxPrimarySessions")])
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            },
+            at(policy, "maxPrimarySessions")
+                .cloned()
+                .unwrap_or(Value::Null),
         )
         .set(
             "max_primary_sessions_override",
-            !is_codex && at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
+            at(policy, "maxPrimarySessionsOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "max_subagents_per_session",
-            if is_codex {
-                Value::Null
-            } else {
-                coalesce(&[at(policy, "maxSubagentsPerSession")])
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            },
+            at(policy, "maxSubagentsPerSession")
+                .cloned()
+                .unwrap_or(Value::Null),
         )
         .set(
             "max_subagents_per_session_override",
-            !is_codex && at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
+            at(policy, "maxSubagentsPerSessionOverride") == Some(&Value::Bool(true)),
         )
         .set(
             "scheduling_inherited",
@@ -1122,6 +1133,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         .set(
             "schedule_level_manual",
             manual_schedule_level_of(Some(vm))
+                .filter(|_| !is_codex)
                 .map(num)
                 .unwrap_or(Value::Null),
         )
@@ -1338,7 +1350,23 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
             }
         },
     );
-    o.build()
+    let mut out = o.build();
+    limits.project(&mut out, is_codex);
+    if is_codex {
+        let routing = routing.unwrap_or(&Value::Null);
+        let warm = vm2_schedcfg::codex::account_warm(
+            routing,
+            vm,
+            &limits,
+            gateway_proto::codex_upstream_transport_is_http(routing),
+        );
+        out["scheduling_inherited"]["ws_warm_target"] = json!(warm.plan);
+        out["ws_warm_target"] = json!(warm.own.unwrap_or(warm.plan));
+        out["ws_warm_target_override"] = json!(warm.own.is_some());
+        out["ws_warm_effective"] = json!(warm.effective);
+        out["ws_warm_reasons"] = json!(warm.reasons);
+    }
+    out
 }
 
 /// `runtimeKind(vm)`.

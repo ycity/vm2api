@@ -32,13 +32,46 @@ pub const MAX_VMS_PER_PROXY: f64 = 5.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 
+/// Slot platform reported in bind error details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindPlatform {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+/// Parse `proxies.retired_for` from a `JsValue` (JSON string, array, or single object).
+pub fn parse_retired_for_js(value: Option<&JsValue>) -> Option<Vec<JsValue>> {
+    let v = value?;
+    let parsed = match v {
+        JsValue::Null => return None,
+        JsValue::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            jsjson::parse(t).ok()?
+        }
+        JsValue::Array(_) | JsValue::Object(_) => v.clone(),
+        _ => return None,
+    };
+    let list: Vec<JsValue> = match parsed {
+        JsValue::Array(arr) => arr
+            .into_iter()
+            .filter(|e| matches!(e, JsValue::Object(_)))
+            .collect(),
+        JsValue::Object(_) => vec![parsed],
+        _ => Vec::new(),
+    };
+    if list.is_empty() { None } else { Some(list) }
+}
+
 /// `clampBindLimit(value, fallback)`.
 pub fn clamp_bind_limit(value: &JsValue, fallback: f64) -> f64 {
     let n = match value {
         JsValue::Number(n) => *n,
         JsValue::String(s) => jsjson::js_string_to_number(s),
         JsValue::Bool(b) => f64::from(u8::from(*b)),
-        JsValue::Null => 0.0,
         _ => f64::NAN,
     };
     if !n.is_finite() || n.fract() != 0.0 {
@@ -152,6 +185,8 @@ pub enum BindError {
 pub struct PoolConfig {
     pub bind_limit: JsValue,
     pub ipv6_enabled: bool,
+    /// Rows kept for degraded accounts (`degraded_pool_ids`): never auto-allocated.
+    pub degraded_pool_ids: Vec<String>,
 }
 
 /// In-memory proxy rows with Node's binding semantics. Rows are kept as JSON
@@ -159,7 +194,14 @@ pub struct PoolConfig {
 /// `vmNodeOf(vmId)`: the cluster node a slot runs on.
 pub type VmNodeOf = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+pub trait ProxyEligibility: Send + Sync {
+    fn reserved(&self, _proxy: &JsObject, _owner: Option<&str>) -> bool {
+        false
+    }
+}
+
 pub struct ProxyPool {
+    pub eligibility: Option<std::sync::Arc<dyn ProxyEligibility>>,
     pub rows: Vec<JsObject>,
     pub config: PoolConfig,
     /// `vmNodeOf(vmId)` — the cluster node a slot runs on.
@@ -188,6 +230,7 @@ fn owner_of(row: &JsObject) -> Option<String> {
 impl ProxyPool {
     pub fn new(rows: Vec<JsObject>, config: PoolConfig) -> Self {
         Self {
+            eligibility: None,
             rows,
             config,
             vm_node_of: Box::new(|_| None),
@@ -200,6 +243,14 @@ impl ProxyPool {
 
     pub fn bind_limit(&self) -> f64 {
         clamp_bind_limit(&self.config.bind_limit, MAX_VMS_PER_PROXY)
+    }
+
+    fn check_bind_capacity(&self, own: &[String]) -> Result<(), BindError> {
+        let max = self.bind_limit() as u32;
+        if own.len() >= max as usize {
+            return Err(BindError::BindLimit { max });
+        }
+        Ok(())
     }
 
     fn blocked(&self, row: &JsObject) -> Option<&'static str> {
@@ -309,27 +360,28 @@ impl ProxyPool {
         }
         let own = bound_vm_ids_of(p);
         if !force && !own.contains(&vm) {
-            let limit = self.bind_limit();
-            if own.len() as f64 >= limit {
-                return Err(BindError::BindLimit { max: limit as u32 });
-            }
+            self.check_bind_capacity(&own)?;
         }
+        self.commit_bind(idx, &vm, own);
+        Ok(self.rows[idx].clone())
+    }
+
+    fn commit_bind(&mut self, idx: usize, vm: &str, own: Vec<String>) {
         for (i, x) in self.rows.iter_mut().enumerate() {
             if i == idx {
                 continue;
             }
             let ids = bound_vm_ids_of(x);
-            if ids.contains(&vm) {
-                let next: Vec<String> = ids.into_iter().filter(|id| *id != vm).collect();
+            if ids.iter().any(|id| id == vm) {
+                let next: Vec<String> = ids.into_iter().filter(|id| id != vm).collect();
                 set_bound_vm_ids(x, &next);
             }
         }
-        if !own.contains(&vm) {
+        if !own.iter().any(|id| id == vm) {
             let mut next = own;
-            next.push(vm);
+            next.push(vm.to_string());
             set_bound_vm_ids(&mut self.rows[idx], &next);
         }
-        Ok(self.rows[idx].clone())
     }
 
     /// `unbind(proxyId, vmId)`; `None` vm = clear the row.
@@ -366,6 +418,50 @@ impl ProxyPool {
         }
     }
 
+    /// Whether auto-allocation may use this row for a new slot of `owner`, seats aside.
+    fn allocatable(&self, p: &JsObject, owner: Option<&str>, local_target: &str) -> bool {
+        if self
+            .eligibility
+            .as_ref()
+            .is_some_and(|e| e.reserved(p, owner))
+        {
+            return false;
+        }
+        if self
+            .config
+            .degraded_pool_ids
+            .contains(&str_or_empty(p.get("id")))
+        {
+            return false;
+        }
+        if is_local_egress_proxy(Some(&row_value(p))) && str_or_empty(p.get("id")) != local_target {
+            return false;
+        }
+        let st = status(p);
+        if !enabled(p) || st == "dead" || st == "fail" {
+            return false;
+        }
+        self.blocked(p).is_none()
+    }
+
+    /// Free slots on a picked row or across all rows eligible for automatic allocation.
+    pub fn open_seats(&self, proxy_id: Option<&str>) -> usize {
+        let limit = self.bind_limit() as usize;
+        let free = |p: &JsObject| limit.saturating_sub(bound_vm_ids_of(p).len());
+        match proxy_id {
+            Some(id) => self
+                .row(id)
+                .filter(|p| enabled(p) && status(p) != "dead" && self.blocked(p).is_none())
+                .map_or(0, free),
+            None => self
+                .rows
+                .iter()
+                .filter(|p| owner_of(p).is_none() && self.allocatable(p, None, LOCAL_EGRESS_ID))
+                .map(free)
+                .sum(),
+        }
+    }
+
     /// `allocateForVm(vmId, { ownerUserId, allowPlatformFallback })` — healthy row with room,
     /// same owner first (platform rows as fallback when allowed), `ok` before `unknown`,
     /// then fewest bound slots; stable order otherwise.
@@ -375,9 +471,42 @@ impl ProxyPool {
         owner_user_id: Option<&str>,
         allow_platform_fallback: bool,
     ) -> Option<JsObject> {
+        let empty = std::collections::HashSet::new();
+        self.allocate_for_vm_with_filter(
+            vm_id,
+            owner_user_id,
+            allow_platform_fallback,
+            &empty,
+            false,
+        )
+    }
+
+    /// Like `allocate_for_vm`, additionally rejecting any exit whose IPv4 `/24` is in
+    /// `forbidden_subnets` and (when `forbid_datacenter` is true) any high-risk datacenter ISP.
+    pub fn allocate_for_vm_with_filter(
+        &mut self,
+        vm_id: &str,
+        owner_user_id: Option<&str>,
+        allow_platform_fallback: bool,
+        forbidden_subnets: &std::collections::HashSet<String>,
+        forbid_datacenter: bool,
+    ) -> Option<JsObject> {
         if vm_id.is_empty() {
             return None;
         }
+        let owner = owner_user_id
+            .map(jsjson::js_trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string);
+        let owner_compatible = |row: &JsObject| -> bool {
+            let row_owner = owner_of(row);
+            match (row_owner.as_deref(), owner.as_deref()) {
+                (Some(po), Some(vo)) => po == vo,
+                (Some(_), None) => false,
+                (None, Some(_)) => allow_platform_fallback,
+                (None, None) => true,
+            }
+        };
         if self
             .rows
             .iter()
@@ -386,35 +515,55 @@ impl ProxyPool {
             return None;
         }
         if let Some(existing) = self.rows.iter().find(|p| {
-            enabled(p) && self.blocked(p).is_none() && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
+            enabled(p)
+                && self.blocked(p).is_none()
+                && owner_compatible(p)
+                && bound_vm_ids_of(p).iter().any(|v| v == vm_id)
         }) {
             return Some(existing.clone());
         }
-        let limit = self.bind_limit();
-        let owner = owner_user_id
-            .map(jsjson::js_trim)
-            .filter(|o| !o.is_empty())
-            .map(str::to_string);
         let node = self.node_of(vm_id);
         let local_target = local_egress_id_for_node(node.as_deref().unwrap_or(""));
         if local_target != LOCAL_EGRESS_ID && self.row_index(LOCAL_EGRESS_ID).is_some() {
             let n = local_egress_node_id(&local_target);
             self.ensure_local_for_node(n.as_deref());
         }
+        let isp_tier = |p: &JsObject| {
+            crate::proxy_risk::classify_proxy_isp_tier(
+                p.get("geo_isp").and_then(JsValue::as_str),
+                p.get("geo_asn")
+                    .or_else(|| p.get("asn"))
+                    .and_then(JsValue::as_str),
+                p.get("label").and_then(JsValue::as_str),
+                p.get("host").and_then(JsValue::as_str),
+            )
+            .0
+        };
+        let row_subnet = |p: &JsObject| {
+            p.get("geo_ip")
+                .and_then(JsValue::as_str)
+                .and_then(crate::proxy_risk::ipv4_slash24)
+                .or_else(|| {
+                    p.get("host")
+                        .and_then(JsValue::as_str)
+                        .and_then(crate::proxy_risk::ipv4_slash24)
+                })
+        };
         let eligible = |p: &JsObject| {
-            if is_local_egress_proxy(Some(&row_value(p)))
-                && str_or_empty(p.get("id")) != local_target
+            if forbid_datacenter
+                && isp_tier(p) == crate::proxy_risk::ProxyIspTier::DatacenterHighRisk
             {
                 return false;
             }
-            let st = status(p);
-            if !enabled(p) || st == "dead" || st == "fail" {
-                return false;
+            if !forbidden_subnets.is_empty() {
+                if let Some(sub) = row_subnet(p) {
+                    if forbidden_subnets.contains(&sub) {
+                        return false;
+                    }
+                }
             }
-            if self.blocked(p).is_some() {
-                return false;
-            }
-            (bound_vm_ids_of(p).len() as f64) < limit
+            self.allocatable(p, owner.as_deref(), &local_target)
+                && self.check_bind_capacity(&bound_vm_ids_of(p)).is_ok()
         };
         let mut candidates: Vec<&JsObject> = self
             .rows
@@ -436,10 +585,105 @@ impl ProxyPool {
         candidates.sort_by(|a, b| {
             score(a)
                 .cmp(&score(b))
+                .then(isp_tier(a).alloc_rank().cmp(&isp_tier(b).alloc_rank()))
                 .then(bound_vm_ids_of(a).len().cmp(&bound_vm_ids_of(b).len()))
         });
         let pick = str_or_empty(candidates.first()?.get("id"));
         self.bind(&pick, vm_id, false).ok()
+    }
+}
+
+#[cfg(test)]
+mod risk_alloc_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn mk_proxy(id: &str, host: &str, isp: &str) -> JsObject {
+        let mut o = JsObject::new();
+        o.set("id", id);
+        o.set("host", host);
+        o.set("port", 1080.0);
+        o.set("enabled", true);
+        o.set("status", "ok");
+        o.set("geo_ip", host);
+        o.set("geo_isp", isp);
+        o
+    }
+
+    #[test]
+    fn allocate_prefers_residential_and_respects_subnet_and_dc_filters() {
+        let mut pool = ProxyPool::new(
+            vec![
+                mk_proxy("px-dc", "192.0.2.218", "Cogent Communications"),
+                mk_proxy("px-unk", "203.0.113.10", "Regional Fiber"),
+                mk_proxy("px-res", "198.18.0.30", "AT&T Enterprises, LLC"),
+            ],
+            PoolConfig::default(),
+        );
+
+        // Residential ISP is chosen first even when listed last.
+        let p = pool.allocate_for_vm("vm-a", None, false).unwrap();
+        assert_eq!(str_or_empty(p.get("id")), "px-res");
+
+        // Excluding residential's /24 and forbidding datacenter picks unknown over Cogent DC.
+        let mut forbidden = HashSet::new();
+        forbidden.insert("198.18.0.0/24".to_owned());
+        let p2 = pool
+            .allocate_for_vm_with_filter("vm-b", None, false, &forbidden, true)
+            .unwrap();
+        assert_eq!(str_or_empty(p2.get("id")), "px-unk");
+
+        // Excluding both residential & unknown /24 while forbidding DC yields None (rejects Cogent).
+        forbidden.insert("203.0.113.0/24".to_owned());
+        assert!(
+            pool.allocate_for_vm_with_filter("vm-c", None, false, &forbidden, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pool_load_and_update_mirror_only_the_global_limit() {
+        let legacy = JsObject::new()
+            .with("bind_limit_codex", 1.0)
+            .with("bind_limit_gemini", 1.0);
+        let mut pool = crate::proxy_pool::Pool::load(&[], Some(&legacy), 0);
+        for (patch, expected) in [
+            (legacy.clone(), MAX_VMS_PER_PROXY),
+            (legacy.with("bind_limit", 8.0), 8.0),
+            (JsObject::new().with("bind_limit", 1.0), 1.0),
+        ] {
+            pool.update_config(&patch).unwrap();
+            assert_eq!(pool.pool.bind_limit(), expected);
+            for key in ["bind_limit", "bind_limit_codex", "bind_limit_gemini"] {
+                assert_eq!(pool.config.get(key), Some(&JsValue::from(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_platform_limits_do_not_reduce_shared_bind_capacity() {
+        let mut cfg_js = crate::proxy_pool::default_pool_config();
+        cfg_js.set("bind_limit", 5.0);
+        cfg_js.set("bind_limit_codex", 1.0);
+        cfg_js.set("bind_limit_gemini", 1.0);
+        let mut loaded = crate::proxy_pool::Pool::load(
+            &[mk_proxy("px-1", "198.18.0.10", "AT&T Enterprises, LLC")],
+            Some(&cfg_js),
+            0,
+        );
+        let pool = &mut loaded.pool;
+        assert!(pool.bind("px-1", "codex-1", false).is_ok());
+        pool.bind("px-1", "codex-2", false).unwrap();
+        assert!(pool.bind("px-1", "gem-1", false).is_ok());
+        assert!(pool.allocate_for_vm("gem-2", None, false).is_some());
+        assert!(pool.bind("px-1", "claude-1", false).is_ok());
+        assert_eq!(pool.open_seats(None), 0);
+        assert!(pool.allocate_for_vm("gem-3", None, false).is_none());
+        assert_eq!(
+            pool.bind("px-1", "codex-3", false),
+            Err(BindError::BindLimit { max: 5 })
+        );
+        pool.bind("px-1", "codex-1", false).unwrap();
     }
 }
 
@@ -715,7 +959,7 @@ pub fn assert_exit_change_allowed(
 }
 
 /// `bindVmProxy(projectRoot, id, proxyInfo)`'s record mutation: the `proxy`
-/// object (`id, host, port, scheme, url, username, password`) and
+/// object (connection fields and egress policy) and
 /// `proxy_cli_enabled = hasBoundExit(proxy)`.
 pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
     let value = match proxy {
@@ -754,6 +998,12 @@ pub fn apply_bind_vm_proxy(vm: &mut JsObject, proxy: Option<&JsObject>) {
                     Some(v) => v.clone(),
                 },
             );
+            // Boot builds the helper from vm.proxy, while a live edit uses the pool row.
+            for flag in ["domain_forward", "dns_disable_svcb_https"] {
+                if p.get(flag) == Some(&JsValue::Bool(true)) {
+                    o.set(flag, true);
+                }
+            }
             JsValue::Object(o)
         }
         None => JsValue::Null,
@@ -795,6 +1045,87 @@ mod proxy_geo_tests {
     }
 
     #[test]
+    fn proxy_eligibility_only_filters_new_allocations_when_installed() {
+        struct Reserved;
+        impl ProxyEligibility for Reserved {
+            fn reserved(&self, proxy: &JsObject, _: Option<&str>) -> bool {
+                str_or_empty(proxy.get("id")) == "p1"
+            }
+        }
+        let mut pool = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4"}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        pool.eligibility = Some(std::sync::Arc::new(Reserved));
+        assert!(pool.allocate_for_vm("vm-a", None, true).is_some());
+        assert!(pool.allocate_for_vm("vm-b", None, true).is_none());
+    }
+
+    #[test]
+    fn degraded_pool_rows_are_bound_by_hand_only() {
+        let row = |id: &str, bound: &str| {
+            obj(&format!(
+                r#"{{"id":"{id}","enabled":true,"status":"ok","host":"192.0.2.1","bound_vm_ids":[{bound}]}}"#
+            ))
+        };
+        let mut pool = ProxyPool::new(
+            vec![row("kept", r#""vm-a""#), row("shared", "")],
+            PoolConfig {
+                bind_limit: JsValue::from(2.0),
+                degraded_pool_ids: vec!["kept".into()],
+                ..PoolConfig::default()
+            },
+        );
+        let id = |r: Option<JsObject>| r.map(|r| str_or_empty(r.get("id")));
+        assert_eq!(pool.open_seats(None), 2);
+        assert_eq!(pool.open_seats(Some("kept")), 1);
+        // The slot already on the row stays there; new slots go elsewhere until none is left.
+        assert_eq!(
+            id(pool.allocate_for_vm("vm-a", None, true)).as_deref(),
+            Some("kept")
+        );
+        for vm in ["vm-b", "vm-c"] {
+            assert_eq!(
+                id(pool.allocate_for_vm(vm, None, true)).as_deref(),
+                Some("shared")
+            );
+        }
+        assert!(pool.allocate_for_vm("vm-d", None, true).is_none());
+        assert!(pool.bind("kept", "vm-d", false).is_ok());
+    }
+
+    #[test]
+    fn open_seats_counts_only_rows_a_new_slot_can_bind() {
+        let mut pool = ProxyPool::new(
+            vec![
+                obj(
+                    r#"{"id":"p1","enabled":true,"status":"ok","host":"1.2.3.4","bound_vm_ids":["vm-a"]}"#,
+                ),
+                obj(r#"{"id":"p2","enabled":true,"status":"unknown","host":"1.2.3.5"}"#),
+                obj(r#"{"id":"dead","enabled":true,"status":"dead","host":"1.2.3.6"}"#),
+                obj(r#"{"id":"off","enabled":false,"status":"ok","host":"1.2.3.7"}"#),
+                obj(
+                    r#"{"id":"owned","enabled":true,"status":"ok","host":"1.2.3.8","owner_user_id":"u1"}"#,
+                ),
+            ],
+            PoolConfig {
+                bind_limit: JsValue::from(2.0),
+                ..PoolConfig::default()
+            },
+        );
+        assert_eq!(pool.open_seats(None), 3);
+        assert_eq!(pool.open_seats(Some("p1")), 1);
+        assert_eq!(pool.open_seats(Some("dead")), 0);
+        assert_eq!(pool.open_seats(Some("missing")), 0);
+        pool.bind("p1", "vm-b", false).unwrap();
+        assert_eq!(pool.open_seats(Some("p1")), 0);
+        assert_eq!(pool.open_seats(None), 2);
+    }
+
+    #[test]
     fn nested_row_geo_wins_and_supplies_the_ip() {
         let row =
             obj(r#"{"id":"px-1","host":"1.2.3.4","geo":{"ip":"9.9.9.9","timezone":"Asia/Tokyo"}}"#);
@@ -823,5 +1154,39 @@ mod proxy_geo_tests {
         assert_eq!(ip.as_deref(), Some("5.6.7.8"));
         let named = obj(r#"{"id":"px-3","host":"proxy.example.com"}"#);
         assert_eq!(resolve_proxy_geo_and_ip(Some(&named), None), (None, None));
+    }
+
+    #[test]
+    fn allocate_for_vm_with_filter_rejects_cross_tenant_existing_binding() {
+        let mut pool = ProxyPool::new(
+            vec![
+                obj(
+                    r#"{"id":"px-tenant-a","enabled":true,"status":"ok","host":"1.2.3.4","owner_user_id":"user-a","bound_vm_ids":["vm-b"]}"#,
+                ),
+                obj(
+                    r#"{"id":"px-tenant-b","enabled":true,"status":"ok","host":"5.6.7.8","owner_user_id":"user-b"}"#,
+                ),
+            ],
+            PoolConfig::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        let allocated = pool
+            .allocate_for_vm_with_filter("vm-b", Some("user-b"), false, &empty, false)
+            .expect("should allocate tenant-b's own proxy rather than cross-tenant existing");
+        assert_eq!(str_or_empty(allocated.get("id")), "px-tenant-b");
+
+        // Platform VM (`owner = None`) must not reuse a tenant-owned proxy either.
+        let mut pool2 = ProxyPool::new(
+            vec![obj(
+                r#"{"id":"px-tenant-a","enabled":true,"status":"ok","host":"1.2.3.4","owner_user_id":"user-a","bound_vm_ids":["vm-plat"]}"#,
+            )],
+            PoolConfig::default(),
+        );
+        assert!(
+            pool2
+                .allocate_for_vm_with_filter("vm-plat", None, true, &empty, false,)
+                .is_none(),
+            "platform VM must not reuse tenant-owned proxy"
+        );
     }
 }

@@ -11,8 +11,22 @@ const TIER_KEYS: [&str; 3] = ["default", "pro", "max"];
 fn tier_default(key: &str) -> (f64, f64, f64, f64) {
     // (max_concurrency, limit_5h, limit_7d, warn_ratio)
     match key {
-        "max" => (4.0, 0.95, 0.95, 0.85),
-        _ => (2.0, 0.85, 0.8, 0.75),
+        "max" => (
+            vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.95,
+            0.95,
+            0.85,
+        ),
+        _ => (
+            vm2_core::routing::capacity::STANDARD["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("standard concurrency"),
+            0.85,
+            0.8,
+            0.75,
+        ),
     }
 }
 
@@ -93,20 +107,22 @@ pub fn merge_tier_maps(prev: Js<'_>, next: Js<'_>) -> Value {
 pub fn sync_tier_defaults(r: &mut Obj) {
     let def = prop(prop(Some(&Value::Object(r.clone())), "tiers"), "default").cloned();
     let d = def.as_ref();
+    let cap_pro = vm2_core::routing::capacity::table(&Value::Object(r.clone()))["anthropic_pro"]
+        ["max_concurrency"]
+        .clone();
     let conc_v = r.get("concurrency").cloned();
     let mut conc = spread(conc_v.as_ref().filter(|v| truthy(Some(v))));
     let mc = prop(d, "max_concurrency");
-    set(
-        &mut conc,
-        "default_max_per_account",
-        num(to_number(Some(coalesce(mc, None).unwrap_or(&json!(2))))),
-    );
+    // `capacity_defaults` is the single source of truth for account concurrency.
+    if is_nullish(prop(conc_v.as_ref(), "default_max_per_account")) {
+        set(&mut conc, "default_max_per_account", cap_pro.clone());
+    }
     let key_conc = if !is_nullish(mc) {
         to_number(mc)
     } else if !is_nullish(prop(conc_v.as_ref(), "default_key_concurrency")) {
         to_number(prop(conc_v.as_ref(), "default_key_concurrency"))
     } else {
-        2.0
+        to_number(Some(&cap_pro))
     };
     set(&mut conc, "default_key_concurrency", num(key_conc));
     let rpm = prop(d, "max_rpm");
@@ -221,18 +237,23 @@ pub fn merge_daily_session_gate(prev: Js<'_>, patch: Js<'_>) -> Value {
     let Some(p) = plain_object(patch) else {
         return base;
     };
-    let mut limits = base["tier_limits"].as_object().cloned().unwrap_or_default();
-    if let Some(tl) = plain_object(p.get("tier_limits")) {
-        for tier in super::validate::DAILY_TIERS {
-            if tl.contains_key(tier) {
-                let n = match int_of(tl.get(tier)) {
-                    Some(n) if (0.0..=100_000.0).contains(&n) => n,
-                    _ => 0.0,
-                };
-                set(&mut limits, tier, num(n));
+    let merge_tiers = |field: &str| {
+        let mut limits = base[field].as_object().cloned().unwrap_or_default();
+        if let Some(tl) = plain_object(p.get(field)) {
+            for tier in super::validate::DAILY_TIERS {
+                if tl.contains_key(tier) {
+                    let n = match int_of(tl.get(tier)) {
+                        Some(n) if (0.0..=100_000.0).contains(&n) => n,
+                        _ => 0.0,
+                    };
+                    set(&mut limits, tier, num(n));
+                }
             }
         }
-    }
+        limits
+    };
+    let limits = merge_tiers("tier_limits");
+    let hourly = merge_tiers("hourly_tier_limits");
     let enabled = if p.contains_key("enabled") {
         is_true(p.get("enabled"))
     } else {
@@ -248,7 +269,12 @@ pub fn merge_daily_session_gate(prev: Js<'_>, patch: Js<'_>) -> Value {
     } else {
         to_js_string(base.get("reset_timezone"))
     };
-    json!({ "enabled": enabled, "reset_timezone": tz, "tier_limits": limits })
+    json!({
+        "enabled": enabled,
+        "reset_timezone": tz,
+        "tier_limits": limits,
+        "hourly_tier_limits": hourly,
+    })
 }
 
 // ------------------------------------------------------------------------------ captcha solver
@@ -455,27 +481,85 @@ pub fn normalize_codex_routing(raw: Js<'_>) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    json!({
-        "enabled": g("enabled") != Some(&Value::Bool(false)),
-        "skip_session_gate": g("skip_session_gate") == Some(&Value::Bool(true)),
-        "official_passthrough": g("official_passthrough") != Some(&Value::Bool(false)),
-        "catalog_client_version": catalog_ver,
-        "user_agent": ua,
-        "upstream_transport": transport,
-        "websocket": norm_toggle(g("websocket"), true),
-        "client_features": norm_toggle(g("client_features"), false),
-        "analytics": norm_toggle(g("analytics"), false),
-        "protocols": Value::Object(protocols),
-        "convert": {
+    let norm_limits = |raw: Js<'_>, allowed: &[&str]| -> Option<Obj> {
+        let map = plain_object(raw)?;
+        let mut out = Obj::new();
+        for &key in allowed {
+            if let Some(val) = map.get(key).and_then(Value::as_u64) {
+                out.insert(key.into(), json!(val));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let ws_limits = norm_limits(
+        g("ws_limits"),
+        &[
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ],
+    );
+    let ingress_limits = norm_limits(g("ingress_limits"), &["requests", "body_mib", "images"]);
+
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "enabled".into(),
+        Value::Bool(g("enabled") != Some(&Value::Bool(false))),
+    );
+    out.insert(
+        "skip_session_gate".into(),
+        Value::Bool(g("skip_session_gate") == Some(&Value::Bool(true))),
+    );
+    out.insert(
+        "session_isolation_by_key".into(),
+        Value::Bool(g("session_isolation_by_key") == Some(&Value::Bool(true))),
+    );
+    out.insert("catalog_client_version".into(), json!(catalog_ver));
+    out.insert("user_agent".into(), json!(ua));
+    out.insert("upstream_transport".into(), json!(transport));
+    out.insert("websocket".into(), norm_toggle(g("websocket"), true));
+    out.insert(
+        "client_features".into(),
+        norm_toggle(g("client_features"), false),
+    );
+    out.insert("analytics".into(), norm_toggle(g("analytics"), false));
+    out.insert(
+        "media".into(),
+        vm2_core::routing::CodexMedia::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
+    out.insert(
+        "workspace_privacy".into(),
+        norm_toggle(g("workspace_privacy"), false),
+    );
+    out.insert(
+        "media_prices".into(),
+        vm2_core::routing::CodexMediaPrices::of(raw.unwrap_or(&Value::Null)).to_json(),
+    );
+    out.insert("protocols".into(), Value::Object(protocols));
+    out.insert(
+        "convert".into(),
+        json!({
             "chat_to_codex": prop(conv, "chat_to_codex") != Some(&Value::Bool(false)),
             "completions_to_codex": prop(conv, "completions_to_codex") != Some(&Value::Bool(false)),
-            "anthropic_to_codex": prop(conv, "anthropic_to_codex") == Some(&Value::Bool(true)),
-        },
-        "clients": Value::Object(clients),
-        "pool": { "strategy": strategy },
-        "quota": quota,
-        "model_mappings": model_mappings,
-    })
+        }),
+    );
+    out.insert("clients".into(), Value::Object(clients));
+    out.insert("pool".into(), json!({ "strategy": strategy }));
+    out.insert("quota".into(), quota);
+    out.insert("model_mappings".into(), model_mappings);
+    let mut ws = ws_limits.unwrap_or_default();
+    ws.insert("warm_target".into(), json!(0));
+    out.insert("ws_limits".into(), Value::Object(ws));
+    if let Some(ing) = ingress_limits {
+        out.insert("ingress_limits".into(), Value::Object(ing));
+    }
+    Value::Object(out)
 }
 
 /// Merge a validated `codex` routing patch into the existing `codex` section.
@@ -491,11 +575,16 @@ pub fn merge_codex_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
             "websocket"
                 | "client_features"
                 | "analytics"
+                | "media"
+                | "workspace_privacy"
+                | "media_prices"
                 | "protocols"
                 | "convert"
                 | "clients"
                 | "pool"
                 | "quota"
+                | "ws_limits"
+                | "ingress_limits"
         ) && plain_object(Some(v)).is_some()
         {
             let merged = merge2(base.get(k), Some(v));
@@ -662,7 +751,6 @@ pub fn normalize_inference(raw: Js<'_>) -> Value {
     };
     json!({
         "engine": "rust",
-        "fallback_to_go": false,
         "strict": is_true(g("strict")),
         "eager_start": opt_bool(g("eager_start"), true),
         "health_ttl_ms": num(opt_ttl(g("health_ttl_ms"), 2000.0)),
@@ -761,7 +849,6 @@ pub fn merge_gemini_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
                 "rewrite_codemode",
                 "text_data_url_mode",
                 "sanitize_tools_description",
-                "apply_to_google_direct",
                 "custom_rules",
             ] {
                 if let Some(v) = prop(Some(pp), k) {
@@ -785,31 +872,74 @@ pub fn merge_anthropic_routing(prev: Js<'_>, patch: Js<'_>) -> Value {
     for (k, v) in pm.iter() {
         set(&mut next, k, v.clone());
     }
-    let bs = if pm.contains_key("brand_sanitizer") {
+    let patch_bs_scrub = pm
+        .get("brand_sanitizer")
+        .and_then(|v| plain_object(Some(v)))
+        .and_then(|pp| pp.get("scrub_third_party_agent_headers"))
+        .and_then(Value::as_bool);
+    let patch_top_scrub = pm
+        .get("third_party_system_prompt_scrub")
+        .and_then(Value::as_bool);
+    let bs = if pm.contains_key("brand_sanitizer") || patch_top_scrub.is_some() {
         let b = core::normalize_anthropic_brand_sanitizer_config(base.get("brand_sanitizer"));
-        match plain_object(pm.get("brand_sanitizer")) {
-            None => b,
+        let mut m = b.as_object().cloned().unwrap_or_default();
+        if let Some(pp) = plain_object(pm.get("brand_sanitizer")) {
+            for k in [
+                "enabled",
+                "scrub_third_party_agent_headers",
+                "replacement_mode",
+                "clean_competitor_brands",
+                "clean_open_source_models",
+                "sanitize_tools_description",
+                "custom_rules",
+            ] {
+                if let Some(v) = pp.get(k) {
+                    set(&mut m, k, v.clone());
+                }
+            }
+        }
+        if let (Some(top), None) = (patch_top_scrub, patch_bs_scrub) {
+            set(&mut m, "scrub_third_party_agent_headers", Value::Bool(top));
+        }
+        core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
+    } else {
+        base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
+    };
+    if let (None, Some(scrub)) = (patch_top_scrub, patch_bs_scrub) {
+        set(
+            &mut next,
+            "third_party_system_prompt_scrub",
+            Value::Bool(scrub),
+        );
+    }
+    set(&mut next, "brand_sanitizer", bs);
+    let tsp = if pm.contains_key("thinking_signature_pool") {
+        let base_pool =
+            core::normalize_anthropic_thinking_signature_pool(base.get("thinking_signature_pool"));
+        match plain_object(pm.get("thinking_signature_pool")) {
+            None => base_pool,
             Some(pp) => {
-                let mut m = b.as_object().cloned().unwrap_or_default();
+                let mut m = base_pool.as_object().cloned().unwrap_or_default();
                 for k in [
                     "enabled",
-                    "replacement_mode",
-                    "clean_competitor_brands",
-                    "clean_open_source_models",
-                    "sanitize_tools_description",
-                    "custom_rules",
+                    "mode",
+                    "zero_inject_only",
+                    "signatures",
+                    "account_ids",
                 ] {
                     if let Some(v) = pp.get(k) {
                         set(&mut m, k, v.clone());
                     }
                 }
-                core::normalize_anthropic_brand_sanitizer_config(Some(&Value::Object(m)))
+                core::normalize_anthropic_thinking_signature_pool(Some(&Value::Object(m)))
             }
         }
     } else {
-        base.get("brand_sanitizer").cloned().unwrap_or(Value::Null)
+        base.get("thinking_signature_pool")
+            .cloned()
+            .unwrap_or_else(|| core::normalize_anthropic_thinking_signature_pool(None))
     };
-    set(&mut next, "brand_sanitizer", bs);
+    set(&mut next, "thinking_signature_pool", tsp);
     core::normalize_anthropic_routing(Some(&Value::Object(next)))
 }
 
@@ -926,14 +1056,254 @@ fn text_or(v: Js<'_>, fb: &str, n: usize) -> String {
     if t.is_empty() { fb.to_owned() } else { t }
 }
 
+/// GET, PUT and capacity receipts share these projections. They must never be
+/// merged into the persisted patch as that would pin omitted settings.
+pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling: f64) {
+    use vm2_slot::{json_bridge::from_serde, kernel_config};
+    let anthropic = vm2_schedcfg::pools::anthropic_quota_policy(routing, None);
+    for field in [
+        "exhaustion_guard",
+        "exhaustion_guard_new_session",
+        "exhaustion_guard_stop",
+    ] {
+        data["quota"][field] = anthropic["quota"][field].clone();
+    }
+    let codex = vm2_schedcfg::pools::codex_quota(routing);
+    let defaults = scheduler_proto::CodexQuotaPolicy::default();
+    data["codex"]["quota"]["daily_session_limit"] = codex
+        .get("daily_session_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_session_limit));
+    data["codex"]["quota"]["daily_image_limit"] = codex
+        .get("daily_image_limit")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.daily_image_limit));
+    data["codex"]["quota"]["new_session_ratio"] = codex
+        .get("new_session_ratio")
+        .cloned()
+        .unwrap_or_else(|| json!(defaults.new_session_ratio));
+    data["gemini"]["default_google_search"] =
+        json!(gateway_platform::gemini_native::resolve_gemini_default_google_search(routing));
+    for (block, field) in [
+        ("failover", "account_auto_stop"),
+        ("failover", "refusal_account_cooldown"),
+        ("concurrency", "small_pool_key_cap"),
+    ] {
+        data[block][field] = json!(routing[block][field] == true);
+    }
+    data["failover"]["max_request_mib"] =
+        num(vm2_core::config::inbound_body_limit(Some(routing), ceiling) / (1024. * 1024.));
+    let kernel = from_serde(routing);
+    data["inference"]["prewarm_enabled"] = json!(kernel_config::prewarm_enabled(&kernel));
+    let ant_sig_cfg =
+        gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json(routing);
+    data["anthropic"] =
+        vm2_core::routing::normalize::normalize_anthropic_routing(routing.get("anthropic"));
+    let mut tsp_proj = serde_json::Map::new();
+    tsp_proj.insert(
+        "enabled".to_owned(),
+        Value::Bool(ant_sig_cfg.thinking_signature_pool.enabled),
+    );
+    if ant_sig_cfg.thinking_signature_pool.mode
+        == gateway_sanitize::anthropic::ThinkingSignaturePoolMode::Compat
+    {
+        tsp_proj.insert("mode".to_owned(), Value::String("compat".to_owned()));
+    }
+    if ant_sig_cfg.thinking_signature_pool.zero_inject_only {
+        tsp_proj.insert("zero_inject_only".to_owned(), Value::Bool(true));
+    }
+    tsp_proj.insert(
+        "signatures".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.signatures.as_ref()),
+    );
+    tsp_proj.insert(
+        "account_ids".to_owned(),
+        json!(ant_sig_cfg.thinking_signature_pool.account_ids.as_ref()),
+    );
+    data["anthropic"]["thinking_signature_pool"] = Value::Object(tsp_proj);
+    let compat = &mut data["compatibility"];
+    compat["home_path_unify"] =
+        json!(gateway_sanitize::home_path_unify::home_path_unify_from_routing(routing));
+    compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
+    compat["preserve_thinking_signatures_on_switch"] =
+        json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
+    compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
+    let admission = vm2_admission::AdmissionRouting::from_routing(routing);
+    compat["claude_client_policy"] = json!(admission.policy.as_str());
+    compat["claude_code_only"] = json!(admission.restricts_clients());
+    compat["detect_proxied_official_cc"] = json!(
+        gateway_proto::detect_proxied_official_cc_from_routing(routing)
+    );
+    compat["official_cc_passthrough"] =
+        json!(gateway_proto::official_cc_passthrough_from_routing(routing));
+    for client in &vm2_admission::blocked::BLOCKABLE_CLIENTS {
+        compat["blocked_clients"][client.id] = json!(admission.blocked_clients.contains(&client));
+    }
+    compat["client_version_gate"] = vm2_admission::client_version_gate_from_routing(Some(routing));
+}
+
+pub fn min_max_tokens(raw: Option<&Value>) -> Value {
+    let raw = raw.unwrap_or(&Value::Null);
+    let mode = match raw
+        .get("mode")
+        .or_else(|| raw.get("tier"))
+        .and_then(Value::as_str)
+    {
+        Some("preserve" | "不改" | "unchanged" | "no_raise") => "preserve",
+        Some("floor" | "default" | "raise") => "floor",
+        _ if raw["no_raise"] == true || raw["raise"] == false => "preserve",
+        _ => "floor",
+    };
+    let value = raw
+        .get("value")
+        .unwrap_or(raw)
+        .as_f64()
+        .map(f64::round)
+        .filter(|n| *n >= 1.)
+        .unwrap_or(128.)
+        .min(4096.) as u64;
+    json!({"enabled":raw!=false && raw["enabled"]!=false,"value":value,"mode":mode})
+}
+
+pub fn merge_min_max_tokens(previous: Option<&Value>, patch: &Value) -> Result<Value, String> {
+    let mut result = min_max_tokens(previous);
+    for (key, value) in patch
+        .as_object()
+        .ok_or("compatibility.min_max_tokens 必须是对象")?
+    {
+        let valid = match key.as_str() {
+            "enabled" => value.is_boolean(),
+            "value" => value
+                .as_f64()
+                .is_some_and(|n| n.fract() == 0. && (1.0..=4096.0).contains(&n)),
+            "mode" => matches!(value.as_str(), Some("floor" | "preserve")),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("compatibility.min_max_tokens.{key} 无效"));
+        }
+        result[key] = value.clone();
+    }
+    Ok(result)
+}
+
+/// Shared by panel saves, migration and the Google AI Plan endpoint. Hold only
+/// across synchronous file operations, never while awaiting hot-apply hooks.
+pub static ROUTING_FILE_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Only a missing file permits bootstrapping from memory. Overwriting an unreadable
+/// document would silently discard settings owned by the other writer.
+pub fn read_routing_for_update(path: &std::path::Path) -> std::io::Result<Option<Value>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(doc @ Value::Object(_)) => Ok(Some(doc)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid routing.json",
+        )),
+    }
+}
+
+/// The normalized panel view also feeds responses, logs and Gemini hosts. Keep
+/// gateway-only settings out of it; restore them only for disk and receipt comparison.
+pub(super) fn with_gateway_gemini(doc: &Value, raw: &Value) -> Value {
+    let mut full = doc.clone();
+    let gemini = &raw["gemini"];
+    for key in [
+        "official_forward",
+        "acp_policy",
+        "target_protocol_capabilities",
+        "protocol_capabilities",
+        "capabilities",
+        "acp_admission_v1",
+        "acp_custom_agent_v1",
+    ] {
+        if let Some(value) = gemini.get(key) {
+            full["gemini"][key] = value.clone();
+        }
+    }
+    if let Some(value) = gemini["acp_overrides"].get("acp_admission_v1") {
+        full["gemini"]["acp_overrides"]["acp_admission_v1"] = value.clone();
+    }
+    full
+}
+
+pub(super) fn persist_panel_routing(path: &std::path::Path, doc: &Value) -> std::io::Result<()> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
+    let current = read_routing_for_update(path)?;
+    let full = with_gateway_gemini(doc, current.as_ref().unwrap_or(&Value::Null));
+    let text = vm2_core::routing::serialize_routing(&full);
+    vm2_core::routing::atomic_write(path, text.as_bytes(), 0o600)
+}
+
+/// Only the owner of routing.json writes the migration. Preserve the original
+/// sections before any panel allow-list can discard rollback-only keys.
+pub fn load_vendor_routing(path: &std::path::Path) -> Result<Value, String> {
+    let _guard = ROUTING_FILE_WRITE_LOCK.lock();
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let mut changed = vm2_core::routing::vendors::migrate(&mut doc)?;
+    // Persist the compatibility sentinel on upgrade. A later rollback to a reload-only
+    // controller must not restore the retired shared pool or its implicit default.
+    if (doc["codex"].is_null() || doc["codex"].is_object())
+        && (doc["codex"]["ws_limits"].is_null() || doc["codex"]["ws_limits"].is_object())
+        && doc["codex"]["ws_limits"]["warm_target"] != 0
+    {
+        doc["codex"]["ws_limits"]["warm_target"] = json!(0);
+        changed = true;
+    }
+    let limits = min_max_tokens(doc.pointer("/compatibility/min_max_tokens"));
+    if doc["compatibility"]["min_max_tokens"] != limits {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["min_max_tokens"] = limits;
+        changed = true;
+    }
+    if doc["compatibility"]
+        .get("home_path_unify")
+        .is_none_or(Value::is_null)
+    {
+        if !doc["compatibility"].is_null() && !doc["compatibility"].is_object() {
+            return Err("invalid compatibility".into());
+        }
+        doc["compatibility"]["home_path_unify"] = Value::Bool(true);
+        changed = true;
+    }
+    let hp = normalize_health_probe(doc.get("health_probe"));
+    if !doc["health_probe"].is_object() {
+        doc["health_probe"] = json!({});
+    }
+    for name in vm2_core::routing::vendors::NAMES {
+        if doc["health_probe"][name].get("cache_default").is_none()
+            || (name == "google" && doc["health_probe"][name].get("fail_closed").is_some())
+        {
+            doc["health_probe"][name] = hp[name].clone();
+            changed = true;
+        }
+    }
+    let mut normalized = doc.clone();
+    vm2_core::routing::normalize_routing(&mut normalized)?;
+    if changed {
+        vm2_core::routing::persist_routing(path, &doc).map_err(|e| e.to_string())?;
+    }
+    vm2_core::routing::vendors::preserve_legacy(&doc, &mut normalized);
+    Ok(normalized)
+}
+
 /// health-probe.mjs:405 `normalizeHealthProbeConfig(raw)`.
-pub fn normalize_health_probe(raw: Js<'_>) -> Value {
+fn normalize_legacy_health_probe(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| is_objlike(Some(v)));
     let g = |k: &str| prop(src, k);
     let objp = |v: Js<'_>| v.is_some_and(|x| !x.is_null() && is_objlike(Some(x)));
     let real = g("real").filter(|v| is_objlike(Some(v)));
     let gem = g("gemini").filter(|v| is_objlike(Some(v)));
     let matc = g("match").filter(|v| is_objlike(Some(v)));
+    let blk = g("block").filter(|v| is_objlike(Some(v)));
     let explicit = objp(g("anthropic"))
         || objp(g("openai"))
         || objp(g("google"))
@@ -1187,192 +1557,137 @@ pub fn normalize_health_probe(raw: Js<'_>) -> Value {
             "sub2api_account_test": as_bool(prop(matc, "sub2api_account_test"), true),
             "ua_regex": slice16(trim(&to_js_string_or_empty(prop(matc, "ua_regex"))), 200),
         },
+        "block": {
+            "enabled": as_bool(prop(blk, "enabled"), false),
+            "block_arithmetic": as_bool(prop(blk, "block_arithmetic"), true),
+            "block_tiny_max_tokens": as_bool(prop(blk, "block_tiny_max_tokens"), true),
+            "tiny_max_tokens_threshold": num(clamp_pos_int(prop(blk, "tiny_max_tokens_threshold"), 1.0, 64.0, 8.0)),
+            "tiny_max_prompt_chars": num(clamp_pos_int(prop(blk, "tiny_max_prompt_chars"), 1.0, 512.0, 64.0)),
+            "block_standard_probes": as_bool(prop(blk, "block_standard_probes"), false),
+            "skip_official": as_bool(prop(blk, "skip_official"), false),
+            "status_code": num(clamp_pos_int(prop(blk, "status_code"), 400.0, 499.0, 403.0)),
+            "message": text_or(prop(blk, "message"), "Probe requests are not allowed on this endpoint.", 300),
+        },
     })
 }
 
-/// routing-runtime.mjs:399 `applyHealthProbeRoutingBody` (the merge part).
-pub fn merge_health_probe(body_hp: &Value, previous: Js<'_>) -> Value {
-    let prev = normalize_health_probe(previous.filter(|v| is_objlike(Some(v))));
-    let next = if is_objlike(Some(body_hp)) {
-        body_hp.clone()
+use vm2_core::routing::vendors::PROBE_FIELDS;
+
+/// Resolve legacy defaults once, then keep all subsequent merges local to one platform.
+pub fn normalize_health_probe(raw: Js<'_>) -> Value {
+    let mut probes = normalize_legacy_health_probe(raw);
+    for name in vm2_core::routing::vendors::NAMES {
+        let local = raw.and_then(|v| v.get(name));
+        for &key in PROBE_FIELDS {
+            if (name == "openai" && key == "intercept_warmup")
+                || (name == "google" && key == "fail_closed")
+            {
+                continue;
+            }
+            let mut value = probes[key].clone();
+            if key == "cache_default" {
+                value["model_fallback"] = value["model_fallback"][name].clone();
+            }
+            if let Some(override_value) = local.and_then(|v| v.get(key)) {
+                merge_probe_fields(&mut value, override_value);
+            }
+            probes[name][key] = value;
+        }
+    }
+    probes
+}
+
+fn merge_probe_fields(target: &mut Value, patch: &Value) {
+    if let (Some(fields), true) = (patch.as_object(), target.is_object()) {
+        for (key, value) in fields {
+            merge_probe_fields(&mut target[key], value);
+        }
     } else {
-        json!({})
-    };
-    let n = Some(&next);
-    let objp = |v: Js<'_>| v.is_some_and(|x| !x.is_null() && is_objlike(Some(x)));
-    let has_a = objp(prop(n, "anthropic"));
-    let has_o = objp(prop(n, "openai"));
-    let has_g = objp(prop(n, "google"));
-    let has_real = objp(prop(n, "real"));
-    let has_gem = objp(prop(n, "gemini"));
-    let has_cd = objp(prop(n, "cache_default"));
-    let nm = plain_object(n);
-    let has_rt = has(nm, "realtime_probe");
-    let mut na = merge2(
-        prev.get("anthropic"),
-        if has_a { prop(n, "anthropic") } else { None },
-    );
-    let mut no = merge2(
-        prev.get("openai"),
-        if has_o { prop(n, "openai") } else { None },
-    );
-    let mut ng = merge2(
-        prev.get("google"),
-        if has_g { prop(n, "google") } else { None },
-    );
-    let real = prop(n, "real");
-    let rm = plain_object(real);
-    if !has_a {
-        if has(nm, "interval_sec") {
-            set(
-                &mut na,
-                "interval_sec",
-                get(nm, "interval_sec").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has(nm, "cache_ttl_sec") {
-            set(
-                &mut na,
-                "cache_ttl_sec",
-                get(nm, "cache_ttl_sec").cloned().unwrap_or(Value::Null),
-            );
-        } else if has(nm, "max_stale_sec") {
-            set(
-                &mut na,
-                "cache_ttl_sec",
-                get(nm, "max_stale_sec").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has(nm, "probe_all_slots") {
-            set(
-                &mut na,
-                "probe_all_slots",
-                get(nm, "probe_all_slots").cloned().unwrap_or(Value::Null),
-            );
-        }
-        if has_real {
-            if has(rm, "model") {
-                let m = get(rm, "model");
-                set(
-                    &mut na,
-                    "models",
-                    if truthy(m) {
-                        json!([m.cloned()])
-                    } else {
-                        json!([])
-                    },
-                );
+        *target = patch.clone();
+    }
+}
+
+fn validate_probe_patch(base: &Value, patch: &Value, path: &str) -> Result<(), String> {
+    let fields = patch
+        .as_object()
+        .ok_or_else(|| format!("{path} must be an object"))?;
+    for (key, value) in fields {
+        let field = format!("{path}.{key}");
+        let Some(previous) = base.get(key) else {
+            return Err(format!("unknown {field}"));
+        };
+        let valid = match previous {
+            Value::Bool(_) => value.is_boolean(),
+            Value::String(_) => value.as_str().is_some_and(|s| match key.as_str() {
+                "model_fallback" => !s.trim().is_empty() && s.chars().count() <= 120,
+                "cache_model" => s.chars().count() <= 120,
+                "text" | "pong_text" => !s.trim().is_empty() && s.chars().count() <= 200,
+                "message" => !s.trim().is_empty() && s.chars().count() <= 300,
+                "ua_regex" => s.chars().count() <= 200 && regex::Regex::new(s).is_ok(),
+                _ => true,
+            }),
+            Value::Array(_) => value.as_array().is_some_and(|items| {
+                (key != "prompts" || !items.is_empty())
+                    && items.iter().all(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && (key != "cache_models" || s.chars().count() <= 120)
+                        })
+                    })
+            }),
+            Value::Number(_) => value.as_f64().is_some_and(|n| {
+                n.fract() == 0.0
+                    && match key.as_str() {
+                        "interval_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=86_400.0).contains(&n)
+                        }
+                        "cache_ttl_sec" => {
+                            let min = if path.starts_with("health_probe.google") {
+                                60.0
+                            } else {
+                                30.0
+                            };
+                            (min..=172_800.0).contains(&n)
+                        }
+                        "max_tokens" if path.ends_with(".match") => (1.0..=4096.0).contains(&n),
+                        "max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "tiny_max_tokens_threshold" => (1.0..=64.0).contains(&n),
+                        "tiny_max_prompt_chars" => (1.0..=512.0).contains(&n),
+                        "status_code" => (400.0..=499.0).contains(&n),
+                        "input_tokens" | "output_tokens" => (0.0..=100000.0).contains(&n),
+                        _ => true,
+                    }
+            }),
+            Value::Object(_) => {
+                validate_probe_patch(previous, value, &field)?;
+                true
             }
-            for k in [
-                "prompt",
-                "max_tokens",
-                "timeout_ms",
-                "outbound_mode",
-                "vm_ids",
-            ] {
-                if has(rm, k) {
-                    set(&mut na, k, get(rm, k).cloned().unwrap_or(Value::Null));
-                }
-            }
-        }
-        if !has_o && !has_g && !has_cd && !has_rt && has(nm, "enabled") {
-            set(
-                &mut na,
-                "enabled",
-                get(nm, "enabled").cloned().unwrap_or(Value::Null),
-            );
+            Value::Null => false,
+        };
+        if !valid {
+            return Err(format!("invalid {field}"));
         }
     }
-    if !has_o && has_real {
-        if has(rm, "openai_model") {
-            let m = get(rm, "openai_model");
-            let models = if truthy(m) {
-                json!([m.cloned()])
-            } else {
-                json!([])
-            };
-            let len = models.as_array().map_or(0, Vec::len);
-            set(&mut no, "models", models);
-            if !has_a && !has_g && truthy(na.get("enabled")) {
-                set(&mut no, "enabled", Value::Bool(len > 0));
-            }
+    Ok(())
+}
+
+pub fn merge_health_probe(patch: &Value, previous: Js<'_>) -> Result<Value, String> {
+    let mut next = normalize_health_probe(previous);
+    for (name, fields) in patch.as_object().ok_or("invalid health_probe")? {
+        if !vm2_core::routing::vendors::NAMES.contains(&name.as_str()) {
+            return Err(format!(
+                "health_probe.{name} 已迁移，请使用 health_probe.<vendor>.{name}"
+            ));
         }
-        for k in ["prompt", "max_tokens", "timeout_ms", "vm_ids"] {
-            if has(rm, k) {
-                set(&mut no, k, get(rm, k).cloned().unwrap_or(Value::Null));
-            }
-        }
+        validate_probe_patch(&next[name], fields, &format!("health_probe.{name}"))?;
+        merge_probe_fields(&mut next[name], fields);
     }
-    if !has_g && has_gem {
-        let gm = plain_object(prop(n, "gemini"));
-        for k in [
-            "enabled",
-            "interval_sec",
-            "cache_ttl_sec",
-            "all_models",
-            "prompt",
-            "timeout_ms",
-        ] {
-            if has(gm, k) {
-                set(&mut ng, k, get(gm, k).cloned().unwrap_or(Value::Null));
-            }
-        }
-        if has(gm, "models") {
-            set(
-                &mut ng,
-                "models",
-                get(gm, "models").cloned().unwrap_or(Value::Null),
-            );
-        } else if has(gm, "model") {
-            let m = get(gm, "model");
-            set(
-                &mut ng,
-                "models",
-                if truthy(m) {
-                    json!([m.cloned()])
-                } else {
-                    json!([])
-                },
-            );
-        }
-    }
-    let ncd = if has_cd {
-        let pcd = prev.get("cache_default");
-        let ncd = prop(n, "cache_default");
-        let mut m = merge2(pcd.filter(|v| truthy(Some(v))), ncd);
-        let nu = prop(ncd, "usage").filter(|v| objp(Some(v)));
-        set(
-            &mut m,
-            "usage",
-            Value::Object(merge2(prop(pcd, "usage").filter(|v| truthy(Some(v))), nu)),
-        );
-        let nf = prop(ncd, "model_fallback").filter(|v| objp(Some(v)));
-        set(
-            &mut m,
-            "model_fallback",
-            Value::Object(merge2(
-                prop(pcd, "model_fallback").filter(|v| truthy(Some(v))),
-                nf,
-            )),
-        );
-        Value::Object(m)
-    } else {
-        prev.get("cache_default").cloned().unwrap_or(Value::Null)
-    };
-    let mut all = merge2(Some(&prev), n);
-    set(&mut all, "cache_default", ncd);
-    set(&mut all, "anthropic", Value::Object(na));
-    set(&mut all, "openai", Value::Object(no));
-    set(&mut all, "google", Value::Object(ng));
-    set(
-        &mut all,
-        "match",
-        Value::Object(merge2(
-            prev.get("match").filter(|v| truthy(Some(v))),
-            prop(n, "match").filter(|v| truthy(Some(v))),
-        )),
-    );
-    normalize_health_probe(Some(&Value::Object(all)))
+    Ok(normalize_health_probe(Some(&next)))
 }
 
 // ------------------------------------------------------------------------------ notify
@@ -1476,6 +1791,85 @@ const NOTIFY_EVENTS: [(&str, bool); 24] = [
     ("crag_license_expiring", true),
 ];
 
+/// Optional per-route Telegram target override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramRouteTarget {
+    pub chat_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_token: Option<String>,
+}
+
+/// Optional multi-route Telegram overrides (`ops_alert`, `ops_summary`, `supplier_notice`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramRoutes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_alert: Option<TelegramRouteTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_summary: Option<TelegramRouteTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_notice: Option<TelegramRouteTarget>,
+}
+
+/// Typed view of `notify.telegram` config (backward-compatible with top-level `chat_id`/`thread_id`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub parse_mode: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub disable_notification_low: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<TelegramRoutes>,
+}
+
+const TELEGRAM_ROUTE_KEYS: [&str; 3] = ["ops_alert", "ops_summary", "supplier_notice"];
+
+fn normalize_telegram_routes(raw: Js<'_>) -> Option<Value> {
+    let src = raw.filter(|v| truthy(Some(v)) && is_objlike(Some(v)))?;
+    let mut out = Obj::new();
+    for key in TELEGRAM_ROUTE_KEYS {
+        let Some(item) = prop(Some(src), key).filter(|v| truthy(Some(v)) && is_objlike(Some(v)))
+        else {
+            continue;
+        };
+        let chat_id = slice16(
+            trim(&to_js_string_or_empty(prop(Some(item), "chat_id"))),
+            80,
+        );
+        let thread_id = slice16(
+            trim(&to_js_string_or_empty(prop(Some(item), "thread_id"))),
+            32,
+        );
+        let bot_token = trim(&to_js_string_or_empty(prop(Some(item), "bot_token"))).to_owned();
+        if chat_id.is_empty() && thread_id.is_empty() && bot_token.is_empty() {
+            continue;
+        }
+        let mut t = Obj::new();
+        t.insert("chat_id".into(), s(&chat_id));
+        t.insert("thread_id".into(), s(&thread_id));
+        if !bot_token.is_empty() {
+            t.insert("bot_token".into(), s(&bot_token));
+        }
+        out.insert(key.into(), Value::Object(t));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
 /// notify.mjs:265 `normalizeNotifyConfig(raw)`.
 pub fn normalize_notify(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| is_objlike(Some(v)));
@@ -1505,6 +1899,35 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
     }
     let th_ = |k: &str, min: f64, max: f64, d: f64| num(notify_clamp_int(prop(th, k), min, max, d));
     let st = |v: Js<'_>| trim(&to_js_string_or_empty(v)).to_owned();
+    let tg_value = {
+        let mut tg_obj = serde_json::Map::new();
+        tg_obj.insert(
+            "enabled".into(),
+            Value::Bool(as_bool(prop(tg, "enabled"), false)),
+        );
+        tg_obj.insert("bot_token".into(), s(&st(prop(tg, "bot_token"))));
+        tg_obj.insert("chat_id".into(), s(&slice16(&st(prop(tg, "chat_id")), 80)));
+        tg_obj.insert(
+            "thread_id".into(),
+            s(&slice16(&st(prop(tg, "thread_id")), 32)),
+        );
+        tg_obj.insert(
+            "parse_mode".into(),
+            s(if parse_mode == "TEXT" { "TEXT" } else { "HTML" }),
+        );
+        tg_obj.insert(
+            "proxy_url".into(),
+            s(&slice16(&st(prop(tg, "proxy_url")), 500)),
+        );
+        tg_obj.insert(
+            "disable_notification_low".into(),
+            Value::Bool(as_bool(prop(tg, "disable_notification_low"), true)),
+        );
+        if let Some(routes) = normalize_telegram_routes(prop(tg, "routes")) {
+            tg_obj.insert("routes".into(), routes);
+        }
+        Value::Object(tg_obj)
+    };
     json!({
         "enabled": as_bool(prop(src, "enabled"), false),
         "timezone": if tz.is_empty() { "Asia/Shanghai".to_owned() } else { tz },
@@ -1560,15 +1983,7 @@ pub fn normalize_notify(raw: Js<'_>) -> Value {
             "from": slice16(trim(&to_js_string_or_empty(if truthy(prop(email, "from")) { prop(email, "from") } else { prop(email, "user") })), 200),
             "to": norm_emails(prop(email, "to")),
         },
-        "telegram": {
-            "enabled": as_bool(prop(tg, "enabled"), false),
-            "bot_token": st(prop(tg, "bot_token")),
-            "chat_id": slice16(&st(prop(tg, "chat_id")), 80),
-            "thread_id": slice16(&st(prop(tg, "thread_id")), 32),
-            "parse_mode": if parse_mode == "TEXT" { "TEXT" } else { "HTML" },
-            "proxy_url": slice16(&st(prop(tg, "proxy_url")), 500),
-            "disable_notification_low": as_bool(prop(tg, "disable_notification_low"), true),
-        },
+        "telegram": tg_value,
         "wecom": {
             "enabled": as_bool(prop(wecom, "enabled"), false),
             "webhook": slice16(&st(prop(wecom, "webhook")), 500),
@@ -1689,6 +2104,32 @@ pub fn merge_notify(previous: Js<'_>, patch: Js<'_>) -> Value {
     if keep(prop(tp, "bot_token")) {
         merged["telegram"]["bot_token"] = pick(["telegram", "bot_token"]);
     }
+    if let (Some(prev_routes), Some(patch_routes)) = (
+        prev["telegram"].get("routes").and_then(Value::as_object),
+        prop(tp, "routes").and_then(Value::as_object),
+    ) {
+        if let Some(merged_routes) = merged["telegram"]
+            .get_mut("routes")
+            .and_then(Value::as_object_mut)
+        {
+            for key in TELEGRAM_ROUTE_KEYS {
+                let patch_tok = patch_routes.get(key).and_then(|r| r.get("bot_token"));
+                if keep(patch_tok) {
+                    if let Some(prev_tok) = prev_routes
+                        .get(key)
+                        .and_then(|r| r.get("bot_token"))
+                        .cloned()
+                    {
+                        if let Some(target) =
+                            merged_routes.get_mut(key).and_then(Value::as_object_mut)
+                        {
+                            target.insert("bot_token".into(), prev_tok);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let proxy = prop(tp, "proxy_url");
     if is_true(prop(tp, "clear_proxy_url")) {
         merged["telegram"]["proxy_url"] = s("");
@@ -1758,6 +2199,17 @@ pub fn public_notify(raw: Js<'_>) -> Value {
     );
     tg.insert("proxy_url_set".into(), Value::Bool(!proxy.is_empty()));
     tg.insert("proxy_url_has_auth".into(), Value::Bool(auth));
+    if let Some(routes) = tg.get_mut("routes").and_then(Value::as_object_mut) {
+        for key in TELEGRAM_ROUTE_KEYS {
+            if let Some(target) = routes.get_mut(key).and_then(Value::as_object_mut) {
+                let has_tok = truthy(target.get("bot_token"));
+                if target.contains_key("bot_token") {
+                    target.insert("bot_token".into(), s(""));
+                }
+                target.insert("bot_token_set".into(), Value::Bool(has_tok));
+            }
+        }
+    }
     out.insert("telegram".into(), Value::Object(tg));
     let mut wc = cfg["wecom"].as_object().cloned().unwrap_or_default();
     wc.insert("webhook".into(), s(""));

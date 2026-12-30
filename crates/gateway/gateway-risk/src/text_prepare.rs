@@ -7,6 +7,7 @@ use gateway_ir::{FlatBlock, FlatMedia, FlatRole, MediaKind, MediaSource, Normali
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 /// Maximum reading budget (in gateway-estimated tokens) sent to Stage 3 JEV classifiers.
@@ -15,22 +16,35 @@ pub const JEV_MAX_READING_TOKENS: usize = 8_000;
 const MAX_ATTACHMENT_DECODED_BYTES: usize = 512 * 1024;
 
 const REMINDER_OPEN_PREFIX: &str = "<system-reminder";
-const REMINDER_CLOSE: &str = "</system-reminder>";
 const REMINDER_CLOSE_PREFIX: &str = "</system-reminder";
 const MIN_RUN: usize = 32;
 const MAX_RUN: usize = 64 * 1024;
 const MAX_DECODED: usize = 64 * 1024;
 const MAX_SEGMENTS: usize = 8;
 const MAX_PASSES: usize = 3;
-const STATE_OMIT_MARKER: &str = "\n...[omitted]...\n";
-
 /// Normalize text matching `src/lib/core/distill-detect.mjs` (`normalizeText`):
 /// lowercase, collapse whitespace runs to a single space, collapse `\<space>` to `\`, and trim.
 pub fn normalize_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let lowered = input.to_lowercase();
+    normalize_lowered(&input.to_lowercase()).into_owned()
+}
+
+// Distill also searches the uncollapsed lowercase document. Borrow it if
+// whitespace normalization would not change a byte.
+pub(crate) fn normalize_lowered(lowered: &str) -> Cow<'_, str> {
+    let lowered = lowered.trim();
+    if lowered.is_ascii()
+        && !lowered.contains("  ")
+        && !lowered.contains("\\ ")
+        && !lowered
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'\t'..=b'\r'))
+    {
+        return Cow::Borrowed(lowered);
+    }
     let mut collapsed = String::with_capacity(lowered.len());
     let mut in_ws = false;
     for ch in lowered.chars() {
@@ -44,12 +58,11 @@ pub fn normalize_text(input: &str) -> String {
             collapsed.push(ch);
         }
     }
-    let trimmed = collapsed.trim();
-    if !trimmed.contains("\\ ") {
-        return trimmed.to_owned();
+    if !collapsed.contains("\\ ") {
+        return Cow::Owned(collapsed);
     }
     // Mirror `.replace(/\\\s+/g, '\\')` after `\s+` was already collapsed to `' '`.
-    trimmed.replace("\\ ", "\\")
+    Cow::Owned(collapsed.replace("\\ ", "\\"))
 }
 
 /// Clip a string to at most `max_chars` characters, preserving head (~25%, capped at 4096) and tail.
@@ -68,45 +81,26 @@ pub fn clip_head_tail(text: &str, max_chars: usize) -> String {
     format!("{head}\n{tail}")
 }
 
-/// Preserve both initial task intent (head ~30%) and latest user turn (tail ~70%)
-/// when a long document exceeds `max_chars` (>= 1024). Matches `sliceJevState`.
-pub fn slice_jev_state(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return text.to_owned();
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars < 1024 {
-        return text.chars().skip(total - max_chars).collect();
-    }
-    let marker_len = STATE_OMIT_MARKER.chars().count();
-    let budget = max_chars.saturating_sub(marker_len);
-    let head_len = ((budget as f64) * 0.3).floor() as usize;
-    let tail_len = budget.saturating_sub(head_len);
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total - tail_len).collect();
-    format!("{head}{STATE_OMIT_MARKER}{tail}")
+fn find_reminder_tag(haystack: &str, needle: &str) -> Option<usize> {
+    debug_assert!(needle.starts_with('<'));
+    haystack
+        .match_indices('<')
+        .find_map(|(i, _)| starts_with_ignore_ascii_case(&haystack[i..], needle).then_some(i))
 }
 
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
-}
-
-fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option<&str>)> {
+/// Length and optional hex ID of the tag at `idx`, which starts with `prefix`.
+fn parse_reminder_tag<'a>(
+    text: &'a str,
+    idx: usize,
+    prefix: &str,
+) -> Option<(usize, Option<&'a str>)> {
     let bytes = text.as_bytes();
-    let after_prefix = open_idx + REMINDER_OPEN_PREFIX.len();
+    let after_prefix = idx + prefix.len();
     if after_prefix >= bytes.len() {
         return None;
     }
     if bytes[after_prefix] == b'>' {
-        return Some((REMINDER_OPEN_PREFIX.len() + 1, None));
+        return Some((prefix.len() + 1, None));
     }
     if !bytes[after_prefix].is_ascii_whitespace() {
         return None;
@@ -130,77 +124,58 @@ fn parse_reminder_open_tag(text: &str, open_idx: usize) -> Option<(usize, Option
     if hex_end + 1 >= bytes.len() || bytes[hex_end] != b'"' || bytes[hex_end + 1] != b'>' {
         return None;
     }
-    Some((hex_end + 2 - open_idx, Some(&text[hex_start..hex_end])))
+    Some((hex_end + 2 - idx, Some(&text[hex_start..hex_end])))
 }
 
-fn find_matching_id_reminder_close(after: &str, expected_hex_id: &str) -> Option<(usize, usize)> {
-    let bytes = after.as_bytes();
-    let id_len = expected_hex_id.len();
-    let mut offset = 0usize;
-    while let Some(rel) = find_ascii_case_insensitive(&after[offset..], REMINDER_CLOSE_PREFIX) {
-        let pos = offset + rel;
-        let mut i = pos + REMINDER_CLOSE_PREFIX.len();
-        if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i + 4 + id_len + 2 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"id=\"") {
-                let id_start = i + 4;
-                let id_end = id_start + id_len;
-                if bytes[id_end] == b'"'
-                    && bytes[id_end + 1] == b'>'
-                    && after[id_start..id_end].eq_ignore_ascii_case(expected_hex_id)
-                {
-                    return Some((pos, id_end + 2 - pos));
-                }
-            }
+/// `(start, len)` of every closing tag, by lowercase ID (empty for a plain one). Collected once:
+/// searching ahead from each opener is quadratic when the openers have no match.
+fn reminder_closes(text: &str) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut closes: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    let mut from = 0usize;
+    while let Some(rel) = find_reminder_tag(&text[from..], REMINDER_CLOSE_PREFIX) {
+        let pos = from + rel;
+        if let Some((len, id)) = parse_reminder_tag(text, pos, REMINDER_CLOSE_PREFIX) {
+            let id = id.unwrap_or_default().to_ascii_lowercase();
+            closes.entry(id).or_default().push((pos, len));
         }
-        offset = pos + REMINDER_CLOSE_PREFIX.len();
+        from = pos + REMINDER_CLOSE_PREFIX.len();
     }
-    None
+    closes
 }
 
 /// Drop closed `<system-reminder>...</system-reminder>` and CC `2.1.337+` paired hex-ID
 /// `<system-reminder id="<16..32hex>">...</system-reminder id="<same>">` blocks.
 /// Unclosed or mismatched-ID openers stay literal text. Matches `stripReminders` in `jev-prepare.mjs`.
 pub fn strip_reminders(text: &str) -> String {
-    if find_ascii_case_insensitive(text, REMINDER_OPEN_PREFIX).is_none() {
+    if find_reminder_tag(text, REMINDER_OPEN_PREFIX).is_none() {
         return text.to_owned();
     }
-    let mut rest = text;
+    let closes = reminder_closes(text);
+    let mut pos = 0usize;
     let mut out = String::with_capacity(text.len());
     let mut saw_valid_open = false;
-    loop {
-        let Some(open) = find_ascii_case_insensitive(rest, REMINDER_OPEN_PREFIX) else {
-            out.push_str(rest);
-            break;
-        };
-        let Some((open_len, hex_id)) = parse_reminder_open_tag(rest, open) else {
-            let step = open + REMINDER_OPEN_PREFIX.len();
-            out.push_str(&rest[..step]);
-            rest = &rest[step..];
+    while let Some(rel) = find_reminder_tag(&text[pos..], REMINDER_OPEN_PREFIX) {
+        let open = pos + rel;
+        let Some((open_len, id)) = parse_reminder_tag(text, open, REMINDER_OPEN_PREFIX) else {
+            let after = open + REMINDER_OPEN_PREFIX.len();
+            out.push_str(&text[pos..after]);
+            pos = after;
             continue;
         };
         saw_valid_open = true;
-        let after = &rest[open + open_len..];
-        if let Some(expected_id) = hex_id {
-            if let Some((close_off, close_len)) =
-                find_matching_id_reminder_close(after, expected_id)
-            {
-                out.push_str(&rest[..open]);
-                rest = &after[close_off + close_len..];
-            } else {
-                out.push_str(&rest[..open + open_len]);
-                rest = after;
-            }
-        } else if let Some(close) = find_ascii_case_insensitive(after, REMINDER_CLOSE) {
-            out.push_str(&rest[..open]);
-            rest = &after[close + REMINDER_CLOSE.len()..];
+        let after = open + open_len;
+        let close = closes
+            .get(&id.unwrap_or_default().to_ascii_lowercase())
+            .and_then(|at| at.get(at.partition_point(|&(start, _)| start < after)));
+        if let Some(&(start, len)) = close {
+            out.push_str(&text[pos..open]);
+            pos = start + len;
         } else {
-            out.push_str(&rest[..open + open_len]);
-            rest = after;
+            out.push_str(&text[pos..after]);
+            pos = after;
         }
     }
+    out.push_str(&text[pos..]);
     if saw_valid_open {
         out.trim().to_owned()
     } else {
@@ -292,6 +267,150 @@ pub fn strip_environment_section(text: &str) -> String {
     out.join("\n").trim().to_owned()
 }
 
+const SDK_WRAPPER_TAGS: &[&str] = &[
+    "environment_details",
+    "session-context",
+    "user_info",
+    "ide_opened_file",
+    "ide_selection",
+    "local-command-caveat",
+    "local-command-stdout",
+    "command-name",
+    "command-message",
+    "tools-used-before-summary",
+    "claude_background_info",
+    "runtime_info",
+    "fast_mode_info",
+    "system_instruction",
+    "system-prompt",
+    "system_prompt",
+    "claude_md",
+    "project_instructions",
+];
+
+const SDK_BOILERPLATE_LINE_PREFIXES: &[&str] = &[
+    "x-anthropic-billing-header:",
+    "you are claude code, anthropic's official cli for claude",
+    "important: assist with authorized security testing, defensive security, ctf challenges, and educational contexts.",
+    "dual-use security tools (c2 frameworks, credential testing, exploit development) require clear authorization context:",
+    "text inside <pasted_content> tags was pasted into the message by the user from somewhere else",
+    "tools run behind a user-selected permission mode; a denied call means the user declined it",
+    "the system may send updates, reminders, or modifications to rules via mid-conversation system turns.",
+    "prefer the dedicated file/search tools over shell commands when one fits.",
+    "you are codex, based on gpt-",
+    "you are opencode",
+    "you are lightai agent",
+    "you are codebuddy code",
+    "you are an interactive cli agent specializing in software engineering tasks.",
+    "you are running in t3 code through the claude code harness.",
+    "you are hermes agent, built by nous research.",
+];
+
+fn parse_sdk_wrapper_tag(text: &str, idx: usize) -> Option<(&'static str, bool, usize)> {
+    let bytes = text.as_bytes();
+    if *bytes.get(idx)? != b'<' {
+        return None;
+    }
+    let (is_close, name_start) = if bytes.get(idx + 1) == Some(&b'/') {
+        (true, idx + 2)
+    } else {
+        (false, idx + 1)
+    };
+    let rest = text.get(name_start..)?;
+    let tag = SDK_WRAPPER_TAGS
+        .iter()
+        .copied()
+        .find(|t| starts_with_ignore_ascii_case(rest, t))?;
+    let after = name_start + tag.len();
+    let next = *bytes.get(after)?;
+    if next == b'>' {
+        return Some((tag, is_close, after + 1 - idx));
+    }
+    if !next.is_ascii_whitespace() {
+        return None;
+    }
+    let limit = (after + 256).min(bytes.len());
+    let mut i = after + 1;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'>' {
+            return Some((tag, is_close, i + 1 - idx));
+        }
+        if b == b'<' || (is_close && !b.is_ascii_whitespace()) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_sdk_wrapper_tags(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let mut closes: HashMap<&'static str, Vec<(usize, usize)>> = HashMap::new();
+    for (idx, _) in text.match_indices('<') {
+        if let Some((tag, true, len)) = parse_sdk_wrapper_tag(text, idx) {
+            closes.entry(tag).or_default().push((idx, len));
+        }
+    }
+    if closes.is_empty() {
+        return text.to_owned();
+    }
+    let mut pos = 0usize;
+    let mut out = String::with_capacity(text.len());
+    while let Some(rel) = text[pos..].find('<') {
+        let open = pos + rel;
+        if let Some((tag, false, open_len)) = parse_sdk_wrapper_tag(text, open) {
+            let after = open + open_len;
+            let close = closes
+                .get(tag)
+                .and_then(|at| at.get(at.partition_point(|&(start, _)| start < after)));
+            if let Some(&(close_start, close_len)) = close {
+                out.push_str(&text[pos..open]);
+                pos = close_start + close_len;
+                continue;
+            }
+            out.push_str(&text[pos..after]);
+            pos = after;
+            continue;
+        }
+        out.push_str(&text[pos..open + 1]);
+        pos = open + 1;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+fn is_sdk_boilerplate_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if SDK_BOILERPLATE_LINE_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_ignore_ascii_case(trimmed, prefix))
+    {
+        return true;
+    }
+    starts_with_ignore_ascii_case(trimmed, "contents of ")
+        && trimmed.to_ascii_lowercase().contains("claude.md")
+}
+
+/// Strip `<system-reminder>` blocks, client/SDK XML wrapper metadata blocks, official
+/// `# Environment` sections, and boilerplate Claude Code / Agent SDK / third-party agent
+/// identity lines so similarity hashing compares only real user prompt content.
+pub fn strip_sdk_wrapper_boilerplate(text: &str) -> String {
+    let after_rem = strip_reminders(text);
+    let after_xml = strip_sdk_wrapper_tags(&after_rem);
+    let after_env = strip_environment_section(&after_xml);
+    let kept: Vec<&str> = after_env
+        .split('\n')
+        .filter(|line| !is_sdk_boilerplate_line(line))
+        .collect();
+    kept.join("\n").trim().to_owned()
+}
+
 fn is_b64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'='
 }
@@ -339,7 +458,7 @@ fn decode_b64_text(run: &str) -> Option<String> {
 
 fn expand_once(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
     let mut last = 0usize;
     let mut decoded = 0usize;
     let mut segments = 0usize;
@@ -404,15 +523,23 @@ impl Default for PrepareOptions {
 }
 
 pub fn prepare_intercept_text(text: &str, opts: PrepareOptions) -> String {
-    let mut out = text.to_owned();
-    if opts.strip_reminders {
-        out = strip_reminders(&out);
+    let mut out = Cow::Borrowed(text);
+    if opts.strip_reminders && out.contains('<') {
+        out = Cow::Owned(strip_reminders(&out));
     }
-    if opts.strip_environment {
-        out = strip_environment_section(&out);
+    if opts.strip_environment && out.contains("# Environment") {
+        out = Cow::Owned(strip_environment_section(&out));
     }
     if opts.expand_base64 {
-        out = expand_base64(&out);
+        for _ in 0..MAX_PASSES {
+            match expand_once(&out) {
+                Some(next) if next != out => out = Cow::Owned(next),
+                _ => break,
+            }
+        }
+    }
+    if out.trim().len() == out.len() {
+        return out.into_owned();
     }
     out.trim().to_owned()
 }
@@ -473,6 +600,66 @@ pub fn truncate_first_tokens_utf8(text: &str, max_tokens: usize) -> (&str, usize
         tokens += ascii_run_len.div_ceil(4);
     }
     (text, tokens)
+}
+
+/// Cap `text` to `max_tokens` preserving head (~25%, capped at 2,000 tokens) + tail (~75%)
+/// on UTF-8 character boundaries so both opening framing and the newest turn at the tail
+/// are scanned by JEV.
+pub fn truncate_head_tail_tokens_utf8(text: &str, max_tokens: usize) -> (String, usize) {
+    if text.is_empty() || max_tokens == 0 {
+        return (String::new(), 0);
+    }
+    let (_, total) = truncate_first_tokens_utf8(text, usize::MAX);
+    if total <= max_tokens {
+        return (text.to_owned(), total);
+    }
+    let head_budget = (max_tokens / 4).clamp(1, 2_000);
+    let tail_budget = max_tokens.saturating_sub(head_budget);
+    let (head, head_toks) = truncate_first_tokens_utf8(text, head_budget);
+
+    // Find UTF-8 byte offset where tail `tail_budget` tokens begin.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut tokens = 0usize;
+    let mut ascii_run_len = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            spans.push((idx, tokens));
+        } else if ch.is_ascii() {
+            let prev = if ascii_run_len == 0 {
+                0
+            } else {
+                ascii_run_len.div_ceil(4)
+            };
+            spans.push((idx, tokens + prev));
+            ascii_run_len += 1;
+        } else {
+            if ascii_run_len > 0 {
+                tokens += ascii_run_len.div_ceil(4);
+                ascii_run_len = 0;
+            }
+            spans.push((idx, tokens));
+            tokens += 1;
+        }
+    }
+    if ascii_run_len > 0 {
+        tokens += ascii_run_len.div_ceil(4);
+    }
+    let drop_target = tokens.saturating_sub(tail_budget);
+    let tail_start = spans
+        .iter()
+        .find(|(_, cum)| *cum >= drop_target)
+        .map_or(text.len(), |(pos, _)| *pos)
+        .max(head.len());
+    let tail = &text[tail_start..];
+    let (_, tail_toks) = truncate_first_tokens_utf8(tail, usize::MAX);
+    (
+        format!("{head}\n...[truncated]...\n{tail}"),
+        head_toks + tail_toks,
+    )
 }
 
 static SUSPICIOUS_PREFILL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1350,6 +1537,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reminder_pairs_match_across_unclosed_openers_and_cut_tags() {
+        const A: &str = "0123456789abcdef";
+        const B: &str = "fedcba9876543210";
+        let open = |id: &str| format!("<system-reminder id=\"{id}\">");
+        let close = |id: &str| format!("</system-reminder id=\"{id}\">");
+        // Clipping can end a text right after the quote of a closing tag.
+        let cut = format!("{}x</system-reminder id=\"{A}\"", open(A));
+        let unclosed = "<system-reminder>".repeat(60_000);
+        for (text, expected) in [
+            // An unmatched ID stays literal and does not hide the pair after it.
+            (
+                format!("{}a{}b{}c", open(B), open(A), close(&A.to_uppercase())),
+                format!("{}ac", open(B)),
+            ),
+            // A closing tag before its opener does not count; a repeated ID pairs forward.
+            (
+                format!(
+                    "{}{}a{}b{}c{}d",
+                    close(A),
+                    open(A),
+                    close(A),
+                    open(A),
+                    close(A)
+                ),
+                format!("{}bd", close(A)),
+            ),
+            // Plain and ID tags never close each other.
+            (
+                format!("<system-reminder>a{}b</system-reminder>c", close(A)),
+                "c".to_owned(),
+            ),
+            (cut.clone(), cut),
+            (unclosed.clone(), unclosed),
+        ] {
+            assert_eq!(strip_reminders(&text), expected);
+            let units = vm2_jscompat::string::w(&text);
+            let stripped = vm2_review::prepare::strip_reminders(&units);
+            assert_eq!(vm2_jscompat::string::lossy(&stripped), expected);
+        }
+    }
+
+    #[test]
+    fn long_reminder_search_preserves_unicode_and_mixed_case_offsets() {
+        let prefix = "普通 <文字> λ".repeat(1500);
+        let text = format!("{prefix}<SyStEm-ReMiNdEr>hidden</SYSTEM-REMINDER>后续");
+        let pos = find_reminder_tag(&text, REMINDER_OPEN_PREFIX).unwrap();
+        assert_eq!(pos, prefix.len());
+        assert_eq!(strip_reminders(&text), format!("{prefix}后续"));
+        let partial = format!("{prefix}<SyStEm-ReMiNdEr");
+        assert_eq!(strip_reminders(&partial), partial);
+    }
+
+    #[test]
     fn truncate_first_tokens_utf8_handles_cjk_ascii_emoji_and_8000_cap_from_head_only() {
         // CJK: 1 char = 1 token; ASCII word: len.div_ceil(4)
         let mixed = "你好abcd世界😀";
@@ -1505,5 +1745,26 @@ mod tests {
             .push(gateway_ir::FlatItem::assistant_text(2, "Flat normal reply"));
         let f_out = extract_jev_user_and_attachment_text(None, Some(&flat), true, true);
         assert_eq!(f_out, "Flat real user");
+    }
+
+    #[test]
+    fn strip_sdk_wrapper_boilerplate_removes_wrappers_and_keeps_user_prompt_linearly() {
+        let wrapped = concat!(
+            "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=cli\n",
+            "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+            "<system-reminder id=\"0123456789abcdef\">Shared CLAUDE.md rules</system-reminder id=\"0123456789abcdef\">\n",
+            "<environment_details>\n# VSCode Visible Files\nsrc/main.rs\n</environment_details>\n",
+            "<session-context>\n## GIT STATUS\nBranch: dev\n</session-context>\n",
+            "# Environment\n- Primary working directory: /workspace/app\n- Platform: linux\n\n",
+            "Inspect <answer>42</answer> and explain the cache invalidation race."
+        );
+        assert_eq!(
+            strip_sdk_wrapper_boilerplate(wrapped),
+            "Inspect <answer>42</answer> and explain the cache invalidation race."
+        );
+
+        // Unclosed wrapper tags remain literal text and finish in linear time.
+        let unclosed = "<environment_details>".repeat(5_000);
+        assert_eq!(strip_sdk_wrapper_boilerplate(&unclosed), unclosed);
     }
 }

@@ -123,6 +123,9 @@ pub struct NodeTelemetryUpdate {
     pub active_hours_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_5h_pct: Option<f32>,
+    /// The zero used for admission represents a retired window, not an observed 0%.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_5h_absent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_util_7d_pct: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +207,8 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_sessions_used: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_images_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crag_license_ok: Option<bool>,
@@ -218,6 +223,8 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub runtime_max_concurrency: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_slots: Option<KernelSlots>,
     /// Kernel-wide busy or CLI recovery blocks dispatch including sticky turns.
     /// Pure process-slot exhaustion travels separately in `kernel_ready_slots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +249,12 @@ pub struct NodeTelemetryUpdate {
     /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
+    /// In-process health probe decisions that take precedence over topology snapshots.
+    #[serde(skip)]
+    pub worker_capability_overrides: BTreeMap<String, bool>,
+    /// How long `worker_capability_overrides` stays the worker's live report (in-process only).
+    #[serde(skip)]
+    pub worker_capability_ttl_ms: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -299,9 +312,26 @@ pub struct NodeTelemetryUpdate {
     pub codex_credits_balance: Option<Option<CompactString>>,
     /// Whether the `openai-degraded` plugin has placed this Codex slot into scheduling
     /// restriction (`RestrictReason::OpenaiDegraded`), blocking regular API key traffic while
-    /// exempting admin diagnostics/probes and dedicated image-gen API keys.
+    /// exempting admin diagnostics/probes and image requests regardless of key mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openai_degraded_restricted: Option<bool>,
+    /// Persisted plugin verdict, independent of whether the admission gate is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
+    /// Ranking-only weekly boundary from the control plane (zero clears the fallback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
+    /// Epoch ms of the slot's latest OAuth credential rotation. The control plane keeps it
+    /// current from `vm.claude.refreshed_at`; the data plane compares it with an attempt's
+    /// start time to tell a stale-token 401 from a genuinely rejected credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_rotated_at_ms: Option<u64>,
+    /// Epoch ms at which the upstream attempt behind this update began. The data plane stamps
+    /// it on an `auth_dead` observation: a 401 from an attempt that began before the slot's
+    /// latest rotation reports the access token that rotation replaced, not the credential
+    /// now in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -327,20 +357,6 @@ pub struct TelemetryBatchResponse {
     pub updated: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CacheInvalidateRequest {
-    #[serde(default)]
-    pub prefixes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CacheInvalidateResponse {
-    pub ok: bool,
-    pub invalidated: usize,
-}
-
 /// Persistent daily session creation row mirroring `vm_daily_session_creations`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailySessionCreationDto {
@@ -350,21 +366,6 @@ pub struct DailySessionCreationDto {
     pub session_id: CompactString,
     pub vm_id: CompactString,
     pub created_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesQuery {
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub platform: Option<CompactString>,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ContinuingNodesResponse {
-    pub ok: bool,
-    pub session_id: CompactString,
-    #[serde(default)]
-    pub continuing_node_keys: Vec<NodeKey>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -449,6 +450,9 @@ pub struct AcquireRequest {
     #[serde(default)]
     pub machine_id: Option<CompactString>,
     pub session_id: CompactString,
+    /// Original caller ID of a verified child with a derived scheduling ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_session_id: Option<CompactString>,
     /// Optional previous v1 derived session ID for read-only sticky lookup fallback
     /// during rolling upgrades from v1 to v2 session derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,9 +480,16 @@ pub struct AcquireRequest {
     /// that should preserve degraded (`Standby`) session affinity until the next fresh user turn.
     #[serde(default)]
     pub is_tool_continuation: bool,
+    /// True only when the inbound turn actually ends in a `tool_result` (excludes pure-text
+    /// turns that merely carry `previous_response_id`).
+    #[serde(default)]
+    pub has_trailing_tool_results: bool,
     /// Verified issuing slot for this response, independent of the session's text affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_response_node: Option<NodeKey>,
+    /// Gateway-verified self-contained Responses history, never a wire hint.
+    #[serde(skip)]
+    pub self_contained_responses: bool,
     /// 238 `pool.keep_pin_on_model_gate`: when the session's pinned node is out
     /// only because it cannot serve this model, the request borrows another node
     /// and the session / machine pins stay home.
@@ -526,6 +537,15 @@ pub struct AcquireRequest {
     /// enqueue buffer, and pool/recovery queue waits so scheduling never outlives the caller).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Number of generated images requested by this call (`0` for non-image requests).
+    /// When `> 0`, Codex nodes with an active `daily_image_limit` check and reserve this count
+    /// atomically against their per-account daily image ledger without affecting text requests.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub requested_image_count: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Default for AcquireRequest {
@@ -544,6 +564,7 @@ impl Default for AcquireRequest {
             protocol: CompactString::default(),
             machine_id: None,
             session_id: CompactString::default(),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -554,7 +575,9 @@ impl Default for AcquireRequest {
             exclude_nodes: Vec::new(),
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             keep_pin_on_model_gate: false,
             model_gated_node_keys: Vec::new(),
             skip_session_gate: false,
@@ -568,6 +591,7 @@ impl Default for AcquireRequest {
             model_group: None,
             bypass_model_group_quota: false,
             max_wait_ms: None,
+            requested_image_count: 0,
         }
     }
 }
@@ -630,6 +654,9 @@ impl CodexGrant {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SelectedNodeInfo {
+    /// The exact binding at admission. A later snapshot may already name a new credential.
+    #[serde(skip)]
+    pub gemini_binding: Option<Box<GeminiTurnBinding>>,
     #[serde(skip)]
     pub codex_grant: CodexGrant,
     pub node_key: NodeKey,
@@ -877,6 +904,12 @@ pub struct DrainResponse {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StickyQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_type: Option<NodeType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<CompactString>,
     #[serde(default)]
     pub pool_id: Option<PoolId>,
     #[serde(default)]
@@ -896,6 +929,13 @@ pub struct StickyQuery {
 }
 
 impl StickyQuery {
+    pub fn matches_binding(&self, identity: &str, kind: NodeType, id: &str, key: &str) -> bool {
+        self.identity_id.as_deref().is_none_or(|s| s == identity)
+            && self.node_type.is_none_or(|t| t == kind)
+            && self.node_id.as_deref().is_none_or(|s| s == id)
+            && self.node_key.as_deref().is_none_or(|s| s == key)
+    }
+
     pub fn should_record_reset(&self) -> bool {
         self.record_reset.unwrap_or(true)
     }
@@ -975,6 +1015,15 @@ pub struct LiveSessionEntry {
     pub session_id: CompactString,
     pub inflight: u32,
     pub is_primary: bool,
+    #[serde(default)]
+    pub subagents_running: u32,
+    #[serde(default)]
+    pub subagents_queued: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<CompactString>,
+    /// Codex history display deadline. This entry consumes no idle seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_until_ms: Option<u64>,
 }
@@ -985,6 +1034,27 @@ pub struct LiveModelCooldownEntry {
     pub reason: CompactString,
     pub cooldown_until_ms: u64,
     pub cooldown_left_ms: u64,
+}
+
+/// Requests a slot's kernel can run at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelSlots {
+    /// In the running kernel.
+    pub running: u32,
+    /// After its next reload, with the memory and pids the slot has.
+    pub planned: u32,
+}
+
+/// Why returning sessions get fewer extra requests than `sticky_overflow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickyOverflowLimit {
+    /// The slot's memory, pids or kernel type leave no room. A reload does not help.
+    KernelCapacity,
+    /// The running kernel still has its old limit.
+    KernelNotReloaded,
+    /// The kernel lowered its own limit for now (memory pressure).
+    KernelPressure,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1001,24 +1071,38 @@ pub struct LiveNodeSnapshot {
     pub max_concurrency: u32,
     #[serde(default)]
     pub effective_max_concurrency: u32,
+    /// Extra requests of returning sessions: configured, usable now, and why fewer.
+    #[serde(default)]
+    pub sticky_overflow: u32,
+    #[serde(default)]
+    pub sticky_overflow_usable: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticky_overflow_limit: Option<StickyOverflowLimit>,
     #[serde(default)]
     pub kernel_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_ready_slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_sessions: Option<u32>,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_subagents_per_session: Option<u32>,
     pub sessions: Vec<LiveSessionEntry>,
-    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
-    /// this node is in-flight and later turns of the same session queue behind it).
-    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
-    /// used to project onto every member.
+    /// Requests waiting for THIS node: later turns behind its sticky session gate, and
+    /// pool-queue requests no other node may take. A request another node may still take
+    /// counts only in the pool-level `queue_depth`.
     #[serde(default)]
     pub session_queue_depth: u32,
     #[serde(default)]
     pub recent_rpm: u32,
     pub weight_tier: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_degraded: Option<bool>,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,

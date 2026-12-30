@@ -57,7 +57,9 @@ pub enum ProviderScope {
     Mixed,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Claude,
@@ -216,6 +218,9 @@ pub enum RestrictReason {
     #[serde(rename = "upstream_overloaded")]
     UpstreamOverloaded,
     QuotaGateReached,
+    /// A spent Codex weekly window, distinct from a configured soft threshold.
+    #[serde(rename = "quota_7d_exhausted")]
+    Quota7dExhausted,
     NewSessionsBlocked,
     ActiveHoursRest,
     /// OpenAI Codex frontier slot was placed into scheduling restriction after repeated
@@ -237,6 +242,7 @@ impl RestrictReason {
             Self::RateLimited429 => "rate_limited_429",
             Self::UpstreamOverloaded => "upstream_overloaded",
             Self::QuotaGateReached => "quota_gate_reached",
+            Self::Quota7dExhausted => "quota_7d_exhausted",
             Self::NewSessionsBlocked => "new_sessions_blocked",
             Self::ActiveHoursRest => "active_hours_rest",
             Self::OpenaiDegraded => "openai_degraded",
@@ -364,9 +370,9 @@ impl IntraTierStrategy {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionOverflowPolicy {
-    /// Locked D2 default: spill immediately with zero wait and zero cooldown.
-    #[default]
     SpillImmediately,
+    /// Safe default: wait briefly for the sticky account before spilling to another account.
+    #[default]
     WaitThenSpill,
     Strict,
 }
@@ -410,6 +416,21 @@ pub enum JevProfile {
     Enforce,
     DowngradeOnly,
     BypassTrusted,
+}
+
+/// Pool-level override for Anthropic thinking-signature pool replacement on `zero_inject` pools.
+///
+/// - `Inherit` (default): follow global `routing.anthropic.thinking_signature_pool` settings.
+/// - `On`: force replacement on for Anthropic requests served by this `zero_inject` pool
+///   whenever the global signature library is non-empty (even if global `enabled` is false).
+/// - `Off`: force replacement off for this `zero_inject` pool (even if global `enabled` is true).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingSignatureReplaceMode {
+    #[default]
+    Inherit,
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -471,7 +492,7 @@ pub enum ErrorClass {
 }
 
 /// Pool + model_family + api_key_id isolated session key used by both SessionGate and L1 session_sticks.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct ScopedSessionKey {
     pub pool_id: PoolId,
     pub model_family: ModelFamily,

@@ -32,7 +32,6 @@ use crate::naming::is_local_egress_proxy;
 use crate::socks::{ip_family, normalize_socks_host, socks_endpoint};
 
 pub const PROXY_LABEL_MAX: usize = 64;
-pub const GEMINI_BIND_LIMIT_DEFAULT: f64 = 1.0;
 const PROBE_INTERVALS: [f64; 4] = [5.0, 10.0, 30.0, 60.0];
 
 /// `DEFAULT_CONFIG` (key order as in Node, which is the order `save()` writes).
@@ -46,9 +45,7 @@ pub fn default_pool_config() -> JsObject {
     o.set("disconnect_on_error", false);
     o.set("geo_timeout_ms", 8000.0);
     o.set("follow_proxy_timezone", true);
-    o.set("bind_limit", crate::exit::MAX_VMS_PER_PROXY);
-    o.set("bind_limit_codex", 1.0);
-    o.set("bind_limit_gemini", GEMINI_BIND_LIMIT_DEFAULT);
+    set_bind_limit(&mut o, crate::exit::MAX_VMS_PER_PROXY);
     o.set("dns_primary", "auto");
     o.set("dns_disable_svcb_https", false);
     o.set("ipv6_enabled", false);
@@ -627,6 +624,13 @@ pub fn hydrate_row(row: &JsObject) -> JsObject {
         JsValue::Array(ids.iter().map(|s| JsValue::from(s.as_str())).collect()),
     );
     out.set("bound_vm_id", JsValue::from(ids.first().cloned()));
+    out.set(
+        "retired_for",
+        match crate::exit::parse_retired_for_js(row.get("retired_for")) {
+            Some(list) => JsValue::Array(list),
+            None => JsValue::Null,
+        },
+    );
     out
 }
 
@@ -765,6 +769,10 @@ pub struct ImportResult {
     pub added: Vec<JsObject>,
     /// Every skipped record (`skip_details` is the first 20).
     pub skipped: Vec<JsObject>,
+    /// Ids of the rows the duplicate records matched (by the dedup key, credentials included).
+    pub matched_ids: Vec<String>,
+    /// Rows this import put on the `degraded_pool_ids` list (`extra.degradedPool`).
+    pub degraded_pool_added: usize,
 }
 
 impl ImportResult {
@@ -852,6 +860,8 @@ impl Pool {
         let mut config = default_pool_config();
         if let Some(c) = stored_config {
             config.assign(c);
+            let limit = bind_limit_of(&config);
+            set_bind_limit(&mut config, limit);
         }
         let rows: Vec<JsObject> = rows.iter().map(hydrate_row).collect();
         Self {
@@ -925,7 +935,8 @@ impl Pool {
     // -- import ------------------------------------------------------------
 
     /// `importLines(text, extra)`. `extra` is the route's object (`defaultScheme`,
-    /// `fields`/`proxies`/`entries`, `host`, `port`, `username`, `password`, `ownerUserId`).
+    /// `fields`/`proxies`/`entries`, `host`, `port`, `username`, `password`, `ownerUserId`,
+    /// `degradedPool`: put the new and the matched rows on the `degraded_pool_ids` list).
     pub fn import_lines(&mut self, text: &str, extra: &JsObject) -> ImportResult {
         // proxyScheme(undefined) is 'socks5'; an invalid value falls back to SOCKS5.
         let default_scheme = proxy_scheme(extra.get("defaultScheme")).unwrap_or("socks5");
@@ -1002,7 +1013,103 @@ impl Pool {
             Some(v) => Some(v.clone()),
             None => extra.get("owner_user_id").cloned(),
         };
-        self.import_parsed(&parsed, owner.as_ref())
+        let mut out = self.import_parsed(&parsed, owner.as_ref());
+        if extra.get("degradedPool") == Some(&JsValue::Bool(true)) {
+            let mut ids: Vec<String> = out
+                .added
+                .iter()
+                .map(|r| str_or_empty(r.get("id")))
+                .collect();
+            ids.extend(out.matched_ids.iter().cloned());
+            out.degraded_pool_added = self.add_degraded_pool_ids(&ids);
+        }
+        out
+    }
+
+    /// Put non-local rows on the `degraded_pool_ids` list; returns how many were not on it yet.
+    fn add_degraded_pool_ids(&mut self, ids: &[String]) -> usize {
+        let mut list = degraded_pool_ids_of(&self.config);
+        let before = list.len();
+        for id in ids {
+            let remote = self
+                .pool
+                .row(id)
+                .is_some_and(|r| !is_local_egress_proxy(Some(&JsValue::Object(r.clone()))));
+            if remote && !list.contains(id) {
+                list.push(id.clone());
+            }
+        }
+        let added = list.len() - before;
+        if added > 0 {
+            self.set_degraded_pool_ids(list);
+            self.sync_config();
+        }
+        added
+    }
+
+    /// Whether a degraded slot may be switched to `id` under the list as it is now.
+    pub fn allows_degraded_switch(&self, id: &str) -> bool {
+        let list = degraded_pool_ids_of(&self.config);
+        list.is_empty() || list.iter().any(|x| x == id)
+    }
+
+    fn set_degraded_pool_ids(&mut self, ids: Vec<String>) {
+        self.config.set(
+            "degraded_pool_ids",
+            JsValue::Array(ids.into_iter().map(JsValue::from).collect()),
+        );
+    }
+
+    /// The list after `patch`, `None` when the patch leaves it alone. `degraded_pool_ids`
+    /// replaces it; `degraded_pool_remove`, then `degraded_pool_add`, edit the list as it is
+    /// now, so two administrators keep each other's changes.
+    fn patched_degraded_pool(&self, patch: &JsObject) -> Result<Option<Vec<String>>, PoolError> {
+        let get = |key: &str| patch.get(key).filter(|v| !is_nullish(Some(v)));
+        let replace = get("degraded_pool_ids");
+        let remove = get("degraded_pool_remove");
+        let add = get("degraded_pool_add");
+        if replace.is_none() && remove.is_none() && add.is_none() {
+            return Ok(None);
+        }
+        let mut ids = match replace {
+            Some(v) => self.parse_degraded_pool_ids(v)?,
+            None => degraded_pool_ids_of(&self.config),
+        };
+        if let Some(v) = remove {
+            let gone = parse_id_list(v)?;
+            ids.retain(|id| !gone.contains(id));
+        }
+        if let Some(v) = add {
+            for id in self.parse_degraded_pool_ids(v)? {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// Ids to put on the list: trimmed, without blanks and repeats. A new id must name a
+    /// non-local row; an id already on the list stays valid after its row was deleted.
+    fn parse_degraded_pool_ids(&self, value: &JsValue) -> Result<Vec<String>, PoolError> {
+        let current = degraded_pool_ids_of(&self.config);
+        let ids = parse_id_list(value)?;
+        for id in ids.iter().filter(|id| !current.contains(id)) {
+            let code = match self.pool.row(id) {
+                None => "degraded_pool_proxy_not_found",
+                Some(r) if is_local_egress_proxy(Some(&JsValue::Object(r.clone()))) => {
+                    "degraded_pool_local_unsupported"
+                }
+                Some(_) => continue,
+            };
+            let mut detail = JsObject::new();
+            detail.set("proxy_id", id.as_str());
+            return Err(PoolError::Invalid {
+                code: code.into(),
+                detail: Some(detail),
+            });
+        }
+        Ok(ids)
     }
 
     /// `importParsed(records, { ownerUserId })`. New rows only; existing rows and
@@ -1013,7 +1120,14 @@ impl Pool {
         owner: Option<&JsValue>,
     ) -> ImportResult {
         let mut out = ImportResult::default();
-        let mut existing: Vec<String> = self.pool.rows.iter().map(row_dedup_key).collect();
+        // Dedup key -> id of the first row that has it.
+        let mut existing: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for r in &self.pool.rows {
+            existing
+                .entry(row_dedup_key(r))
+                .or_insert_with(|| str_or_empty(r.get("id")));
+        }
         let svcb = self.config.get("dns_disable_svcb_https") == Some(&JsValue::Bool(true));
         for rec in records {
             let parsed = match rec {
@@ -1036,7 +1150,8 @@ impl Pool {
                 continue;
             }
             let key = parsed.key();
-            if existing.contains(&key) {
+            if let Some(id) = existing.get(&key) {
+                out.matched_ids.push(id.clone());
                 let mut s = JsObject::new();
                 s.set(
                     "line",
@@ -1046,9 +1161,10 @@ impl Pool {
                 out.skipped.push(s);
                 continue;
             }
-            existing.push(key);
+            let id = (self.new_id)();
+            existing.insert(key, id.clone());
             let mut row = JsObject::new();
-            row.set("id", (self.new_id)());
+            row.set("id", id);
             row.set("scheme", parsed.scheme);
             row.set("host", parsed.host.as_str());
             row.set("port", parsed.port);
@@ -1104,37 +1220,22 @@ impl Pool {
 
     // -- operator edits ----------------------------------------------------
 
-    /// `setEnabled(proxyId, enabled)`. Disable = operator quarantine
-    /// (`status: dead`, `last_error: null`) plus `proxy_manually_disabled` holds;
-    /// enable resets the streak. Bindings are untouched either way.
-    pub fn set_enabled(
-        &mut self,
-        proxy_id: &str,
-        on: bool,
-    ) -> Result<(JsObject, Vec<Cascade>), PoolError> {
+    /// Manual disable has no probe error. The controller applies holds from the slot records.
+    pub fn set_enabled(&mut self, proxy_id: &str, on: bool) -> Result<JsObject, PoolError> {
         let idx = self
             .index_of(proxy_id)
             .ok_or_else(|| PoolError::code("proxy_not_found"))?;
         self.replace_identity(proxy_id);
-        let mut cascades = Vec::new();
         let row = &mut self.pool.rows[idx];
         row.set("enabled", on);
+        row.set("last_error", JsValue::Null);
         if on {
             row.set("status", "unknown");
             row.set("consecutive_failures", 0.0);
-            row.set("last_error", JsValue::Null);
         } else {
             row.set("status", "dead");
-            row.set("last_error", JsValue::Null);
-            for vm in bound_vm_ids_of(row) {
-                cascades.push(Cascade::Disable {
-                    vm_id: vm,
-                    reason: "proxy_manually_disabled".into(),
-                    proxy_id: proxy_id.to_string(),
-                });
-            }
         }
-        Ok((row.clone(), cascades))
+        Ok(row.clone())
     }
 
     /// `remove(proxyId)`: the row goes; the slots that listed it keep their
@@ -1330,17 +1431,7 @@ impl Pool {
         if present("ipv6_enabled") && !matches!(patch.get("ipv6_enabled"), Some(JsValue::Bool(_))) {
             return Err(PoolError::code("invalid_ipv6_enabled"));
         }
-        if present("bind_limit_codex")
-            && parse_bind_limit_codex(patch.get("bind_limit_codex")).is_none()
-        {
-            return Err(with_range("invalid_bind_limit_codex", 0.0, 32.0));
-        }
-        if present("bind_limit_gemini") {
-            let n = js_number(patch.get("bind_limit_gemini"));
-            if !is_integer(n) || !(1.0..=32.0).contains(&n) {
-                return Err(with_range("invalid_bind_limit_gemini", 1.0, 32.0));
-            }
-        }
+        let degraded_pool = self.patched_degraded_pool(patch)?;
         if present("dns_primary") {
             let v = patch.get("dns_primary").cloned().unwrap_or(JsValue::Null);
             if !crate::egress::config::valid_dns_primary(&v) {
@@ -1415,22 +1506,13 @@ impl Pool {
             if !is_integer(n) || !(1.0..=32.0).contains(&n) {
                 return Err(with_range("invalid_bind_limit", 1.0, 32.0));
             }
-            self.config.set("bind_limit", n);
-        }
-        if present("bind_limit_codex") {
-            self.config.set(
-                "bind_limit_codex",
-                JsValue::from(parse_bind_limit_codex(patch.get("bind_limit_codex"))),
-            );
-        }
-        if present("bind_limit_gemini") {
-            self.config.set(
-                "bind_limit_gemini",
-                js_number(patch.get("bind_limit_gemini")),
-            );
+            set_bind_limit(&mut self.config, n);
         }
         if let Some(v @ JsValue::Bool(_)) = patch.get("ipv6_enabled") {
             self.config.set("ipv6_enabled", v.clone());
+        }
+        if let Some(ids) = degraded_pool {
+            self.set_degraded_pool_ids(ids);
         }
         self.sync_config();
         Ok(changed)
@@ -1676,13 +1758,42 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// `parseBindLimitCodex(value)`: integer 0–32, else `None` (`''`/nullish too).
-fn parse_bind_limit_codex(v: Option<&JsValue>) -> Option<f64> {
-    if is_nullish(v) || matches!(v, Some(JsValue::String(s)) if s.is_empty()) {
-        return None;
+/// Older clients read these aliases. Only `bind_limit` is writable.
+fn set_bind_limit(config: &mut JsObject, limit: f64) {
+    config.set("bind_limit", limit);
+    config.set("bind_limit_codex", limit);
+    config.set("bind_limit_gemini", limit);
+}
+
+/// `proxy_pool_config.degraded_pool_ids`: the only rows a degraded account may be switched to,
+/// kept out of auto-allocation. Empty (or missing) = no dedicated rows, the whole pool is used.
+/// Ids of deleted rows stay on the list, so losing the last row never reopens the whole pool.
+pub fn degraded_pool_ids_of(config: &JsObject) -> Vec<String> {
+    match config.get("degraded_pool_ids") {
+        Some(JsValue::Array(items)) => id_list(items),
+        _ => Vec::new(),
     }
-    let n = js_number(v);
-    (is_integer(n) && (0.0..=32.0).contains(&n)).then_some(n)
+}
+
+/// A `degraded_pool_*` patch value: an array of strings.
+fn parse_id_list(value: &JsValue) -> Result<Vec<String>, PoolError> {
+    match value {
+        JsValue::Array(items) if items.iter().all(|v| matches!(v, JsValue::String(_))) => {
+            Ok(id_list(items))
+        }
+        _ => Err(PoolError::code("invalid_degraded_pool_ids")),
+    }
+}
+
+/// The string items, trimmed, without blanks and repeats, in order.
+fn id_list(items: &[JsValue]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in items.iter().filter_map(JsValue::as_str).map(js_trim) {
+        if !id.is_empty() && !out.iter().any(|x| x == id) {
+            out.push(id.to_owned());
+        }
+    }
+    out
 }
 
 /// The binding-relevant subset of `proxy_pool_config`.
@@ -1690,6 +1801,7 @@ pub fn pool_config_of(config: &JsObject) -> PoolConfig {
     PoolConfig {
         bind_limit: config.get("bind_limit").cloned().unwrap_or(JsValue::Null),
         ipv6_enabled: config.get("ipv6_enabled") == Some(&JsValue::Bool(true)),
+        degraded_pool_ids: degraded_pool_ids_of(config),
     }
 }
 

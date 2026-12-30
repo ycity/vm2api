@@ -131,20 +131,24 @@ pub struct GeminiPanelDeps {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     /// `DEFAULT_CONTROL_PLANE_VERSION` of the maintenance view.
     pub control_plane_version: Option<String>,
+    /// The official release this process was built as; `None` for source, fork and
+    /// non-release builds, which never sync the host on their own.
+    pub official_release: Option<String>,
+    /// The deployment's install directory as this process sees it, to tell whether a Google host
+    /// was ever installed while the maintenance service cannot be reached.
+    pub install_dir: Option<std::path::PathBuf>,
     /// `geminiSlotPrefs` (one store shared with the scheduler and the background jobs).
     pub prefs: Arc<crate::prefs::SlotPrefs>,
     /// `inventorySwrMs`: `None` = Node's default (2 s against the real host).
     pub inventory_swr_ms: Option<i64>,
     pub clock: Clock,
-    /// Optional container-side Cloud Code Assist validation URL probe config (None = production defaults).
-    pub validation_probe: Option<crate::validation_probe::ValidationProbeConfig>,
 }
 
 impl GeminiPanelDeps {
     pub fn new(host: Arc<dyn HostApi>, maintenance: Arc<dyn MaintenanceApi>) -> Self {
         let clock: Clock = Arc::new(now_ms);
         Self {
-            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory(clock.clone())),
+            prefs: Arc::new(crate::prefs::SlotPrefs::in_memory()),
             host,
             maintenance,
             previews: None,
@@ -183,9 +187,10 @@ impl GeminiPanelDeps {
             geo: None,
             routing: Arc::new(|| Value::Object(serde_json::Map::new())),
             control_plane_version: None,
+            official_release: None,
+            install_dir: None,
             inventory_swr_ms: None,
             clock,
-            validation_probe: None,
         }
     }
 }
@@ -205,13 +210,18 @@ impl EnvCatalog for UnportedCatalog {
             .collect::<Vec<_>>()
         };
         let models = list("models");
+        let call_visible = env
+            .get("call_models")
+            .and_then(Value::as_array)
+            .map(|_| list("call_models"));
         ModelProjection {
             raw_enabled: models.clone(),
+            testable: call_visible
+                .clone()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| models.clone()),
             visible: models,
-            call_visible: env
-                .get("call_models")
-                .and_then(Value::as_array)
-                .map(|_| list("call_models")),
+            call_visible,
             model_efforts: serde_json::Map::new(),
         }
     }
@@ -280,6 +290,9 @@ pub struct GeminiPanel {
     env_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Inventory SWR cache (`inventoryCache`, `inventoryInflight`, `inventoryEpoch`).
     pub(crate) inv: Mutex<envs::InvState>,
+    inventory_observer: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// Bound CPU work independently of the host RPCs and the gateway's Tokio workers.
+    inventory_cpu: Arc<tokio::sync::Semaphore>,
     /// `pendingGeminiSeats`: proxy id -> creates/moves in flight holding a seat.
     pub(crate) pending_seats: Mutex<HashMap<String, usize>>,
     /// `reservedAutoProxyIds` / `reservedAutoProxyIps` (automatic picks in flight).
@@ -290,25 +303,45 @@ pub struct GeminiPanel {
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
     pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
-    /// Recovered verification / appeal URLs per environment id (helps container-only upgrades).
-    pub(crate) resolved_action_urls:
-        Mutex<HashMap<String, crate::validation_probe::CachedActionUrls>>,
+    pub(crate) host_sync: Arc<crate::gemini_host::host_sync::HostSync>,
+    /// Environments with an async post-proxy-bind model discovery already in flight.
+    pub(crate) proxy_discovery_inflight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl GeminiPanel {
+    /// Returns whether the live scheduler health verdict for `id` is currently quarantined.
+    pub fn is_env_quarantined(&self, id: &str) -> bool {
+        let rt = self.deps.scheduler.environment_restriction(id);
+        crate::background::is_quarantined_health_verdict(&rt["liveNode"]["health_verdict"])
+    }
+
+    /// Returns interrupted model tests for the incoming leader to reschedule.
+    pub fn set_model_test_leader(&self, leader: bool) -> Vec<(String, String)> {
+        self.test_runs.set_leader(leader)
+    }
+
     pub fn new(deps: GeminiPanelDeps) -> Self {
         let clock = deps.clock.clone();
+        let host_sync = Arc::new(crate::gemini_host::host_sync::HostSync::new(
+            Arc::clone(&deps.maintenance),
+            deps.official_release.clone(),
+            deps.control_plane_version.clone(),
+            clock.clone(),
+        ));
         Self {
+            host_sync,
             deps,
             last_good: LastGoodInventory::new(),
             env_locks: Mutex::new(HashMap::new()),
             inv: Mutex::new(envs::InvState::default()),
+            inventory_observer: Default::default(),
+            inventory_cpu: Arc::new(tokio::sync::Semaphore::new(2)),
             usage_probe: Mutex::new(None),
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
             onboarding: Arc::default(),
-            resolved_action_urls: Mutex::new(HashMap::new()),
+            proxy_discovery_inflight: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -346,14 +379,25 @@ impl GeminiPanel {
         &self.last_good
     }
 
-    /// `invalidateInventoryCache(envId)`.
     /// `publicBaseUrl` (for the adapter's `sameOriginPost`).
     pub fn public_base_url(&self) -> Option<&str> {
         self.deps.public_base_url.as_deref()
     }
 
-    pub fn invalidate_inventory_cache(&self, _env_id: Option<&str>) {
-        self.inv.lock().invalidate();
+    pub fn on_inventory_invalidated(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.inventory_observer.set(observer);
+    }
+
+    pub fn invalidate_inventory_cache(&self, env_id: Option<&str>) {
+        // Global edits can change model policy, which isn't in the per-row fingerprint.
+        self.invalidate_inventory(env_id.is_some());
+    }
+
+    pub(crate) fn invalidate_inventory(&self, reuse_rows: bool) {
+        self.inv.lock().invalidate(reuse_rows);
+        if let Some(observer) = self.inventory_observer.get() {
+            observer();
+        }
     }
 
     /// `handleGeminiPanel(req, res, pathname)`. `None`: the route is not ported yet (the panel
@@ -386,7 +430,7 @@ impl GeminiPanel {
             }
             return out;
         }
-        let id = resource.map(|(id, _)| id).unwrap_or_default();
+        let (id, sub) = resource.unwrap_or_default();
         let lock = self
             .env_locks
             .lock()
@@ -397,6 +441,13 @@ impl GeminiPanel {
             let _guard = lock.lock().await;
             let out = self.handle_unlocked(req).await;
             self.invalidate_inventory_cache(Some(&id));
+            if out.as_ref().is_some_and(|answer| answer.status == 200) {
+                match (req.method.as_str(), sub.as_deref()) {
+                    ("DELETE", None) => self.last_good.revoke(&id, true),
+                    ("POST", Some("/disable")) => self.last_good.revoke(&id, false),
+                    _ => {}
+                }
+            }
             out
         };
         let mut locks = self.env_locks.lock();
@@ -431,14 +482,30 @@ impl GeminiPanel {
         let jobs = req.method == "POST" && req.path == "/api/panel/gemini/maintenance/jobs";
         let body = jobs.then(|| req.read_body(2048).map_err(|e| e.inner));
         let maint = self.deps.maintenance.clone();
-        let answer = crate::gemini_host::maintenance::handle(
-            &req.method,
-            &req.path,
-            body,
-            self.deps.control_plane_version.as_deref(),
-            |op, body| async move { maint.call(op, body).await },
-        )
-        .await;
+        let synced = match &body {
+            Some(Ok(body)) => self.host_sync.intercept(body).await,
+            _ => None,
+        };
+        let mut answer = match synced {
+            Some(answer) => answer,
+            None => {
+                crate::gemini_host::maintenance::handle(
+                    &req.method,
+                    &req.path,
+                    body,
+                    self.deps.control_plane_version.as_deref(),
+                    |op, body| {
+                        let maint = Arc::clone(&maint);
+                        async move { maint.call(op, body).await }
+                    },
+                )
+                .await
+            }
+        };
+        self.host_sync.annotate(&mut answer.body);
+        if let Some(dir) = &self.deps.install_dir {
+            crate::gemini_host::maintenance::note_host_installed(&mut answer.body, dir);
+        }
         PanelAnswer::json(answer.status, answer.body)
     }
 

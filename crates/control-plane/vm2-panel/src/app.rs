@@ -9,7 +9,7 @@
 //! After: CORS + `x-kin-rewrite` + JSON compression (`json()`, respond.mjs:425-508) and the
 //! post-write hooks (`handlePanel`, panel-routes.mjs:12209-12226).
 
-use crate::acl::{PanelRole, authorize_panel_route};
+use crate::acl::PanelRole;
 use crate::auth::{AuthContext, AuthMode, AuthOutcome, AuthRequest, authenticate};
 use crate::handlers::RequestMeta;
 use crate::lifecycle::Gate;
@@ -42,6 +42,15 @@ pub struct IntegrationDelegated;
 /// server inserts it next to [`IntegrationDelegated`] (P6b: credential clear ownership check).
 #[derive(Clone, Debug)]
 pub struct IntegrationTokenId(pub String);
+
+/// Capabilities supplied by the authenticated in-process dispatcher, never from HTTP headers.
+#[derive(Clone, Default)]
+pub struct IntegrationPermissions {
+    pub read_endpoints: bool,
+    pub read_keys: bool,
+    pub manage_all_keys: bool,
+    pub key_scope_guard: Option<vm2_store::repos::api_keys::KeyScopeGuard>,
+}
 
 /// Optional transport facts the embedding server may attach (`req.socket`).
 #[derive(Clone, Debug, Default)]
@@ -186,7 +195,7 @@ const VM_COLLECTION: &[&str] = &[
     "fleet-update",
     "reconcile-fingerprints",
 ];
-const PROXY_COLLECTION: &[&str] = &["import", "config", "probe"];
+const PROXY_COLLECTION: &[&str] = &["import", "config", "probe", "refresh-helpers"];
 const RESERVED_VM_IDS: &[&str] = &["active", "create", "create-options", "import", "package"];
 
 /// `isValidVmId(id)` (vm-file.mjs:26-34).
@@ -334,10 +343,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
             AuthOutcome::Authenticated(ctx) => {
                 // `plans` never reaches the RBAC check in Node; every other shop route does.
                 let role = ctx.identity().role;
-                if !optional
-                    && route.is_some()
-                    && !authorize_panel_route(m, p, Some(role.as_str())).ok
-                {
+                if !optional && route.is_some() && !state.authorize(m, p, role).ok {
                     return Pre::Respond(json(
                         StatusCode::FORBIDDEN,
                         &crate::response::fail_body("forbidden", "Forbidden"),
@@ -369,6 +375,12 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     if m == "GET" && p == "/api/panel/me" {
         return Pre::Continue(Some(ctx));
     }
+    if p.starts_with("/api/panel/2fa")
+        && matches!(ctx.identity().role, PanelRole::Extension(_))
+        && !state.authorize(m, p, ctx.identity().role).ok
+    {
+        return Pre::Respond(admin_forbidden());
+    }
     // Two-factor management runs before RBAC: every role manages its own second factor.
     if p == "/api/panel/2fa" || p.starts_with("/api/panel/2fa/") {
         let known = matches!(
@@ -392,7 +404,7 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
     }
 
     let identity = ctx.identity();
-    let decision = authorize_panel_route(m, p, Some(identity.role.as_str()));
+    let decision = state.authorize(m, p, identity.role);
     if !decision.ok {
         return Pre::Respond(json(
             StatusCode::FORBIDDEN,
@@ -494,7 +506,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         return finish(post_json(&state, &headers, &method, res).await, false);
     }
 
-    let meta = RequestMeta {
+    let mut meta = RequestMeta {
         method: method.clone(),
         raw_url: raw_url.clone(),
         path: path.clone(),
@@ -504,10 +516,41 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         encrypted: transport.encrypted,
     };
 
-    let auth = match admit(&state, &meta, delegated, upgrade).await {
+    if let Some(ext) = &state.extension
+        && ext.owns_path(&path)
+        && let Some(res) = ext.pre_admit(&state, &meta, &mut req).await
+    {
+        return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+    let mut auth = match admit(&state, &meta, delegated, upgrade).await {
         Pre::Respond(res) => return finish(post_json(&state, &headers, &method, res).await, false),
         Pre::Continue(ctx) => ctx,
     };
+
+    if let (Some(ext), Some(ctx)) = (&state.extension, auth.as_mut())
+        && let Some(res) = ext.pre_handle(&state, ctx, &meta).await
+    {
+        return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+    let key_view = if method == "GET" && path == "/api/panel/api-keys" {
+        state
+            .extension
+            .as_ref()
+            .zip(auth.as_ref())
+            .and_then(|(ext, ctx)| ext.key_view(ctx, &meta))
+    } else {
+        None
+    };
+    let rewrite = state
+        .extension
+        .as_ref()
+        .zip(auth.as_ref())
+        .filter(|(ext, ctx)| ext.rewrite_json_for(ctx, &path))
+        .map(|(ext, ctx)| (ext, ctx.clone()));
+    if rewrite.is_some() || key_view.is_some() {
+        req.headers_mut().remove(header::IF_NONE_MATCH);
+        meta.headers.remove("if-none-match");
+    }
 
     // Node only dispatches the five methods it implements; anything else falls to the 404s.
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
@@ -547,34 +590,104 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
             }
         }
         if method != "GET"
+            && path != crate::mutation::KEY_SCOPE_PREVIEW
             && (path.starts_with("/api/panel/api-keys") || path.starts_with("/api/panel/keys"))
         {
             if let Some(u) = state.usage.as_ref() {
                 u.log_stream.notify_key_ownership_changed();
             }
         }
-        if let Ok(plan) = mutation_plan(&method, &path) {
-            let sync = should_sync_scheduler(&method, &path);
-            if plan.is_some() || sync {
-                state
-                    .mutations
-                    .on_mutation(&method, &path, plan.as_ref(), sync);
+        // Pool writes have no mutation plan, but the key list shows each key's pools. A stale list
+        // would hand the key editor a pool that was just unbound.
+        if method != "GET" && path.starts_with("/api/panel/pools/") {
+            if let Some(d) = state.data.as_ref() {
+                d.key_list_cache.invalidate_namespace("panel");
             }
-            if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    d.key_list_cache.invalidate_namespace("panel");
-                }
-            }
-            // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
-            if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    slots.list_cache.invalidate();
-                }
-            }
+        }
+        invalidate_mutation(&state, &method, &path);
+    }
+    if (rewrite.is_some() || key_view.is_some())
+        && res.status().is_success()
+        && res.status() != StatusCode::NO_CONTENT
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/json"))
+    {
+        let (mut parts, body) = res.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 64 << 20).await else {
+            return finish(crate::response::internal_error(), false);
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return finish(crate::response::internal_error(), false);
+        };
+        if let Some(view) = key_view {
+            let Some(keys) = value["keys"].as_array_mut() else {
+                return finish(crate::response::internal_error(), false);
+            };
+            keys.retain_mut(view);
+            let total = keys.len();
+            let active = keys.iter().filter(|key| key["status"] == "active").count();
+            value["total"] = json!(total);
+            value["active"] = json!(active);
+        }
+        if let Some((ext, ctx)) = rewrite
+            && let Err(rejected) = ext.rewrite_json(&ctx, &path, &mut value).await
+        {
+            return finish(rejected, false);
+        }
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::ETAG);
+        parts.headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        res = Response::from_parts(parts, Body::from(value.to_string()));
+    }
+    if method == "GET" && tracing::enabled!(target: "panel_read", tracing::Level::DEBUG) {
+        let operation = match path.as_str() {
+            "/api/panel/api-keys" => Some("panel_keys"),
+            "/api/panel/risk/aggregated-logs" => Some("risk_usage_logs"),
+            _ => None,
+        };
+        if let Some(operation) = operation {
+            res.extensions_mut().insert(CompressionTiming(operation));
         }
     }
     let res = post_json(&state, &headers, &method, res).await;
     finish(res, false)
+}
+
+pub(crate) fn invalidate_mutation(state: &PanelState, method: &str, path: &str) {
+    if let Ok(plan) = mutation_plan(method, path) {
+        let sync = should_sync_scheduler(method, path);
+        if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                d.key_list_cache.invalidate_namespace("panel");
+            }
+        }
+        // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
+        if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                slots.list_cache.invalidate();
+            }
+        }
+        // So does the `/dashboard` + `/usage` SWR. The panel refetches the dashboard right
+        // after a write; answered from the 5 s / 15 s old entry, a slot just created or an
+        // exit just bound still reads as missing.
+        if let (Some(p), Some(d)) = (plan.as_ref(), state.p10.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                d.pool_cache.invalidate_namespace("panel");
+            }
+        }
+        // A new outer generation must never be populated from a pre-write panel snapshot.
+        if plan.is_some() || sync || (method != "GET" && path.starts_with("/api/panel/pools")) {
+            state
+                .mutations
+                .on_mutation(method, path, plan.as_ref(), sync);
+        }
+    }
 }
 
 /// Merge `Origin` into `vary` and add the CORS headers (`corsHeadersForRequest`).
@@ -659,6 +772,9 @@ fn append_vary(h: &mut HeaderMap, token: &str) {
 
 const JSON_COMPRESS_MIN_BYTES: usize = 1024;
 
+#[derive(Clone)]
+struct CompressionTiming(&'static str);
+
 /// `x-kin-rewrite` on JSON/SSE responses and `json()`'s br/gzip compression for JSON bodies.
 async fn post_json(
     state: &PanelState,
@@ -713,6 +829,10 @@ async fn post_json(
     let Some(encoding) = negotiate_encoding(req_headers.get("accept-encoding")) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
+    let timing = parts
+        .extensions
+        .remove::<CompressionTiming>()
+        .map(|label| (label.0, std::time::Instant::now()));
     let compressed = match encoding {
         "br" => {
             let mut out = Vec::with_capacity(bytes.len() / 4);
@@ -731,6 +851,17 @@ async fn post_json(
             enc.finish().unwrap_or_default()
         }
     };
+    if let Some((operation, start)) = timing {
+        tracing::debug!(
+            target: "panel_read",
+            operation,
+            encoding,
+            compression_us = start.elapsed().as_micros() as u64,
+            input_bytes = bytes.len(),
+            compressed_bytes = compressed.len(),
+            "panel compression"
+        );
+    }
     if compressed.is_empty() || compressed.len() >= bytes.len() {
         return Response::from_parts(parts, Body::from(bytes));
     }
@@ -752,4 +883,338 @@ async fn post_json(
         }
     }
     Response::from_parts(parts, Body::from(compressed))
+}
+
+#[cfg(test)]
+mod mutation_cache_tests {
+    use super::*;
+    use crate::config::{Env, PanelConfig};
+    use crate::p10::P10Deps;
+    use crate::routes::spec::Method;
+    use crate::state::PanelStateBuilder;
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers};
+    use axum::routing::post;
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    struct CheckInvalidated(Arc<P10Deps>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::services::MutationObserver for CheckInvalidated {
+        fn on_mutation(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&crate::mutation::MutationPlan>,
+            _: bool,
+        ) {
+            assert_eq!(
+                self.0.pool_cache.metrics()["l1"]["size"],
+                0,
+                "outer invalidation ran before the dashboard was cleared"
+            );
+            self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn builder(observed: Arc<std::sync::atomic::AtomicBool>) -> PanelStateBuilder {
+        let deps = Arc::new(P10Deps::new(&std::env::temp_dir()));
+        PanelStateBuilder::new(
+            PanelConfig::from_env(Env::from_pairs([
+                ("VM2API_API_KEY", "test-master-key"),
+                ("VM2API_ADMIN_USER", "admin"),
+                ("VM2API_ADMIN_PASSWORD", "test-admin-pass"),
+            ])),
+            Arc::new(MemorySettings::new()),
+            Arc::new(MemoryUsers::new()),
+            Arc::new(MemorySessions::new()),
+        )
+        .mutations(Arc::new(CheckInvalidated(deps.clone(), observed)))
+        .p10(deps)
+    }
+
+    fn state() -> PanelState {
+        builder(Arc::default()).build()
+    }
+
+    struct FailedExit;
+
+    #[async_trait::async_trait]
+    impl crate::handlers::slots::SlotDataSource for FailedExit {
+        async fn records(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> crate::handlers::slots::ListInputs {
+            Default::default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::handlers::slots::patch::SlotPatchRuntime for FailedExit {
+        fn routing(&self) -> Value {
+            json!({})
+        }
+        fn account_limits_changed(&self, _: &Value) {}
+        fn resolve_model(&self, _: &str) -> Option<String> {
+            None
+        }
+        async fn sync_auth_scheme(&self, _: &Value, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn project_kernel_config(&self, _: &Value) -> bool {
+            unreachable!()
+        }
+        async fn push_live_timezone(&self, _: &Value) {
+            unreachable!()
+        }
+        async fn timezone_from_exit(&self, _: &str, _: bool) -> Result<(String, bool), String> {
+            unreachable!()
+        }
+        async fn raise_memory(&self, _: &Value, _: &Value) -> Value {
+            unreachable!()
+        }
+        fn proxy_row(&self, _: &str) -> Option<Value> {
+            Some(json!({"enabled":true}))
+        }
+        async fn rebind_exit(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            degraded_switch: bool,
+        ) -> Result<(), String> {
+            assert!(!degraded_switch, "a manual rebind is not held to the list");
+            Err("rebind_failed".into())
+        }
+        fn user_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn apply_supplier(&self, _: &str, _: &Value, _: Option<&str>) {
+            unreachable!()
+        }
+        fn scheduler_changed(&self) {}
+    }
+
+    #[tokio::test]
+    async fn committed_owner_then_failed_proxy_invalidates_both_layers() {
+        use crate::handlers::slots::{
+            SlotsService, credw::refresh::admin_refresh_tests::test_lifecycle,
+        };
+        let root = std::env::temp_dir().join(format!("partial-patch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let file = root.join("vms/a.json");
+        std::fs::write(&file, r#"{"id":"a","owner_user_id":"old"}"#).unwrap();
+        let svc = SlotsService::new(Arc::new(FailedExit), Arc::new(|| 12345))
+            .with_lifecycle(test_lifecycle(&root))
+            .with_patch_runtime(Arc::new(FailedExit));
+        let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = panel_app(builder(observed.clone()).slots(Arc::new(svc)).build());
+        for path in ["/api/panel/dashboard", "/api/panel/vms"] {
+            for cache in ["miss", "hit"] {
+                let res = send(&app, "GET", path).await;
+                assert_eq!(res.headers()["x-snapshot-cache"], cache);
+            }
+        }
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/api/panel/vms/a")
+            .header("content-type", "application/json")
+            .extension(IntegrationDelegated)
+            .body(Body::from(r#"{"owner_user_id":"new","proxy_id":"p1"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let persisted: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(persisted["owner_user_id"], "new");
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
+        for path in ["/api/panel/dashboard", "/api/panel/vms"] {
+            assert_eq!(
+                send(&app, "GET", path).await.headers()["x-snapshot-cache"],
+                "miss"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_session_limits_follow_the_vendor_range() {
+        use crate::handlers::slots::{
+            SlotsService, credw::refresh::admin_refresh_tests::test_lifecycle,
+        };
+        let root = std::env::temp_dir().join(format!("slot-limits-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let svc = SlotsService::new(Arc::new(FailedExit), Arc::new(|| 12345))
+            .with_lifecycle(test_lifecycle(&root))
+            .with_patch_runtime(Arc::new(FailedExit));
+        let app = panel_app(builder(Arc::default()).slots(Arc::new(svc)).build());
+        for (platform, max) in [("openai", 256), ("anthropic", 20)] {
+            let file = root.join(format!("vms/{platform}.json"));
+            let vm = json!({"id":platform,"platform":platform});
+            std::fs::write(&file, vm.to_string()).unwrap();
+            for (key, field) in [
+                ("max_primary_sessions", "maxPrimarySessions"),
+                ("max_subagents_per_session", "maxSubagentsPerSession"),
+            ] {
+                for value in [max, max + 1] {
+                    let req = Request::builder()
+                        .method("PATCH")
+                        .uri(format!("/api/panel/vms/{platform}"))
+                        .header("content-type", "application/json")
+                        .extension(IntegrationDelegated)
+                        .body(Body::from(json!({(key):value}).to_string()))
+                        .unwrap();
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    // This stub lists no slots, so a saved patch answers 404 instead of the slot.
+                    let refused = res.status() == StatusCode::BAD_REQUEST;
+                    assert_eq!(refused, value > max, "{platform} {key} {value}");
+                    let saved: Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    assert_eq!(saved["policy"][field], max, "{platform} {key} {value}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The panel app with stand-ins for the write handlers under test: the post-write hooks only
+    /// look at the method, the path and the response status, and the real handlers need the slot
+    /// and proxy services a framework state does not have.
+    fn app_with_writes(state: PanelState, create: StatusCode, bind: StatusCode) -> axum::Router {
+        panel_app_with(
+            state,
+            vec![
+                (
+                    Method::Post,
+                    "/api/panel/vms/create",
+                    post(move || async move { create }),
+                ),
+                (
+                    Method::Post,
+                    "/api/panel/proxies/:id/bind",
+                    post(move || async move { bind }),
+                ),
+            ],
+            |r| r,
+        )
+    }
+
+    struct EchoRecovery;
+
+    #[async_trait::async_trait]
+    impl crate::handlers::remediation::RemediationRecoveryHook for EchoRecovery {
+        async fn recover(
+            &self,
+            platform: &str,
+            node_id: &str,
+            _: bool,
+            _: bool,
+        ) -> Result<Value, (StatusCode, &'static str, String)> {
+            Ok(json!({ "platform": platform, "node_id": node_id }))
+        }
+    }
+
+    #[tokio::test]
+    async fn remediation_recovery_accepts_every_platform_it_can_recover() {
+        let app = panel_app(
+            builder(Arc::default())
+                .remediation_recovery(Arc::new(EchoRecovery))
+                .build(),
+        );
+        for (platform, status) in [
+            ("claude", StatusCode::OK),
+            ("gemini", StatusCode::OK),
+            ("codex", StatusCode::OK),
+            ("openai", StatusCode::OK),
+            ("grok", StatusCode::BAD_REQUEST),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/panel/remediation/recover")
+                .header("x-api-key", "test-master-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "platform": platform, "node_id": "n1" }).to_string(),
+                ))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status, "{platform}");
+        }
+    }
+
+    async fn send(app: &axum::Router, method: &str, uri: &str) -> Response {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-api-key", "test-master-key")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    /// `x-snapshot-cache` of a `GET /api/panel/dashboard` answer: `miss` = rebuilt, `hit` = the
+    /// previously cached snapshot.
+    async fn dashboard_cache_status(app: &axum::Router) -> String {
+        let res = send(app, "GET", "/api/panel/dashboard").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.headers()
+            .get("x-snapshot-cache")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// The panel refetches the dashboard right after a write. The snapshot the refetch gets must
+    /// be newer than the write: a slot created or an exit bound a moment ago may not read as
+    /// missing (`invalidateNamespaces(['panel', ...])` covered this in Node).
+    #[tokio::test]
+    async fn successful_write_drops_cached_dashboard_snapshot() {
+        let app = app_with_writes(state(), StatusCode::NO_CONTENT, StatusCode::NO_CONTENT);
+        assert_eq!(dashboard_cache_status(&app).await, "miss");
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/vms/create").await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            dashboard_cache_status(&app).await,
+            "miss",
+            "the dashboard served after a slot write was still the pre-write snapshot"
+        );
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/proxies/px-1/bind")
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            dashboard_cache_status(&app).await,
+            "miss",
+            "the dashboard served after a proxy write was still the pre-write snapshot"
+        );
+    }
+
+    /// Nothing changed on a refused write, so the cached snapshot stays usable.
+    #[tokio::test]
+    async fn refused_write_keeps_cached_dashboard_snapshot() {
+        let app = app_with_writes(state(), StatusCode::CONFLICT, StatusCode::CONFLICT);
+        assert_eq!(dashboard_cache_status(&app).await, "miss");
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+
+        assert_eq!(
+            send(&app, "POST", "/api/panel/vms/create").await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/panel/proxies/px-1/bind")
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(dashboard_cache_status(&app).await, "hit");
+    }
 }

@@ -39,6 +39,7 @@ import {
   COARSE_TAP,
   STATS_RANGES,
   cacheHitClass,
+  detailSinceNote,
   formatTtft,
 } from './stats-format'
 
@@ -72,7 +73,7 @@ type Column = {
   key: SortKey
   header: string
   mono?: boolean
-  /** 未排序时加粗，标记默认的排序口径（后端按 totalCost 降序）。 */
+  /** 未排序时加粗，标记默认的排序口径（后端按 totalActualCost 降序）。 */
   defaultBold?: boolean
   value: (row: LeaderboardEntry) => number | null
   cell: (row: LeaderboardEntry) => ReactNode
@@ -117,15 +118,15 @@ const COLUMNS: Column[] = [
   },
   {
     key: 'totalCost',
-    header: '消耗金额',
+    header: '基础价',
     mono: true,
-    defaultBold: true,
     value: (row) => row.totalCost,
     cell: (row) => formatCurrency(row.totalCost),
   },
   {
     key: 'totalActualCost',
-    header: '实收',
+    header: '实扣',
+    defaultBold: true,
     mono: true,
     value: (row) => row.totalActualCost,
     cell: (row) => formatCurrency(row.totalActualCost),
@@ -165,18 +166,23 @@ const COLUMNS: Column[] = [
 ]
 
 const RANK_STYLES = [
-  [Trophy, 'text-yellow-500', 'default', 'bg-yellow-500 hover:bg-yellow-600'],
+  [
+    Trophy,
+    'text-yellow-500',
+    'default',
+    'bg-yellow-500 hover:bg-yellow-600 max-md:text-black',
+  ],
   [
     Medal,
     'text-gray-400',
     'secondary',
-    'bg-gray-400 text-white hover:bg-gray-500',
+    'bg-gray-400 text-white hover:bg-gray-500 max-md:text-black',
   ],
   [
     Award,
     'text-orange-600',
     'secondary',
-    'bg-orange-600 text-white hover:bg-orange-700',
+    'bg-orange-600 text-white hover:bg-orange-700 max-md:bg-orange-700',
   ],
 ] as const
 
@@ -267,6 +273,9 @@ export function LeaderboardSection({
   const loading = board.isLoading || board.isPlaceholderData
   const err = Boolean(board.error && !board.data)
   const empty = PERIOD_EMPTY[period] ?? '暂无数据'
+  const partialNote = loading
+    ? null
+    : detailSinceNote(board.data?.detailSince, tz)
 
   const boardBody = (
     <>
@@ -290,6 +299,9 @@ export function LeaderboardSection({
         ))}
       </div>
 
+      {partialNote ? (
+        <p className='mb-3 text-xs text-muted-foreground'>{partialNote}</p>
+      ) : null}
       {loading || err || sorted.length === 0 ? (
         <Card
           role={loading ? 'status' : undefined}

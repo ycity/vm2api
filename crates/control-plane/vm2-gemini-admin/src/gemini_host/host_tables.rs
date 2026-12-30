@@ -210,6 +210,11 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         409,
         "这条代理的 Gemini 席位已满，请换一条有空位的代理",
     ),
+    (
+        "gemini_proxy_slash24_conflict",
+        409,
+        "该代理所在的 /24 网段已被其他活跃 Gemini 账号占用，请更换不同网段的代理",
+    ),
     ("gemini_run_not_found", 404, "测试会话不存在或已过期"),
     (
         "gemini_loopback_unavailable",
@@ -275,7 +280,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_payload_source_missing",
         503,
-        "缺少 Gemini 签名载荷，请配置已解包的安装源",
+        "尚未安装 CRAGGemini 内核，订阅后请前往「设置 → Gemini 维护」下载安装",
     ),
     (
         "gemini_payload_incomplete",
@@ -366,6 +371,11 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         "gemini_account_read_failed",
         502,
         "无法通过绑定代理读取 Google 账号信息，请检查代理连通性",
+    ),
+    (
+        "gemini_api_key_retired",
+        400,
+        "Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）",
     ),
     (
         "gemini_api_key_rejected",
@@ -470,7 +480,7 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
     (
         "gemini_subscription_package_unready",
         409,
-        "宿主机尚未安装可信的 CRAGGemini 加密载荷，请前往「设置 → Gemini 维护」安装或修复后再试。",
+        "CRAGGemini 加密载荷或发行公钥未通过校验，请前往「设置 → Gemini 维护」修复后再试。",
     ),
     (
         "gemini_subscription_busy",

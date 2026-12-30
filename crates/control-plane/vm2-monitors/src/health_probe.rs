@@ -14,8 +14,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gateway_proto::is_claude_56_model_id;
 use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
 use vm2_slotjobs::world::BoxFut;
 
@@ -389,6 +390,19 @@ fn n(x: f64) -> Value {
 
 /// `normalizeHealthProbeConfig(raw)`.
 pub fn normalize_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
+    let mut cfg = normalize_base_config(policy, raw);
+    let normalized = vm2_panel::routing::config::normalize_health_probe(raw);
+    for name in PLATFORMS {
+        for &key in vm2_core::routing::vendors::PROBE_FIELDS {
+            if let Some(value) = normalized[name].get(key) {
+                cfg[name][key] = value.clone();
+            }
+        }
+    }
+    cfg
+}
+
+fn normalize_base_config(policy: &ModelPolicy, raw: Option<&Value>) -> Value {
     let src = obj(raw);
     let g = |k: &str| src.and_then(|s| s.get(k));
     let real = obj(g("real"));
@@ -915,7 +929,10 @@ fn slot_allows_model(
                 if *a == b {
                     return true;
                 }
-                if fable51(a) != fable51(&b) || opus55(a) != opus55(&b) {
+                if fable51(a) != fable51(&b)
+                    || opus55(a) != opus55(&b)
+                    || is_claude_56_model_id(a) != is_claude_56_model_id(&b)
+                {
                     continue;
                 }
                 if a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-")) {
@@ -1198,8 +1215,8 @@ fn view_snapshot(snap: Option<&Value>, cfg: &Value, now: f64, next_at: &Value, p
         "next_at": next_at,
         "age_ms": age,
         "cache_ttl_sec": n(cache_ttl_sec(cfg, p)),
-        "cache_models": cfg.get("cache_models").cloned().unwrap_or(json!([])),
-        "cache_model": cfg.get("cache_model").filter(|v| truthy(Some(v))).cloned().unwrap_or(json!("")),
+        "cache_models": cfg[p]["cache_models"],
+        "cache_model": cfg[p]["cache_model"],
     })
 }
 
@@ -1272,9 +1289,9 @@ pub trait HealthWorld: Send + Sync {
     /// `listTargets()` (slot summaries with the account runtime overlay: `_account`,
     /// `cooldown_until`, `cooldown_reason`).
     fn list_targets(&self) -> Vec<Value>;
-    /// `routingConfig.pool.fable_requires_max === true`.
+    /// Only an explicit `false` disables the plan gate.
     fn fable_requires_max(&self) -> bool {
-        false
+        true
     }
     /// `runChat(vm, real)` → the test-chat result (`Err` = it threw, message).
     fn run_chat<'a>(&'a self, vm: &'a Value, real: &'a Value) -> BoxFut<'a, Result<Value, String>>;
@@ -1355,7 +1372,12 @@ impl HealthProbeMonitor {
         let mut g = self.inner.lock();
         let prev: HashMap<&str, bool> = PLATFORMS
             .iter()
-            .map(|p| (*p, g.config[*p]["enabled"] == true))
+            .map(|p| {
+                (
+                    *p,
+                    g.config[*p]["enabled"] == true && g.config[*p]["realtime_probe"] != false,
+                )
+            })
             .collect();
         g.config = normalize_config(&policy, next);
         let cfg = g.config.clone();
@@ -1384,7 +1406,7 @@ impl HealthProbeMonitor {
                         .retain(|(k, _)| keep.contains(k));
                 }
             }
-            let kick = !prev[p] && pc["enabled"] == true;
+            let kick = !prev[p] && pc["enabled"] == true && pc["realtime_probe"] != false;
             g.kicks.insert(p, kick);
         }
     }
@@ -1392,7 +1414,7 @@ impl HealthProbeMonitor {
     /// Whether `start()` would arm this platform's timer: `Some(interval_ms)` or `None`.
     pub fn schedule(&self, p: &str) -> Option<i64> {
         let cfg = self.config();
-        if cfg["realtime_probe"] == false {
+        if cfg[p]["realtime_probe"] == false {
             return None;
         }
         let pc = platform_cfg(&cfg, p);
@@ -1408,13 +1430,13 @@ impl HealthProbeMonitor {
     /// One-shot kick of a platform just enabled by `setConfig` (`run_on_start` honored).
     pub fn take_kick(&self, p: &'static str) -> bool {
         let mut g = self.inner.lock();
-        let run_on_start = g.config["run_on_start"] != false;
+        let run_on_start = g.config[p]["run_on_start"] != false;
         g.kicks.remove(p).unwrap_or(false) && run_on_start
     }
 
     fn next_at_iso(&self, cfg: &Value, st: &PlatformState, p: &str) -> Value {
         let pc = platform_cfg(cfg, p);
-        if cfg["realtime_probe"] == false || pc["enabled"] != true || st.last_run_at == 0 {
+        if pc["realtime_probe"] == false || pc["enabled"] != true || st.last_run_at == 0 {
             return Value::Null;
         }
         json!(iso_ms(
@@ -1555,11 +1577,11 @@ impl HealthProbeMonitor {
         m.insert("enabled".into(), json!(pc["enabled"] == true));
         m.insert(
             "realtime_probe".into(),
-            json!(cfg["realtime_probe"] != false),
+            json!(pc["realtime_probe"] != false),
         );
         m.insert(
             "cache_default_enabled".into(),
-            json!(path(Some(cfg), &["cache_default", "enabled"]) == Some(&Value::Bool(true))),
+            json!(pc["cache_default"]["enabled"] == true),
         );
         m.insert("all_models".into(), json!(pc["all_models"] == true));
         m.insert("probing".into(), json!(st.probing));
@@ -1579,19 +1601,6 @@ impl HealthProbeMonitor {
         let o = self.snapshot("openai", "");
         let g = self.snapshot("google", "");
         json!({ "anthropic": a, "openai": o, "google": g.clone(), "gemini": g })
-    }
-
-    /// `rawSnapshots(platform)`.
-    pub fn raw_snapshots(&self, platform: &str) -> Value {
-        let p = normalize_platform(platform);
-        let g = self.inner.lock();
-        Value::Object(
-            g.states[p]
-                .by_model
-                .iter()
-                .cloned()
-                .collect::<Map<String, Value>>(),
-        )
     }
 
     fn prune(&self, policy: &ModelPolicy, p: &'static str, planned: &[String]) {
@@ -2150,10 +2159,27 @@ impl HealthProbeMonitor {
         body: &Value,
         official: Option<bool>,
     ) -> Decision {
+        self.decide_protocol(
+            headers,
+            body,
+            official,
+            gateway_proto::health_probe::HealthProbeProtocol::AnthropicMessages,
+            &str_or_empty(body.get("model")),
+        )
+    }
+
+    pub fn decide_protocol(
+        &self,
+        headers: &http::HeaderMap,
+        body: &Value,
+        official: Option<bool>,
+        protocol: gateway_proto::health_probe::HealthProbeProtocol,
+        model_s: &str,
+    ) -> Decision {
         let policy = self.world.policy();
-        let cfg = self.config();
-        let model_s = str_or_empty(body.get("model"));
-        let p = health_platform(&model_s);
+        let mut cfg = self.config();
+        let p = health_platform(model_s);
+        vm2_core::routing::vendors::project_probe(&mut cfg, p);
         let now = self.now() as f64;
         let pc = platform_cfg(&cfg, p);
         let global = path(Some(&cfg), &["cache_default", "enabled"]) == Some(&Value::Bool(true));
@@ -2163,22 +2189,16 @@ impl HealthProbeMonitor {
         let hp = gateway_proto::health_probe::HealthProbeConfig::from_routing_json(
             &json!({ "health_probe": cfg }),
         );
-        if !gateway_proto::health_probe::is_health_shape(
-            headers,
-            body,
-            &hp,
-            gateway_proto::health_probe::HealthProbeProtocol::AnthropicMessages,
-            official,
-        ) {
+        if !gateway_proto::health_probe::is_health_shape(headers, body, &hp, protocol, official) {
             return Decision::pass();
         }
-        if !global && !inbound_matches_cache_models(body, &cfg) {
+        if !global && !inbound_matches_cache_models(model_s, &cfg) {
             return Decision::pass();
         }
         let g = self.inner.lock();
         let st = &g.states[p];
         let target = self
-            .find_model_snapshot(&policy, p, st, trim(&model_s), &cfg, now)
+            .find_model_snapshot(&policy, p, st, trim(model_s), &cfg, now)
             .cloned();
         drop(g);
         let live = target
@@ -2236,7 +2256,7 @@ impl HealthProbeMonitor {
                 &self.world.list_targets(),
                 &cfg,
                 p,
-                trim(&model_s),
+                trim(model_s),
                 now,
                 self.world.fable_requires_max(),
             );
@@ -2308,7 +2328,7 @@ fn first_user_text(body: &Value) -> String {
 }
 
 /// `inboundMatchesCacheModels(body, cfg)`.
-fn inbound_matches_cache_models(body: &Value, cfg: &Value) -> bool {
+fn inbound_matches_cache_models(model: &str, cfg: &Value) -> bool {
     let list = cfg
         .get("cache_models")
         .and_then(Value::as_array)
@@ -2325,7 +2345,7 @@ fn inbound_matches_cache_models(body: &Value, cfg: &Value) -> bool {
             .trim()
             .to_owned()
     };
-    let inbound = norm(&str_or_empty(body.get("model")));
+    let inbound = norm(model);
     if inbound.is_empty() {
         return false;
     }
@@ -2413,8 +2433,8 @@ impl vm2_slotjobs::misc::HealthProbePort for HealthProbeMonitor {
             },
         )
     }
-    fn run_on_start(&self) -> Option<bool> {
-        Some(self.config()["run_on_start"] != false)
+    fn run_on_start(&self, p: vm2_slotjobs::misc::ProbePlatform) -> Option<bool> {
+        Some(self.config()[p.name()]["run_on_start"] != false)
     }
 }
 
@@ -2436,19 +2456,6 @@ fn is_gpt_series_id(id: &str) -> bool {
         "",
     ];
     s.starts_with("gpt") && !SKIP[..11].iter().any(|p| s.starts_with(p))
-}
-
-impl HealthProbeMonitor {
-    /// Put a snapshot under a raw key (tests; Node's `decideHealthIntercept` takes any map).
-    pub fn seed_snapshot(&self, platform: &str, key: &str, snap: Value) {
-        let p = normalize_platform(platform);
-        self.inner
-            .lock()
-            .states
-            .get_mut(p)
-            .unwrap()
-            .set(key.to_owned(), snap);
-    }
 }
 
 #[cfg(test)]

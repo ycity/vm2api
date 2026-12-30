@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::{ImageOperation, WireProtocol, resolve_image_model};
 use gateway_store::{ApiKeyAuthRecord, KeyMode};
+use gateway_upstream::InboundEndpointKind;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ impl KeyOperation {
     pub(super) fn classify(req: &Request) -> Self {
         let headers = req.headers();
         let path = req.uri().path();
+        // Reverse proxies may set Connection: upgrade on ordinary HTTP requests.
+        // Only the Upgrade header names a requested protocol switch.
         if [
             "upgrade",
             "sec-websocket-key",
@@ -37,12 +40,6 @@ impl KeyOperation {
         ]
         .iter()
         .any(|name| headers.contains_key(*name))
-            || headers.get_all(header::CONNECTION).iter().any(|v| {
-                v.to_str().is_ok_and(|s| {
-                    s.split(',')
-                        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-                })
-            })
             || url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
                 .any(|(name, _)| name.eq_ignore_ascii_case("_method"))
             || path.contains('%')
@@ -54,7 +51,7 @@ impl KeyOperation {
             (&Method::POST, "/v1/images/generations") => Self::Images(ImageOperation::Generations),
             (&Method::POST, "/v1/images/edits") => Self::Images(ImageOperation::Edits),
             (&Method::POST, "/v1/chat/completions" | "/v1/responses") => Self::Bridge,
-            (&Method::GET, "/v1/me/quota") => Self::SelfQuota,
+            (&Method::GET, "/v1/me/quota" | "/api/usage/token") => Self::SelfQuota,
             (&Method::GET, "/v1/me/usage") => Self::SelfUsage,
             (&Method::GET, _)
                 if (path.starts_with("/v1/models") || path.starts_with("/v1beta/models"))
@@ -161,11 +158,22 @@ fn credentials(headers: &HeaderMap, uri: &Uri) -> Vec<String> {
     tokens
 }
 
+// Keep the original list for the raw count limit and image-only conflict checks.
+// At most eight entries reach this loop. Compare exact bytes in first-seen order
+// without allocating another collection or caching authority across requests.
+fn distinct_credentials(tokens: &[String]) -> impl Iterator<Item = &String> {
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(i, token)| (!tokens[..i].contains(token)).then_some(token))
+}
+
 pub(super) async fn check_credentials(
     state: &GatewayHttpState,
     headers: &HeaderMap,
     uri: &Uri,
     operation: KeyOperation,
+    mut timing: Option<&mut super::CredentialTiming>,
 ) -> Result<Option<ApiKeyAuthRecord>, Response> {
     let tokens = credentials(headers, uri);
     if tokens.is_empty() {
@@ -182,35 +190,37 @@ pub(super) async fn check_credentials(
         )
     };
     let Some(dp) = state.dataplane.as_ref() else {
-        // Pure proxy deployments still accept upstream keys. Image-only keys are
-        // server-issued in the managed sk-vm- namespace, never custom credentials.
-        if state.dataplane_mode == crate::config::DataplaneMode::Off
-            && !tokens.iter().any(|token| token.starts_with("sk-vm-"))
-        {
-            return Ok(None);
-        }
         return Err(unavailable());
     };
     let selected = extract_api_key_token_with_uri(headers, Some(uri));
-    let routing = dp.fleet_store.routing();
-    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let cfg = dp
+        .failover
+        .config()
+        .before_classification(&dp.fleet_store.routing().raw);
     let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
     let mut verified = None;
-    for token in &tokens {
-        let Some(key) =
-            tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
-                .await
-                .map_err(|_| {
-                    localized_error_response(
-                        WireProtocol::OpenAiChat,
-                        504,
-                        "gateway_timeout",
-                        format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
-                    )
-                })?
-                .map_err(|_| unavailable())?
-        else {
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.presented = tokens.len();
+    }
+    for token in distinct_credentials(&tokens) {
+        let began = timing.as_ref().map(|_| std::time::Instant::now());
+        let key = tokio::time::timeout_at(deadline, dp.auth_store.authenticate_api_key(token))
+            .await
+            .map_err(|_| {
+                localized_error_response(
+                    WireProtocol::OpenAiChat,
+                    504,
+                    "gateway_timeout",
+                    format!("pre-commit deadline ({ms}ms) exceeded during authentication"),
+                )
+            })?
+            .map_err(|_| unavailable())?;
+        if let (Some(timing), Some(began)) = (timing.as_deref_mut(), began) {
+            timing.lookup_us += began.elapsed().as_micros() as u64;
+            timing.lookups += 1;
+        }
+        let Some(key) = key else {
             continue;
         };
         if key.key_mode == KeyMode::ImageOnly
@@ -245,7 +255,7 @@ pub(super) async fn dispatch(
             return p2_routes::handle_me_usage(state, dp, req.headers(), req.uri()).await;
         }
         KeyOperation::Models => {
-            let (key, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
+            let (key, _, _) = match super::auth_quota::authenticate_and_gate_quota_inner(
                 dp,
                 None,
                 req.headers(),
@@ -255,6 +265,8 @@ pub(super) async fn dispatch(
                 None,
                 Some(key),
                 operation,
+                None,
+                None,
             )
             .await
             {
@@ -267,8 +279,8 @@ pub(super) async fn dispatch(
         KeyOperation::Bridge | KeyOperation::Images(_) => {}
     }
     let routing = dp.fleet_store.routing();
-    let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
-    let ms = gateway_upstream::effective_pre_commit_deadline_ms(cfg.total_retry_deadline_ms, false);
+    let cfg = dp.failover.config().before_classification(&routing.raw);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
     let start = req
         .extensions()
         .get::<super::IngressStart>()
@@ -315,6 +327,15 @@ pub(super) async fn dispatch(
             "Image model is outside the key allowlist",
         );
     }
+    let vendor = if model.provider == gateway_ir::ImageProvider::Google {
+        "google"
+    } else {
+        "openai"
+    };
+    let selected = dp.fleet_store.routing_for_vendor(routing, vendor);
+    let cfg = dp.failover.config().resolve_with_routing(&selected.raw);
+    let ms = gateway_upstream::effective_image_deadline_ms(cfg.total_retry_deadline_ms);
+    let deadline = start + Duration::from_millis(ms);
     body["model"] = json!(model.id);
     let request = match p2_routes::ImageRequest::parse(body, model, parts.uri.path()) {
         Ok(request) => request,
@@ -341,9 +362,27 @@ pub(super) async fn dispatch(
         );
     }
     let id = format!("img_{}", uuid::Uuid::new_v4().simple());
-    let execute = async {
-        let (key, _) = super::auth_quota::authenticate_and_gate_quota_inner(
-            dp,
+    let bridge = match parts.uri.path() {
+        "/v1/chat/completions" => Some(InboundEndpointKind::OpenAiChatCompletions),
+        "/v1/responses" => Some(InboundEndpointKind::OpenAiResponsesHttp),
+        _ => None,
+    };
+    let keepalive = if request.stream {
+        gateway_upstream::plan_image_keepalive(bridge.as_ref(), &parts.headers, &selected.raw)
+    } else {
+        None
+    };
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let (state, dp) = (state.clone(), dp.clone());
+    let (request_id, plan) = (id.clone(), keepalive.clone());
+    let execute = async move {
+        let (key, _, _) = super::auth_quota::authenticate_and_gate_quota_inner(
+            &dp,
             state.rate_limiter.as_ref(),
             &parts.headers,
             &parts.uri,
@@ -356,27 +395,34 @@ pub(super) async fn dispatch(
             )),
             Some(key),
             operation,
+            None,
+            None,
         )
         .await?;
         request
             .execute(
-                dp,
+                &dp,
                 key,
                 parts,
-                &id,
+                &request_id,
                 state.handover.track_request(),
                 deadline,
+                plan.as_ref(),
             )
             .await
     };
-    let mut response = match tokio::time::timeout_at(deadline, execute).await {
-        Ok(Ok(r) | Err(r)) => r,
-        Err(_) => error(
-            StatusCode::GATEWAY_TIMEOUT,
-            "gateway_timeout",
-            "Image request timed out",
-        ),
-    };
+    let run = Box::pin(async move {
+        match tokio::time::timeout_at(deadline, execute).await {
+            Ok(Ok(r) | Err(r)) => r,
+            Err(_) => error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
+                "Image request timed out",
+            ),
+        }
+    });
+    let mut response =
+        p2_routes::image_keepalive::respond(keepalive, bridge, user_agent, run).await;
     if let Ok(value) = id.parse() {
         response.headers_mut().insert("x-request-id", value);
     }
@@ -469,4 +515,34 @@ fn image_body(
         return Err(image_forbidden());
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_lookup_keeps_original_multiplicity_and_distinct_secrets() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", "synthetic".parse().unwrap());
+        headers.insert("x-goog-api-key", "synthetic".parse().unwrap());
+        headers.insert(header::AUTHORIZATION, "Bearer synthetic".parse().unwrap());
+        let presented = credentials(&headers, &Uri::from_static("/v1/messages"));
+        assert_eq!(distinct_credentials(&presented).count(), 1);
+        assert_eq!(presented.len(), 3);
+
+        headers.append("x-api-key", "Synthetic".parse().unwrap());
+        let uri = Uri::from_static("/v1/models?key=hidden&key=synthetic");
+        let presented = credentials(&headers, &uri);
+        assert_eq!(
+            distinct_credentials(&presented)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["synthetic", "Synthetic", "hidden"]
+        );
+        for _ in 0..8 {
+            headers.append("x-api-key", "synthetic".parse().unwrap());
+        }
+        assert_eq!(credentials(&headers, &uri).len(), 9);
+    }
 }

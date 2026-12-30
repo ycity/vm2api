@@ -43,7 +43,10 @@ pub struct SharedCodexKernelPaths {
 
 impl SharedCodexKernelPaths {
     pub fn for_project(project_root: &Path) -> Self {
-        let run_dir = project_root.join("vms").join("run");
+        Self::in_dir(project_root.join("vms/run"))
+    }
+
+    pub(super) fn in_dir(run_dir: PathBuf) -> Self {
         Self {
             sock_path: run_dir.join("codex-shared-kernel.sock"),
             cfg_path: run_dir.join("codex-shared-kernel.json"),
@@ -57,11 +60,9 @@ impl SharedCodexKernelPaths {
 
 #[derive(Clone, Debug)]
 pub struct PerSlotCodexKernelPaths {
-    pub vm_dir: PathBuf,
     pub run_dir: PathBuf,
     pub sock_path: PathBuf,
     pub cfg_path: PathBuf,
-    pub limit_path: PathBuf,
     pub bin_marker_path: PathBuf,
     pub token_path: PathBuf,
     pub cred_path: PathBuf,
@@ -76,13 +77,11 @@ impl PerSlotCodexKernelPaths {
         Self {
             sock_path: run_dir.join("codex-kernel.sock"),
             cfg_path: run_dir.join("codex-kernel.json"),
-            limit_path: run_dir.join("codex-kernel.limit"),
             bin_marker_path: run_dir.join("codex-kernel.bin"),
             token_path: run_dir.join("internal.token"),
             cred_path: vm_dir.join("codex-credentials.json"),
             installation_id_path: run_dir.join("codex-installation-id"),
             log_path: run_dir.join("codex-kernel.log"),
-            vm_dir,
             run_dir,
         }
     }
@@ -238,31 +237,7 @@ pub(super) fn max_request_bytes_for_routing(routing: &Value) -> u64 {
 }
 
 pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
-    let root = routing
-        .get("routing")
-        .filter(|v| v.is_object())
-        .unwrap_or(routing);
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = root
-        .get("codex")
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = root
-        .get("codex")
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    if ws_off || codex_ws_off || explicit_http {
-        "http"
-    } else {
-        "prefer_websocket"
-    }
+    gateway_proto::resolve_codex_upstream_transport(routing)
 }
 
 fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
@@ -524,12 +499,15 @@ pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
 
 pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
     let mut map = Map::new();
+    // Even an older daemon must never fall back to its implicit shared target.
+    map.insert("warm_target".into(), json!(0));
     map.insert("global_connecting".into(), json!(0u64));
     map.insert("proxy_connecting".into(), json!(0u64));
     map.insert("proxy_retries_per_second".into(), json!(8u64));
     map.insert("proxy_connections".into(), json!(0u64));
     map.insert("fallback_after_ms".into(), json!(800u64));
-    map.insert("read_idle_ms".into(), json!(300_000u64));
+    // A single high-effort Codex step can stay silent for well over five minutes.
+    map.insert("read_idle_ms".into(), json!(1_200_000u64));
     map.insert("max_age_ms".into(), json!(3_300_000u64));
     map.insert("idle_ttl_ms".into(), json!(240_000u64));
     map.insert("idle_limit".into(), json!(0u64));
@@ -576,16 +554,45 @@ pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
-/// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
-/// the kernel honours it only with `test_endpoints` on, which also forces it here.
-pub(super) fn build_shared_kernel_config_doc(
-    sock_path: &Path,
-    token: &str,
-    oauth_token_url: Option<&str>,
-) -> Value {
-    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
+fn shared_ws_limits(routing: &Value) -> Value {
+    let mut ws = default_codex_ws_limits_json(Some(routing));
+    ws.as_object_mut().unwrap().extend(warm_settings(routing));
+    ws
 }
 
+pub(super) fn warm_settings(routing: &Value) -> Map<String, Value> {
+    let mut ws = Map::new();
+    let legacy;
+    let policy = if routing["vendors"].is_object() {
+        &routing["vendors"]["openai"]
+    } else {
+        legacy = vm2_core::routing::vendors::legacy_policy(routing, "openai");
+        &legacy
+    };
+    let session = &policy["session"];
+    let number = |v: &Value| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as u64);
+    ws.insert("warm_target".into(), json!(0));
+    ws.insert(
+        "sticky_ttl_ms".into(),
+        json!(if session["enabled"] == false {
+            0
+        } else {
+            number(&session["session_ttl_seconds"])
+                .unwrap_or(3600)
+                .min(604_800)
+                * 1000
+        }),
+    );
+
+    ws.insert(
+        "warm_account_limit".into(),
+        json!(vm2_schedcfg::codex::warm_account_limit(routing)),
+    );
+    ws
+}
+
+/// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
+/// the kernel honours it only with `test_endpoints` on, which also forces it here.
 pub fn build_shared_kernel_config_doc_with_routing(
     sock_path: &Path,
     token: &str,
@@ -599,7 +606,7 @@ pub fn build_shared_kernel_config_doc_with_routing(
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
-        "ws_limits": default_codex_ws_limits_json(routing),
+        "ws_limits": routing.map_or_else(|| default_codex_ws_limits_json(None), shared_ws_limits),
         "ingress_limits": default_codex_ingress_limits_json(routing),
         "test_endpoints": test_endpoints,
     });

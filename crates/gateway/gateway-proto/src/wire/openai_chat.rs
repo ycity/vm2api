@@ -26,7 +26,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -187,7 +187,9 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
     {
         self.0.pending_trailing_assistant_tail = None;
         let mut role = String::new();
-        let mut msg_texts: Vec<String> = Vec::new();
+        // Role can follow content. Borrow plain JSON strings until this
+        // message is classified, owning only strings unescaped by serde.
+        let mut msg_texts: Vec<std::borrow::Cow<'de, str>> = Vec::new();
         let mut has_explicit_reasoning = false;
 
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -228,9 +230,9 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
                 let visible = if !has_explicit_reasoning {
                     split_leading_think_outside_fences(&t)
                         .map(|(_, rest)| rest)
-                        .unwrap_or(t.as_str())
+                        .unwrap_or(t.as_ref())
                 } else {
-                    t.as_str()
+                    t.as_ref()
                 };
                 if !visible.is_empty() {
                     push_bounded_tail(&mut assistant_tail, visible);
@@ -261,12 +263,12 @@ impl<'de> Visitor<'de> for SingleChatMsgFactsSeed<'_> {
     }
 }
 
-struct ChatContentFactsSeed<'a> {
+struct ChatContentFactsSeed<'a, 'de> {
     facts: &'a mut ChatStreamingFacts,
-    texts: &'a mut Vec<String>,
+    texts: &'a mut Vec<std::borrow::Cow<'de, str>>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_, 'de> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -277,7 +279,7 @@ impl<'de> de::DeserializeSeed<'de> for ChatContentFactsSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
+impl<'de> Visitor<'de> for ChatContentFactsSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -292,16 +294,23 @@ impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
         Ok(())
     }
 
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.into());
+        }
+        Ok(())
+    }
+
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v.to_owned());
+            self.texts.push(v.to_owned().into());
         }
         Ok(())
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v);
+            self.texts.push(v.into());
         }
         Ok(())
     }
@@ -326,12 +335,12 @@ impl<'de> Visitor<'de> for ChatContentFactsSeed<'_> {
     }
 }
 
-struct ChatPartFactsSeed<'a> {
+struct ChatPartFactsSeed<'a, 'de> {
     facts: &'a mut ChatStreamingFacts,
-    texts: &'a mut Vec<String>,
+    texts: &'a mut Vec<std::borrow::Cow<'de, str>>,
 }
 
-impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_> {
+impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_, 'de> {
     type Value = ();
 
     fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
@@ -342,16 +351,23 @@ impl<'de> de::DeserializeSeed<'de> for ChatPartFactsSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
+impl<'de> Visitor<'de> for ChatPartFactsSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a Chat content part")
     }
 
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<(), E> {
+        if !v.is_empty() {
+            self.texts.push(v.into());
+        }
+        Ok(())
+    }
+
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
         if !v.is_empty() {
-            self.texts.push(v.to_owned());
+            self.texts.push(v.to_owned().into());
         }
         Ok(())
     }
@@ -394,7 +410,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
         match ptype.as_str() {
             "text" | "refusal" | "" => {
                 if let Some(t) = text_val {
-                    self.texts.push(t);
+                    self.texts.push(t.into());
                 }
             }
             "image_url" | "input_image" => {
@@ -581,6 +597,13 @@ fn extract_chat_facts_streaming(
 
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_chat_dom(&body, headers)
+}
+
+pub(crate) fn parse_chat_dom(
+    body: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let raw_obj = body.as_object().ok_or_else(|| {
         WireError::InvalidRequest("OpenAI Chat body must be a JSON object".into())
     })?;
@@ -787,7 +810,7 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
 
     preview.apply_to(&mut facts);
     facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
-    if is_agy_cli_identity_text(&facts.system_preview) {
+    if !facts.client_origin.is_agy_cli() && is_agy_cli_identity_text(&facts.system_preview) {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     }
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
@@ -1460,6 +1483,44 @@ fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatM
     }
 }
 
+fn validate_chat_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if pobj.get("type").and_then(Value::as_str) != Some("file") {
+        return Ok(());
+    }
+    let Some(file) = pobj.get("file").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(raw) = file.get("file_data").and_then(Value::as_str).map(str::trim) else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let filename = file.get("filename").and_then(Value::as_str);
+    let declared = file
+        .get("mime_type")
+        .or_else(|| file.get("mimeType"))
+        .and_then(Value::as_str);
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if declared.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
+        || filename.is_some_and(looks_like_pdf)
+        || looks_like_pdf(raw)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF file_data references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_chat_user_content(
     content: Option<&Value>,
     seen_assistant: bool,
@@ -1516,7 +1577,22 @@ fn parse_chat_user_content(
                     }
                     "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
                     | "video_url" | "file" => {
+                        validate_chat_media_part(pobj)?;
                         if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role: FlatRole::User,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    "resource" | "resource_link" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role: FlatRole::User,
@@ -1581,8 +1657,15 @@ fn extract_chat_tool_result_content(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_chat_media_part(ptype, pobj) {
-                    attachments.push(media);
+                } else {
+                    validate_chat_media_part(pobj)?;
+                    if let Some(media) = parse_chat_media_part(ptype, pobj) {
+                        attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
@@ -1992,6 +2075,7 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             FlatStreamEvent::ThinkingStart { .. }
             | FlatStreamEvent::SealedThinking { .. }
             | FlatStreamEvent::TextCitation { .. }
+            | FlatStreamEvent::ItemMeta { .. }
             | FlatStreamEvent::SearchResult { .. } => {}
             FlatStreamEvent::MediaOutput { media, .. } => {
                 if let Some(md) = markdown_image_for_media(&media) {
@@ -2291,8 +2375,9 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+    if cache_read > 0 || u.openai_write.is_some() || u.image_input_tokens.is_some_and(|v| v > 0) {
         let mut details = Map::new();
+        u.write_openai_cache(&mut details);
         if cache_read > 0 {
             details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
         }

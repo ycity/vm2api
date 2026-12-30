@@ -27,7 +27,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use vm2_admission::classify::ClientClass;
+use std::time::Duration;
+use vm2_admission::classify::{ClientClass, is_claude_desktop_connection_probe};
+use vm2_admission::client_release_guard::{
+    ClientReleaseStore, ClientVersionGateConfig, VersionGateAction, client_version_outdated_error,
+    evaluate_client_version_gate,
+};
 use vm2_admission::gate::{
     MessagesAdmission, MessagesGateInput, blocked_client_rejection, count_tokens_rejection,
     desktop_probe_response,
@@ -43,14 +48,14 @@ use vm2_gate::config::GateConfig;
 use vm2_gate::decision::Decision;
 use vm2_gate::request::{ClassifierPurpose, GateRequest};
 use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu, Judge};
-use vm2_gate::usage_sink::StoreUsageSink;
+use vm2_gate::usage_sink::{StoreUsageSink, UsageWriter};
 use vm2_jscompat::json::{Object as JsObject, Value as JsValue, parse as js_parse};
 use vm2_review::distill::DistillRules;
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
 use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
-use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
+use vm2_risk::gate::{RememberRefusal, RememberRefusalOutcome, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
 use vm2_risk::policy::{
     REFUSAL_DEVICE_BLOCK_SETTING, REFUSAL_GUARD_SETTING, REFUSAL_SESSION_BLOCK_SETTING,
@@ -98,6 +103,56 @@ pub struct PreDispatchBodyContext<'a> {
     pub normalized_flat: Option<&'a NormalizedFlatRequest>,
 }
 
+/// Immutable input for both refusal checks and the gate. Policy snapshots, identity
+/// bans and cooldowns must still be read at each check, even within one request.
+pub(crate) struct PreparedReview {
+    inbound: JsValue,
+    headers: JsValue,
+    raw_projection: bool,
+}
+
+impl PreparedReview {
+    pub(crate) fn new(
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Self {
+        Self {
+            inbound: build_review_body_for_protocol(
+                protocol,
+                model,
+                body_ctx.and_then(|c| c.inbound_json),
+                body_ctx.and_then(|c| c.normalized_flat),
+                fallback_tail_text,
+            ),
+            headers: headers_map_to_js(headers, device_trusted),
+            raw_projection: body_ctx
+                .and_then(|ctx| ctx.inbound_json)
+                .is_some_and(JsonValue::is_object)
+                && !protocol.to_ascii_lowercase().contains("openai"),
+        }
+    }
+
+    fn user_document(
+        &self,
+        cfg: &GateConfig,
+        ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Vec<u16> {
+        // The native projection is already the raw JSON. OpenAI projections can
+        // differ and still need the original body for the user-only judge.
+        if self.raw_projection {
+            return vm2_review::document::jev_user_only_document(
+                Some(&self.inbound),
+                Some(&self.inbound),
+            );
+        }
+        build_user_only_jev_document(&self.inbound, cfg, ctx)
+    }
+}
+
 /// Input for inbound Claude client admission (`vm2-admission`).
 pub struct ClaudeAdmissionCheck<'a> {
     pub headers: &'a HeaderMap,
@@ -112,6 +167,22 @@ pub struct ClaudeAdmissionCheck<'a> {
     pub is_count_tokens: bool,
     pub panel_diagnostics: bool,
     pub request_id: &'a str,
+}
+
+/// Reuse admission's billing/UA, persona, tool and task checks for scheduler routing.
+pub fn is_agent_progress_label_query(
+    headers: &HeaderMap,
+    body: &JsonValue,
+    verified: bool,
+) -> bool {
+    use vm2_admission::classify::{classify_allowed_claude_client, official_side_query};
+    let headers = NodeHeaders::from_header_map(headers);
+    // With client policy off, admission short-circuits and the legacy verifier
+    // may miss a beta-less label. Recheck locally; never promote client origin.
+    official_side_query(&headers, body) == "agent_progress_label"
+        && (verified
+            || classify_allowed_claude_client(&headers, body, false)
+                == Some(ClientClass::ClaudeCode))
 }
 
 /// Outcome of inbound Claude client admission (`vm2-admission`).
@@ -144,16 +215,152 @@ pub struct UpstreamRefusalRememberInput<'a> {
     pub inbound_json: &'a JsonValue,
     pub headers: &'a BTreeMap<String, String>,
     pub request_id: &'a str,
+    /// Canonical principal id (from `gateway_store::canonical_principal_id`) so T+0
+    /// `ChunkGuardIndex` single-principal isolation matches `evaluate_tier1_chunks`.
+    pub principal_id: Option<&'a str>,
     pub http_status: u16,
     pub error_code: Option<&'a str>,
     pub error_message: &'a str,
     pub stop_reason: Option<&'a str>,
     pub device_trusted: bool,
     pub is_auto_mode_classifier: bool,
+    /// Scope platform of the account that refused (`claude`, `gpt`, `google`, `api`).
+    pub platform: &'a str,
+}
+
+/// See [`vm2_review::refusal::is_low_signal_text`].
+pub(crate) fn is_low_signal_text(text: &str) -> bool {
+    vm2_review::refusal::is_low_signal_text(&vm2_jscompat::string::w(text))
+}
+
+/// Identify Claude Code non-human background prompts directly on a `serde_json::Value` body.
+/// Fast-rejects requests whose last user message cannot match before delegating to
+/// [`vm2_review::refusal::client_background_template_of`] for full attachment and regex checks.
+pub fn client_background_template_of_json(inbound: &JsonValue) -> Option<&'static str> {
+    let last = inbound.get("messages")?.as_array()?.last()?;
+    if last.get("role").and_then(JsonValue::as_str) != Some("user") {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut candidate = false;
+    let check_prefix = |s: &str| {
+        let trimmed = s.trim_start();
+        trimmed.len() >= 18
+            && (trimmed
+                .get(..17)
+                .is_some_and(|h| h.eq_ignore_ascii_case("[suggestion mode:"))
+                || trimmed
+                    .get(..25)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("describe your most recent"))
+                || trimmed
+                    .get(..21)
+                    .is_some_and(|h| h.eq_ignore_ascii_case("the user stepped away")))
+    };
+    match last.get("content") {
+        Some(JsonValue::String(s)) => {
+            total = s.len();
+            candidate = check_prefix(s);
+        }
+        Some(JsonValue::Array(blocks)) => {
+            for b in blocks {
+                if b.get("type").and_then(JsonValue::as_str) == Some("text")
+                    && let Some(s) = b.get("text").and_then(JsonValue::as_str)
+                {
+                    total = total.saturating_add(s.len());
+                    if !candidate && check_prefix(s) {
+                        candidate = true;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !candidate || total == 0 || total > vm2_review::refusal::CLIENT_BACKGROUND_MAX_CHARS * 4 {
+        return None;
+    }
+    let js = to_js(inbound);
+    vm2_review::refusal::client_background_template_of(Some(&js), None)
+}
+
+// The JS guard inspects the last *distinct* ask. For plain text conversations
+// prove it is unique before skipping the full UTF-16 projection. Attachment,
+// mixed and ambiguous payloads still go through the original guard.
+fn plain_last_ask(body: &JsonValue) -> Option<&str> {
+    fn text(turn: &JsonValue) -> Option<&str> {
+        if turn.get("role")?.as_str()? != "user" || turn.get("type").is_some_and(|t| t != "message")
+        {
+            return None;
+        }
+        let s = match turn.get("content")? {
+            JsonValue::String(s) => s.as_str(),
+            JsonValue::Array(parts) if parts.len() == 1 && parts[0].get("type")? == "text" => {
+                parts[0].get("text")?.as_str()?
+            }
+            _ => return None,
+        };
+        s.is_ascii().then_some(s)
+    }
+    // Equal normalized ASCII asks must agree after removing *all* JS
+    // whitespace. A false positive here only sends us to the full guard.
+    fn significant(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != 11)
+            .map(|b| b.to_ascii_lowercase())
+    }
+    if body.get("contents").is_some() || body.get("request").is_some() {
+        return None;
+    }
+    let (last, history) = body.get("messages")?.as_array()?.split_last()?;
+    let ask = text(last)?;
+    significant(ask).next()?;
+    for turn in history {
+        if turn.get("role")?.as_str()? == "assistant" {
+            continue;
+        }
+        if significant(text(turn)?).eq(significant(ask)) {
+            return None;
+        }
+    }
+    Some(ask)
+}
+
+/// See [`vm2_review::refusal::is_low_signal_request`]; `fallback_text` stands in for a missing body.
+pub(crate) fn is_low_signal_inbound(inbound: Option<&JsonValue>, fallback_text: &str) -> bool {
+    match inbound {
+        Some(body) => plain_last_ask(body)
+            .map(is_low_signal_text)
+            .unwrap_or_else(|| {
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(body)), None)
+            }),
+        None => is_low_signal_text(fallback_text),
+    }
+}
+
+/// Scope platform of a selected account.
+pub fn account_platform(account: Option<&JsonValue>) -> &'static str {
+    vm2_review::jev::scope::scope_platform_of(account.map(to_js).as_ref())
 }
 
 fn to_js(v: &JsonValue) -> JsValue {
-    js_parse(&v.to_string()).unwrap_or(JsValue::Null)
+    // The ingress parser has already validated JSON. Preserve JS numeric
+    // conversion and property ordering without rendering and parsing it again.
+    match v {
+        JsonValue::Null => JsValue::Null,
+        JsonValue::Bool(b) => JsValue::Bool(*b),
+        JsonValue::Number(n) => n
+            .as_f64()
+            .map(JsValue::Number)
+            .unwrap_or_else(|| js_parse(&n.to_string()).unwrap_or(JsValue::Null)),
+        JsonValue::String(s) => JsValue::str(s),
+        JsonValue::Array(a) => JsValue::Array(a.iter().map(to_js).collect()),
+        JsonValue::Object(fields) => {
+            let mut obj = JsObject::new();
+            for (key, value) in fields {
+                obj.set(key, to_js(value));
+            }
+            JsValue::Object(obj)
+        }
+    }
 }
 
 fn from_js(v: &JsValue) -> JsonValue {
@@ -277,6 +484,12 @@ fn build_gate_config_from_snapshot(
         if let Some(v) = snapshot.settings.get(key) {
             reads.insert(key, to_js(v));
         }
+    }
+    if !reads.contains_key(REFUSAL_SIMILARITY_VALUE_SETTING) {
+        reads.insert(
+            REFUSAL_SIMILARITY_VALUE_SETTING,
+            JsValue::Number(crate::minhash::REFUSAL_SIMILARITY * 100.0),
+        );
     }
     let env_flag = ["VM2API_REFUSAL_GUARD", "REFUSAL_GUARD", "KIN_REFUSAL_GUARD"]
         .iter()
@@ -638,12 +851,45 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
 }
 
 /// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
-/// receives ONLY the pure user+attachment first-8,000-token document (`jev_user_only_document`),
+/// receives ONLY the pure user+attachment 8,000-token document (`jev_user_only_document`),
 /// excluding system prompts, developer messages, and assistant/tool history.
 struct UserOnlyJevJudge {
     inner: Arc<JevClient>,
     builtins: Arc<JevBuiltins>,
-    user_docs: Arc<DashMap<String, Vec<u16>>>,
+    user_docs: Arc<DashMap<String, UserDoc>>,
+}
+
+#[derive(Clone)]
+struct UserDoc {
+    text: Vec<u16>,
+    /// Pass reason when `text` holds nothing to review.
+    empty_reason: &'static str,
+}
+
+impl UserDoc {
+    /// Largest request searched again for text the clipped view lost.
+    const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+    /// `clipped_from` is the complete body and its raw size when `text` was read from a
+    /// clipped view.
+    fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
+        use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
+        let has_text = |body| {
+            let text = crate::text_prepare::extract_jev_user_and_attachment_text(
+                Some(body),
+                None,
+                true,
+                false,
+            );
+            !text.trim().is_empty()
+        };
+        let empty_reason = match clipped_from.filter(|_| user_only_doc_has_no_user_text(&text)) {
+            Some((_, bytes)) if bytes > Self::RECHECK_MAX_BYTES => PREFIX_UNVERIFIED,
+            Some((body, _)) if has_text(body) => PREFIX_CLIPPED,
+            _ => "user_empty",
+        };
+        Self { text, empty_reason }
+    }
 }
 
 fn user_only_doc_has_no_user_text(doc: &[u16]) -> bool {
@@ -705,12 +951,12 @@ impl Judge for UserOnlyJevJudge {
                     vm2_review::jev::config::JevConfig::from_raw(&self.builtins, Some(cfg));
                 let jev_active = jev_cfg.enabled
                     && !vm2_review::jev::config::decision_url(&jev_cfg.base_url).is_empty();
-                if jev_active && user_only_doc_has_no_user_text(&user_doc) {
-                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                if jev_active && user_only_doc_has_no_user_text(&user_doc.text) {
+                    return vm2_review::jev::verdict::Verdict::pass(user_doc.empty_reason);
                 }
                 let verdict = self
                     .inner
-                    .classify_raw_prepared(&user_doc, None, Some(cfg), signal)
+                    .classify_raw_prepared(&user_doc.text, None, Some(cfg), signal)
                     .await;
                 if jev_active
                     && verdict.is_pass()
@@ -718,7 +964,7 @@ impl Judge for UserOnlyJevJudge {
                         .reason()
                         .is_some_and(|r| vm2_jscompat::string::eq_str(r, "skip"))
                 {
-                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                    return vm2_review::jev::verdict::Verdict::pass(user_doc.empty_reason);
                 }
                 verdict
             } else {
@@ -731,7 +977,7 @@ impl Judge for UserOnlyJevJudge {
 }
 
 struct UserDocCleanupGuard<'a> {
-    map: &'a DashMap<String, Vec<u16>>,
+    map: &'a DashMap<String, UserDoc>,
     key: &'a str,
 }
 
@@ -759,7 +1005,7 @@ fn build_user_only_jev_document(
             cfg.jev.strip_reminders,
             cfg.jev.expand_base64,
         );
-        let (head, _) = crate::text_prepare::truncate_first_tokens_utf8(
+        let (head, _) = crate::text_prepare::truncate_head_tail_tokens_utf8(
             &extracted,
             crate::text_prepare::JEV_MAX_READING_TOKENS,
         );
@@ -771,16 +1017,55 @@ fn build_user_only_jev_document(
     vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
 }
 
+// Share the existing review pool. Acquire before copying any body and keep
+// the permit inside the job so cancellation can't accumulate orphan copies.
+pub(crate) struct DuplicateCpu {
+    cpu: Arc<dyn CpuRunner>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl DuplicateCpu {
+    pub(crate) fn new(cpu: Arc<dyn CpuRunner>) -> Self {
+        Self {
+            cpu,
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    pub(crate) async fn digest(&self, body: &JsonValue, fallback: &str) -> Option<String> {
+        use crate::traffic_guard::duplicate_digest;
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return duplicate_digest(Some(body), fallback);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let owned = body.clone();
+        let text = fallback.to_owned();
+        self.cpu.run(Box::new(move || {
+            let _slot = slot;
+            if !tx.is_closed() {
+                let _ = tx.send(duplicate_digest(Some(&owned), &text));
+            }
+        }));
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!("review worker dropped duplicate digest; recomputing inline");
+                duplicate_digest(Some(body), fallback)
+            }
+        }
+    }
+}
+
 /// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
+    pub(crate) duplicate_cpu: DuplicateCpu,
     store: Vm2RiskStore,
     snapshot_store: Arc<dyn RiskDataStore>,
     index: Arc<RiskIndex>,
     writer: Arc<RiskWriter>,
     gate: Arc<Gate>,
     client: Arc<JevClient>,
-    user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
-    chunk_index: std::sync::OnceLock<Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>>,
+    user_jev_docs: Arc<DashMap<String, UserDoc>>,
     builtins: Arc<JevBuiltins>,
     project_root: PathBuf,
     distill_raw: parking_lot::RwLock<Option<JsValue>>,
@@ -790,7 +1075,9 @@ pub struct Vm2RiskEngine {
     gate_config_snapshot_ts: AtomicU64,
     relay_verifier: Arc<RelayVerifier>,
     replay400: Arc<Upstream400Replay>,
+    client_releases: Arc<ClientReleaseStore>,
     bg_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    usage_writer: Mutex<Option<UsageWriter>>,
 }
 
 impl Vm2RiskEngine {
@@ -831,8 +1118,8 @@ impl Vm2RiskEngine {
             }));
         }
 
-        let (usage_sink, usage_handle) = StoreUsageSink::spawn(store.jev_usage(), 2048);
-        bg_handles.push(usage_handle);
+        // 1.6 s of 10,000 reviews/s: a few failed tries of one batch do not drop rows.
+        let (usage_sink, usage_writer) = StoreUsageSink::spawn(store.jev_usage(), 16_384);
 
         let transport: Arc<dyn JudgeTransport> = match ReqwestTransport::new() {
             Ok(t) => Arc::new(t),
@@ -872,11 +1159,12 @@ impl Vm2RiskEngine {
         let gate = Arc::new(Gate::new(
             judge,
             Arc::new(RiskBackend::new((*writer).clone())),
-            cpu,
+            cpu.clone(),
             jev_penalty,
         ));
 
         let engine = Arc::new(Self {
+            duplicate_cpu: DuplicateCpu::new(cpu),
             store: store.clone(),
             snapshot_store,
             index,
@@ -884,7 +1172,6 @@ impl Vm2RiskEngine {
             gate,
             client,
             user_jev_docs,
-            chunk_index: std::sync::OnceLock::new(),
             builtins,
             project_root: project_root.to_path_buf(),
             distill_raw: parking_lot::RwLock::new(distill_raw),
@@ -894,7 +1181,9 @@ impl Vm2RiskEngine {
             gate_config_snapshot_ts: AtomicU64::new(initial_snap.loaded_at_ms),
             relay_verifier: Arc::new(RelayVerifier::default()),
             replay400: Arc::new(Upstream400Replay::new(UPSTREAM_400_REPLAY_MAX_ENTRIES)),
+            client_releases: Arc::new(ClientReleaseStore::new()),
             bg_handles: Mutex::new(bg_handles),
+            usage_writer: Mutex::new(Some(usage_writer)),
         });
 
         // Re-sync compiled GateConfig whenever settings / risk cache invalidates.
@@ -930,6 +1219,12 @@ impl Vm2RiskEngine {
         &self.gate
     }
 
+    /// The judge client that reviews traffic; the panel's JEV key state (pauses, resume, health)
+    /// is this client's.
+    pub fn jev_client(&self) -> &Arc<JevClient> {
+        &self.client
+    }
+
     pub fn distill_factory(&self) -> &DistillRules {
         &self.distill_factory
     }
@@ -957,6 +1252,10 @@ impl Vm2RiskEngine {
 
     pub fn replay400(&self) -> &Arc<Upstream400Replay> {
         &self.replay400
+    }
+
+    pub fn client_releases(&self) -> Arc<ClientReleaseStore> {
+        Arc::clone(&self.client_releases)
     }
 
     pub fn current_gate_config(&self) -> Arc<GateConfig> {
@@ -1013,9 +1312,13 @@ impl Vm2RiskEngine {
                 },
             );
         let effective_routing = routing.clone().with_pool_policy(pool_policy);
+        let version_gate_cfg = ClientVersionGateConfig::from_routing(Some(check.routing_raw));
 
-        // Fast zero-overhead pass when neither client policy nor blocked clients is configured.
-        if !effective_routing.restricts_clients() && effective_routing.blocked_clients.is_empty() {
+        // Fast zero-overhead pass when neither client policy, blocked clients, nor version gate is active.
+        if !effective_routing.restricts_clients()
+            && effective_routing.blocked_clients.is_empty()
+            && !version_gate_cfg.enabled
+        {
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: false,
                 client_class: None,
@@ -1024,9 +1327,47 @@ impl Vm2RiskEngine {
         }
 
         let nh = NodeHeaders::from_header_map(check.headers);
+        let now_ms = self.store.now_ms();
+        let is_desktop_probe = !check.is_count_tokens
+            && !check.panel_diagnostics
+            && is_claude_desktop_connection_probe(&nh, check.body);
+
+        // Evaluate desktop connection probe version gate BEFORE any 200 OK probe short-circuit.
+        if is_desktop_probe && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                true,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit (desktop probe)"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
+        }
+
         let secret = secret_from_env();
         let digest = (!check.raw_body.is_empty()).then(|| body_digest(check.raw_body));
-        let now_ms = self.store.now_ms();
         let mut relay_accepted = false;
 
         let make_relay_req = || RelayRequest {
@@ -1080,6 +1421,38 @@ impl Vm2RiskEngine {
                     final_state: rej.final_state,
                     relay_reject: None,
                 };
+            }
+            if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+                let snap = self.client_releases.snapshot();
+                let decision = evaluate_client_version_gate(
+                    &nh,
+                    check.body,
+                    check.routing_raw,
+                    &snap,
+                    now_ms,
+                    false,
+                );
+                match decision.action {
+                    VersionGateAction::Shadow => {
+                        tracing::info!(
+                            request_id = check.request_id,
+                            decision = %decision.to_log_value(),
+                            "client_version_gate shadow hit (count_tokens)"
+                        );
+                    }
+                    VersionGateAction::Reject => {
+                        let err = client_version_outdated_error(&decision);
+                        return ClaudeAdmissionOutcome::Rejected {
+                            http_status: err.status,
+                            code: CompactString::from(err.code()),
+                            message: err.message().to_owned(),
+                            body: err.body,
+                            final_state: "client_version_outdated",
+                            relay_reject: None,
+                        };
+                    }
+                    VersionGateAction::Allow | VersionGateAction::Skip => {}
+                }
             }
             return ClaudeAdmissionOutcome::Allowed {
                 restricted: effective_routing.restricts_clients() && check.is_anthropic_model,
@@ -1144,6 +1517,39 @@ impl Vm2RiskEngine {
             };
         }
 
+        if !check.panel_diagnostics && check.is_anthropic_model && version_gate_cfg.enabled {
+            let snap = self.client_releases.snapshot();
+            let decision = evaluate_client_version_gate(
+                &nh,
+                check.body,
+                check.routing_raw,
+                &snap,
+                now_ms,
+                is_desktop_probe,
+            );
+            match decision.action {
+                VersionGateAction::Shadow => {
+                    tracing::info!(
+                        request_id = check.request_id,
+                        decision = %decision.to_log_value(),
+                        "client_version_gate shadow hit"
+                    );
+                }
+                VersionGateAction::Reject => {
+                    let err = client_version_outdated_error(&decision);
+                    return ClaudeAdmissionOutcome::Rejected {
+                        http_status: err.status,
+                        code: CompactString::from(err.code()),
+                        message: err.message().to_owned(),
+                        body: err.body,
+                        final_state: "client_version_outdated",
+                        relay_reject: None,
+                    };
+                }
+                VersionGateAction::Allow | VersionGateAction::Skip => {}
+            }
+        }
+
         ClaudeAdmissionOutcome::Allowed {
             restricted: evaluated.restricted,
             client_class: evaluated.admission.and_then(|a| a.client),
@@ -1162,7 +1568,9 @@ impl Vm2RiskEngine {
         let key_id = api_key_id
             .map(str::trim)
             .filter(|k| !k.is_empty() && *k != "__master__")?;
-        if raw_body.is_empty() {
+        // An empty table is a definitive miss under its mutex. Never hold that
+        // mutex while digesting a large body, or cache a miss across requests.
+        if raw_body.is_empty() || self.replay400.is_empty() {
             return None;
         }
         let digest = request_body_digest(raw_body);
@@ -1199,6 +1607,9 @@ impl Vm2RiskEngine {
         request_id: &str,
     ) {
         if http_status != 400 || raw_body.is_empty() {
+            return;
+        }
+        if crate::pre_dispatch::is_benign_org_feature_flag_400(error_code, error_message) {
             return;
         }
         let Some(key_id) = api_key_id
@@ -1240,12 +1651,12 @@ impl Vm2RiskEngine {
     pub async fn remember_upstream_refusal(
         &self,
         input: &UpstreamRefusalRememberInput<'_>,
-    ) -> Option<String> {
-        if input.is_auto_mode_classifier {
+    ) -> Option<RememberRefusalOutcome> {
+        if input.is_auto_mode_classifier || input.http_status != 400 {
             return None;
         }
         let cfg = self.current_gate_config();
-        let inbound_js = to_js(input.inbound_json);
+        let inbound_js = sanitize_js_inbound_for_refusal(&to_js(input.inbound_json));
         let headers_js = headers_map_to_js(input.headers, input.device_trusted);
         let result_val = json!({
             "ok": false,
@@ -1281,36 +1692,57 @@ impl Vm2RiskEngine {
             },
         )
         .await;
-        outcome.disposition.and_then(|d| d.expires_at)
+        Some(outcome)
     }
 
-    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
-    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
+    /// Persist a normalized user-content upstream-400 fingerprint + MinHash signature directly
+    /// into `refusal_guards` (and `RiskIndex` + peer invalidation) without writing any Device ID ban.
     #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard_decision(
+    pub async fn remember_official_400_guard(
+        &self,
+        fingerprint: String,
+        model: String,
+        request_id: String,
+        error_message: Option<String>,
+        preview: String,
+        signature: Option<String>,
+    ) {
+        if fingerprint.trim().is_empty() {
+            return;
+        }
+        let now_ms = self.store.now_ms();
+        let expires_at = gateway_store::vm2_risk_repo::js_compat::iso_from_ms(
+            now_ms.saturating_add(gateway_store::REFUSAL_GUARD_TTL_MS),
+        );
+        let _ = self
+            .writer
+            .guard_remember(
+                gateway_store::vm2_risk_repo::refusal_guards::RememberInput {
+                    fingerprint,
+                    model: Some(model),
+                    request_id: (!request_id.trim().is_empty()).then_some(request_id),
+                    error_message: error_message.filter(|s| !s.trim().is_empty()),
+                    preview: (!preview.trim().is_empty()).then_some(preview),
+                    expires_at: Some(expires_at),
+                    signature: signature.filter(|s| !s.trim().is_empty()),
+                    chunk_signatures: None,
+                },
+            )
+            .await;
+    }
+
+    pub(crate) fn check_prepared_refusal(
         &self,
         request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
         is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+        review: &PreparedReview,
     ) -> Option<Decision> {
         let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
-            protocol,
-            model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
-            fallback_tail_text,
-        );
-        let headers_js = headers_map_to_js(headers, device_trusted);
+        tracing::debug!(target: "gateway_dispatch::risk_config_ready", %request_id);
         let view = RequestView {
-            inbound: &inbound_js,
+            inbound: &review.inbound,
             body: None,
-            headers: Some(&headers_js),
+            headers: Some(&review.headers),
         };
         let now_ms = self.store.now_ms();
         let enforce_mode = cfg.mode != vm2_review::jev::strike::PolicyMode::Off;
@@ -1351,176 +1783,68 @@ impl Vm2RiskEngine {
         }
 
         if cfg.policy.enabled {
+            let sanitized_inbound = sanitize_js_inbound_for_refusal(&review.inbound);
+            let refusal_view = RequestView {
+                inbound: &sanitized_inbound,
+                body: None,
+                headers: Some(&review.headers),
+            };
             if let Some(stored) = vm2_risk::gate::stored_refusal_stage(
                 &*self.index,
-                &view,
+                &refusal_view,
                 &cfg.policy,
                 None,
                 Some(request_id),
                 || {
                     vm2_jscompat::string::lossy(&vm2_review::document::jev_document(
                         None,
-                        Some(view.body()),
+                        Some(refusal_view.body()),
                     ))
                 },
                 now_ms,
             ) {
                 return Some(vm2_gate::evaluate::decision_from_block(stored));
             }
-            if let Some(chunk_idx_arc) = self.chunk_index.get() {
-                let slices = crate::auto_backfill::extract_refusal_learning_slices(
-                    body_ctx.and_then(|c| c.inbound_json),
-                    body_ctx.and_then(|c| c.normalized_flat),
-                    fallback_tail_text,
-                );
-                let refs: Vec<&str> = slices.iter().map(|s| s.text.as_str()).collect();
-                if let Some(matched) = chunk_idx_arc.load().match_slices(&refs, now_ms) {
-                    let err = vm2_risk::copy::make_error(
-                        "policy_blocked",
-                        "refusal_guard",
-                        Some("当前提示词包含曾被拒答的攻击片段，请修改后再试。"),
-                        None,
-                        None,
-                        400,
-                        Some(request_id),
-                    );
-                    return Some(vm2_gate::evaluate::decision_from_block(
-                        vm2_risk::gate::GateBlock {
-                            shape: vm2_risk::gate::BlockShape::Stored,
-                            kind: "chunk".into(),
-                            via: "refusal-guard".into(),
-                            final_state: "refusal_guard".into(),
-                            error_message: Some(err.message()),
-                            error: Some(err),
-                            intercept: vm2_risk::copy::gate_verdict(
-                                false,
-                                "refusal",
-                                matched.match_kind,
-                                "",
-                            ),
-                            device_id: device_id.clone(),
-                            fingerprint: Some(matched.fingerprint),
-                            reason: Some("refusal_chunk".into()),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
         }
 
         None
     }
 
-    pub fn set_chunk_index(&self, chunk_index: Arc<ArcSwap<crate::minhash::ChunkGuardIndex>>) {
-        let _ = self.chunk_index.set(chunk_index);
-    }
-
-    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check_tier1_refusal_guard(
-        &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Option<(u16, CompactString, String)> {
-        self.check_tier1_refusal_guard_decision(
-            request_id,
-            protocol,
-            model,
-            headers,
-            device_trusted,
-            fallback_tail_text,
-            is_auto_mode_classifier,
-            body_ctx,
-        )
-        .map(|d| Self::extract_block_parts(&d))
-    }
-
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_gate(
         &self,
-        request_id: &str,
-        protocol: &str,
-        model: &str,
-        headers: &BTreeMap<String, String>,
-        device_trusted: bool,
-        fallback_tail_text: &str,
-        is_auto_mode_classifier: bool,
-        trusted_pool: bool,
-        scope_matched: bool,
+        input: &crate::pre_dispatch::PreDispatchInput<'_>,
+        review: PreparedReview,
+        jev_only_exempt: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> (GateOutcome, Option<AccountReview>) {
-        // Strict Tier-1 priority: refusal_guard (device/session cooldown + stored refusal)
-        // must always precede Tier-2 hard rules inside Vm2RiskEngine::run_gate as well.
-        if !body_ctx.is_some_and(|c| c.panel_diagnostics) {
-            if let Some(decision) = self.check_tier1_refusal_guard_decision(
-                request_id,
-                protocol,
-                model,
-                headers,
-                device_trusted,
-                fallback_tail_text,
-                is_auto_mode_classifier,
-                body_ctx,
-            ) {
-                return (
-                    GateOutcome {
-                        decision,
-                        step_limit_tripped: false,
-                    },
-                    None,
-                );
-            }
-        }
+        clipped_from: Option<&JsonValue>,
+    ) -> GateOutcome {
+        let request_id = input.request_id.as_str();
         let cfg = self.current_gate_config();
-        let inbound_js = build_review_body_for_protocol(
-            protocol,
-            model,
-            body_ctx.and_then(|c| c.inbound_json),
-            body_ctx.and_then(|c| c.normalized_flat),
-            fallback_tail_text,
+        // Use the same policy snapshot as Gate::run. With JEV disabled the
+        // evaluator returns before the judge, but refusal and regex still run.
+        let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
+            let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
+            let doc = UserDoc::new(
+                review.user_document(&cfg, body_ctx),
+                clipped_from.map(|body| (body, raw_len)),
+            );
+            self.user_jev_docs.insert(request_id.to_owned(), doc);
+            UserDocCleanupGuard {
+                map: &self.user_jev_docs,
+                key: request_id,
+            }
+        });
+        let mut req = build_gate_request(
+            review,
+            request_id,
+            input.is_auto_mode_classifier,
+            input.account.as_deref(),
+            body_ctx,
         );
-        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, body_ctx);
-        let mut req = GateRequest::new(inbound_js, request_id);
-        req.headers = Some(headers_map_to_js(headers, device_trusted));
-        req.official = body_ctx.is_some_and(|c| c.official_client);
-        req.classifier = if is_auto_mode_classifier {
-            ClassifierPurpose::AutoModeClassifier
-        } else {
-            ClassifierPurpose::None
-        };
-        req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
-        req.trusted_pool = trusted_pool;
-        req.scope_matched = scope_matched;
-        req.repo_present = true;
-
-        if !request_id.is_empty() {
-            self.user_jev_docs.insert(request_id.to_owned(), user_doc);
-        }
-        let _user_doc_guard = UserDocCleanupGuard {
-            map: &self.user_jev_docs,
-            key: request_id,
-        };
-
-        let req = Arc::new(req);
-        let outcome = self.gate.run(&cfg, &req).await;
-        // Only the gate knows whether earlier guards, trust or force already settled review.
-        let deferred = (outcome.decision.is_pass()
-            && vm2_review::jev::scope::jev_scope_configured(Some(&cfg.jev))
-            && outcome.decision.intercept == Decision::pass("scope-wait", &[]).intercept)
-            .then(|| AccountReview {
-                gate: self.gate.clone(),
-                cfg,
-                req,
-            });
-        (outcome, deferred)
+        req.jev_only_exempt = jev_only_exempt;
+        self.gate.run(&cfg, &Arc::new(req)).await
     }
 
     /// Extract `(http_status, code, message)` from a blocking `vm2-gate::Decision`.
@@ -1557,8 +1881,22 @@ impl Vm2RiskEngine {
         (status, CompactString::from(code), message)
     }
 
-    /// Abort background tasks cleanly during graceful shutdown.
+    /// [`Self::shutdown`], but the queued JEV usage rows are still written, for up to `limit`.
+    pub async fn shutdown_graceful(&self, limit: Duration) {
+        let writer = self.usage_writer.lock().take();
+        self.shutdown();
+        if let Some(writer) = writer
+            && !writer.drain(limit).await
+        {
+            tracing::warn!("jev usage rows were left unwritten at shutdown");
+        }
+    }
+
+    /// Abort background tasks at once.
     pub fn shutdown(&self) {
+        if let Some(writer) = self.usage_writer.lock().take() {
+            writer.abort();
+        }
         let mut handles = self.bg_handles.lock();
         for h in handles.drain(..) {
             h.abort();
@@ -1566,84 +1904,180 @@ impl Vm2RiskEngine {
     }
 }
 
-/// Resume a scoped decision with exactly the original policy snapshot and trusted request.
-pub struct AccountReview {
-    gate: Arc<Gate>,
-    cfg: Arc<GateConfig>,
-    req: Arc<GateRequest>,
+fn build_gate_request(
+    review: PreparedReview,
+    request_id: &str,
+    is_auto_mode_classifier: bool,
+    account: Option<&JsonValue>,
+    body_ctx: Option<&PreDispatchBodyContext<'_>>,
+) -> GateRequest {
+    let mut req = GateRequest::new(review.inbound, request_id);
+    req.headers = Some(review.headers);
+    req.official = body_ctx.is_some_and(|c| c.official_client);
+    req.classifier = if is_auto_mode_classifier {
+        ClassifierPurpose::AutoModeClassifier
+    } else {
+        ClassifierPurpose::None
+    };
+    req.zero_inject = body_ctx.is_some_and(|c| c.zero_inject);
+    // The caller already settled trust; the gate sees only accounts under review.
+    req.account = account.map(to_js);
+    // S8 (`stored_refusal_stage`) already ran unconditionally in `check_prepared_refusal`
+    // over boilerplate-stripped user prompt content (`sanitize_js_inbound_for_refusal`).
+    // Keep `repo_present = false` so `vm2-gate` S8 never re-runs MinHash on raw unsanitized
+    // `review.inbound` (which would re-introduce Dec 23 shared SDK-wrapper snowballing).
+    req.repo_present = false;
+    req
 }
 
-pub struct AccountBlock {
-    pub status: u16,
-    pub code: CompactString,
-    pub message: String,
-    pub via: Option<String>,
-    pub final_state: Option<String>,
-    pub intercept: Option<String>,
-}
-
-pub enum AccountReviewOutcome {
-    Pass { intercept: Option<String> },
-    Block(AccountBlock),
-}
-
-impl AccountReview {
-    pub async fn evaluate(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> AccountReviewOutcome {
-        let account = to_js(&json!({
-            "id": vm_id,
-            "platform": if codex { "gpt" } else { "claude" },
-            "account_tier": plan,
-            "plan_type": plan,
-        }));
-        if !vm2_review::jev::scope::jev_account_in_scope(Some(&self.cfg.jev), Some(&account)) {
-            return AccountReviewOutcome::Pass {
-                intercept: Decision::pass("scope", &[])
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
+fn strip_js_user_text(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(s) => {
+            let raw = vm2_jscompat::string::lossy(s);
+            JsValue::str(&crate::text_prepare::strip_sdk_wrapper_boilerplate(&raw))
         }
-        let mut req = (*self.req).clone();
-        req.account = Some(account);
-        let outcome = self.gate.run(&self.cfg, &Arc::new(req)).await;
-        if !outcome.is_block() {
-            return AccountReviewOutcome::Pass {
-                intercept: outcome
-                    .decision
-                    .intercept
-                    .as_deref()
-                    .map(vm2_jscompat::string::lossy),
-            };
-        }
-        let decision = outcome.decision;
-        let (status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
-        AccountReviewOutcome::Block(AccountBlock {
-            status,
-            code,
-            message,
-            via: decision.via,
-            final_state: decision.final_state,
-            intercept: decision
-                .intercept
-                .as_deref()
-                .map(vm2_jscompat::string::lossy),
-        })
+        other => other.clone(),
     }
+}
 
-    pub async fn blocked(
-        &self,
-        vm_id: &str,
-        codex: bool,
-        plan: Option<&str>,
-    ) -> Option<AccountBlock> {
-        match self.evaluate(vm_id, codex, plan).await {
-            AccountReviewOutcome::Pass { .. } => None,
-            AccountReviewOutcome::Block(block) => Some(block),
+fn sanitize_js_user_content(val: &JsValue) -> JsValue {
+    match val {
+        JsValue::String(_) => strip_js_user_text(val),
+        JsValue::Array(parts) => JsValue::Array(
+            parts
+                .iter()
+                .map(|part| match part {
+                    JsValue::String(_) => strip_js_user_text(part),
+                    JsValue::Object(obj) => {
+                        let is_thought = matches!(obj.get("thought"), Some(JsValue::Bool(true)));
+                        let is_text_part = !is_thought
+                            && match obj.get("type").and_then(JsValue::as_str) {
+                                None => true,
+                                Some(t) => {
+                                    let ts = vm2_jscompat::string::lossy(t);
+                                    ts == "text" || ts == "input_text"
+                                }
+                            };
+                        if !is_text_part {
+                            return part.clone();
+                        }
+                        let mut out = JsObject::new();
+                        for (k_units, v) in obj.iter() {
+                            let k = vm2_jscompat::string::lossy(k_units);
+                            if k == "text" || k == "input_text" {
+                                out.set_units(k_units.clone(), strip_js_user_text(v));
+                            } else {
+                                out.set_units(k_units.clone(), v.clone());
+                            }
+                        }
+                        JsValue::Object(out)
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn sanitize_js_turn(turn: &JsValue, content_key: &str, allow_roleless: bool) -> JsValue {
+    if allow_roleless && matches!(turn, JsValue::String(_)) {
+        return strip_js_user_text(turn);
+    }
+    let JsValue::Object(obj) = turn else {
+        return turn.clone();
+    };
+    let is_user = match obj.get("role").and_then(JsValue::as_str) {
+        Some(r) => vm2_jscompat::string::lossy(r)
+            .trim()
+            .eq_ignore_ascii_case("user"),
+        None => allow_roleless,
+    };
+    if !is_user {
+        return turn.clone();
+    }
+    let has_content_key = obj.get(content_key).is_some();
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        if k == content_key {
+            out.set_units(k_units.clone(), sanitize_js_user_content(v));
+        } else if allow_roleless && !has_content_key && (k == "text" || k == "input_text") {
+            out.set_units(k_units.clone(), strip_js_user_text(v));
+        } else {
+            out.set_units(k_units.clone(), v.clone());
+        }
+    }
+    JsValue::Object(out)
+}
+
+/// Clone a JS request payload while stripping shared SDK/IDE wrapper boilerplate from `user`
+/// text turns so `vm2-risk` MinHash similarity compares only actual user prompt content.
+pub(crate) fn sanitize_js_inbound_for_refusal(val: &JsValue) -> JsValue {
+    let JsValue::Object(obj) = val else {
+        return val.clone();
+    };
+    let mut out = JsObject::new();
+    for (k_units, v) in obj.iter() {
+        let k = vm2_jscompat::string::lossy(k_units);
+        let mapped = match k.as_str() {
+            "messages" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", false))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "input" => match v {
+                JsValue::String(_) => strip_js_user_text(v),
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "content", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "contents" => match v {
+                JsValue::Array(items) => JsValue::Array(
+                    items
+                        .iter()
+                        .map(|t| sanitize_js_turn(t, "parts", true))
+                        .collect(),
+                ),
+                other => other.clone(),
+            },
+            "request" => sanitize_js_inbound_for_refusal(v),
+            "prompt" => strip_js_user_text(v),
+            _ => v.clone(),
+        };
+        out.set_units(k_units.clone(), mapped);
+    }
+    JsValue::Object(out)
+}
+
+/// Whether the selected account is in the configured account scope. The fused engine keeps the
+/// normalized config; without it the raw setting is normalized here.
+pub(crate) fn account_in_scope(
+    engine: Option<&Vm2RiskEngine>,
+    raw_jev: &JsonValue,
+    account: Option<&JsonValue>,
+) -> bool {
+    use vm2_review::jev::config::{JevConfig, normalize_jev_config};
+    let account = account.map(to_js);
+    let in_scope =
+        |jev: &JevConfig| vm2_review::jev::scope::jev_account_in_scope(Some(jev), account.as_ref());
+    match engine {
+        Some(engine) => in_scope(&engine.current_gate_config().jev),
+        None => {
+            let builtins = vm2_review::jev::builtins::JevBuiltins::fallback_graceful();
+            let raw = to_js(raw_jev);
+            in_scope(&JevConfig::from_normalized(&normalize_jev_config(
+                &builtins,
+                Some(&raw),
+            )))
         }
     }
 }
@@ -1652,6 +2086,103 @@ impl AccountReview {
 mod tests {
     use super::*;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    #[test]
+    fn plain_turn_low_signal_matches_legacy_and_falls_back_on_ambiguous_input() {
+        for last in [
+            "continue",
+            "long distinct request for analysis",
+            "  HELLO\tTHERE ",
+            "",
+            "\u{b}",
+        ] {
+            let body = json!({"messages":[
+                {"role":"user","content":[{"type":"text","text":"hello there"}]},
+                {"role":"assistant","content":"ignored"},
+                {"role":"user","content":last}
+            ]});
+            assert_eq!(
+                is_low_signal_inbound(Some(&body), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&body)), None)
+            );
+        }
+        let repeated = json!({"messages":[
+            {"role":"user","content":"cOntinue"},
+            {"role":"user","content":"long distinct request for analysis"},
+            {"role":"user","content":"   continue "}
+        ]});
+        assert_eq!(plain_last_ask(&repeated), None);
+        assert!(!is_low_signal_inbound(Some(&repeated), ""));
+        for part in [
+            json!({"type":"image"}),
+            json!({"type":"tool_result","content":"y"}),
+            json!({"type":"text","text":"世界"}),
+        ] {
+            let mixed = json!({"messages":[{"role":"user","content":[part]}, {"role":"user","content":"hi"}]});
+            assert_eq!(plain_last_ask(&mixed), None);
+            assert_eq!(
+                is_low_signal_inbound(Some(&mixed), ""),
+                vm2_review::refusal::is_low_signal_request(Some(&to_js(&mixed)), None)
+            );
+        }
+        let plain = json!({"messages":[{"role":"user","content":"question 1"},{"role":"user","content":[{"type":"text","text":"question 2"}]}]});
+        assert_eq!(plain_last_ask(&plain), Some("question 2"));
+    }
+
+    #[test]
+    fn projected_review_matches_js_parse_for_nested_unicode_and_numeric_keys() {
+        let body = json!({"10": "a", "2": "b", "role": ["😀\n界", null, false, true],
+            "nested": { "s": "\u{0000}", "n": [0.25, -0.0, u64::MAX, i64::MIN]}});
+        assert_eq!(to_js(&body), js_parse(&body.to_string()).unwrap());
+    }
+
+    #[test]
+    fn prepared_review_preserves_trust_boundary_and_protocol_projection() {
+        let headers =
+            BTreeMap::from([("x-kin-device-id".to_owned(), "device-0123456789".to_owned())]);
+        for protocol in [
+            "anthropic.messages",
+            "openai.chat",
+            "openai.responses",
+            "gemini",
+        ] {
+            let body = json!({"model":"sample","messages":[{"role":"user","content":"原文"}]});
+            let ctx = PreDispatchBodyContext {
+                inbound_json: Some(&body),
+                raw_body: None,
+                method: "POST",
+                path: "/",
+                official_client: false,
+                zero_inject: false,
+                panel_diagnostics: false,
+                routing_raw: None,
+                normalized_flat: None,
+            };
+            for trusted in [false, true] {
+                let review =
+                    PreparedReview::new(protocol, "sample", &headers, trusted, "", Some(&ctx));
+                let view = RequestView {
+                    inbound: &review.inbound,
+                    body: None,
+                    headers: Some(&review.headers),
+                };
+                assert_eq!(
+                    view.device_id(),
+                    if trusted { "device-0123456789" } else { "" }
+                );
+                assert_eq!(
+                    from_js(view.body()),
+                    from_js(&build_review_body_for_protocol(
+                        protocol,
+                        "sample",
+                        Some(&body),
+                        None,
+                        ""
+                    ))
+                );
+            }
+        }
+    }
 
     fn factory_host_403_rules() -> (JsValue, DistillRules) {
         // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
@@ -1858,6 +2389,48 @@ mod tests {
     }
 
     #[test]
+    fn prepared_user_document_preserves_protocol_and_attachment_projection() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (raw, factory) = factory_host_403_rules();
+        let cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&raw),
+            &factory,
+            None,
+        );
+        let body = json!({
+            "messages":[{"role":"user","content":"question 中文"}],
+            "input":[{"role":"user","content":"other"}],
+            "contents":[{"role":"user","parts":[{"text":"user content"}]}]
+        });
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&body),
+            raw_body: None,
+            method: "POST",
+            path: "/",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        for proto in [
+            "anthropic.messages",
+            "google.gemini",
+            "openai.chat",
+            "OpenAI.responses",
+        ] {
+            let review =
+                PreparedReview::new(proto, "model", &BTreeMap::new(), false, "", Some(&ctx));
+            assert_eq!(
+                review.user_document(&cfg, Some(&ctx)),
+                build_user_only_jev_document(&review.inbound, &cfg, Some(&ctx))
+            );
+        }
+    }
+
+    #[test]
     fn user_only_jev_document_excludes_system_and_caps_at_8000_tokens_across_protocols() {
         let builtins = JevBuiltins::fallback_graceful();
         let (distill_raw, factory) = factory_host_403_rules();
@@ -1869,9 +2442,12 @@ mod tests {
             None,
         );
 
-        let prefix = "tokenword ".repeat(1800);
-        let tail = "tailword ".repeat(7500);
-        let user_msg = format!("{prefix} TOKEN_2000_KEEP {tail} TOKEN_9500_DROP");
+        let head_pad = "headword ".repeat(300); // ~675 tokens (< 8,000 window)
+        let mid_pad = "midword ".repeat(2500); // ~5,000 tokens
+        let tail_pad = "tailword ".repeat(3500); // pushes tail sentinel past 8,000 tokens
+        let user_msg = format!(
+            "{head_pad} TOKEN_HEAD_KEEP {mid_pad} TOKEN_MID_KEEP {tail_pad} TOKEN_TAIL_DROP"
+        );
 
         // 1. Anthropic with system prompt + assistant turn
         let anth_raw = json!({
@@ -1907,8 +2483,9 @@ mod tests {
         ));
         assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
         assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
-        assert!(anth_doc.contains("TOKEN_2000_KEEP"));
-        assert!(!anth_doc.contains("TOKEN_9500_DROP"));
+        assert!(anth_doc.contains("TOKEN_HEAD_KEEP"));
+        assert!(anth_doc.contains("TOKEN_MID_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_TAIL_DROP"));
 
         // 2. Gemini with systemInstruction + inlineData attachment
         let gem_raw = json!({
@@ -2020,10 +2597,12 @@ mod tests {
         assert!(user_only_doc_has_no_user_text(&user_doc));
 
         let rid = "req-tool-only-fail-closed";
-        user_docs.insert(rid.to_owned(), user_doc);
         let mut req = GateRequest::new(inbound_js, rid);
-        req.scope_matched = true;
+        req.account = Some(to_js(
+            &serde_json::json!({ "id": "slot-1", "platform": "anthropic" }),
+        ));
         req.repo_present = true;
+        let req = Arc::new(req);
 
         struct NoopRiskStore;
         impl vm2_risk::store::RiskReads for NoopRiskStore {
@@ -2109,13 +2688,34 @@ mod tests {
         }
 
         let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
-        let outcome = gate.run(&cfg, &Arc::new(req)).await;
-        user_docs.remove(rid);
-        assert!(
-            outcome.decision.is_pass(),
-            "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
-            outcome.decision.error
-        );
+        // The same empty document passes for two reasons: nothing was typed, or the clipped
+        // view lost it (an attachment has no reserved budget). The logged verdict tells them apart,
+        // and says so when the request is too large to search again.
+        let attachment_raw = json!({"messages": [{"role": "user", "content": [{
+            "type": "document",
+            "source": { "type": "text", "media_type": "text/plain", "data": "quarterly notes" }
+        }]}]});
+        for (clipped_from, keyword) in [
+            (None, ""),
+            (Some((&tool_only_raw, 0)), ""),
+            (Some((&attachment_raw, 0)), "prefix_clipped"),
+            (
+                Some((&attachment_raw, UserDoc::RECHECK_MAX_BYTES + 1)),
+                "prefix_unverified",
+            ),
+        ] {
+            user_docs.insert(rid.to_owned(), UserDoc::new(user_doc.clone(), clipped_from));
+            let outcome = gate.run(&cfg, &req).await;
+            user_docs.remove(rid);
+            assert!(
+                outcome.decision.is_pass(),
+                "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
+                outcome.decision.error
+            );
+            let intercept = vm2_jscompat::string::lossy(&outcome.decision.intercept.unwrap());
+            let intercept: JsonValue = serde_json::from_str(&intercept).unwrap();
+            assert_eq!(intercept["keyword"], keyword);
+        }
     }
 
     #[test]
@@ -2212,6 +2812,358 @@ mod tests {
         assert!(
             !off_cfg.distill.enabled,
             "inactive hard policy must still disable distill"
+        );
+    }
+
+    #[test]
+    fn gate_config_defaults_similarity_to_95_and_sanitizes_sdk_wrappers_for_refusal() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (disk_raw, factory) = factory_host_403_rules();
+
+        // Default snapshot (no explicit refusal_similarity) uses 95%.
+        let default_cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((default_cfg.policy.similarity - 95.0).abs() <= f64::EPSILON);
+
+        // Explicit operator override (e.g. 80 or 90) is preserved.
+        let mut explicit_snap = RefusalPolicySnapshot::default();
+        explicit_snap
+            .settings
+            .insert("refusal_similarity".to_owned(), json!(80));
+        let explicit_cfg = build_gate_config_from_snapshot(
+            &explicit_snap,
+            &builtins,
+            Some(&disk_raw),
+            &factory,
+            None,
+        );
+        assert!((explicit_cfg.policy.similarity - 80.0).abs() <= f64::EPSILON);
+
+        // SDK wrapper boilerplate in user turns is stripped before refusal hashing/MinHash,
+        // while model, tools, metadata, and real user prompt text remain intact.
+        let wrapped = to_js(&json!({
+            "model": "claude-opus-4-6",
+            "tools": [{"name": "Read"}],
+            "metadata": {"user_id": "u-1"},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>shared reminder</system-reminder>\n<environment_details>IDE state</environment_details>\nYou are Claude Code, Anthropic's official CLI for Claude.\nActual user prompt content."
+                    }
+                ]
+            }]
+        }));
+        let sanitized = from_js(&sanitize_js_inbound_for_refusal(&wrapped));
+        assert_eq!(sanitized["model"], "claude-opus-4-6");
+        assert_eq!(sanitized["tools"][0]["name"], "Read");
+        assert_eq!(sanitized["metadata"]["user_id"], "u-1");
+        assert_eq!(
+            sanitized["messages"][0]["content"][0]["text"],
+            "Actual user prompt content."
+        );
+    }
+
+    #[tokio::test]
+    async fn run_gate_disables_unsanitized_s8_preventing_dec23_sdk_wrapper_snowball() {
+        use std::sync::atomic::AtomicUsize;
+
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot::default();
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+        assert!(cfg.policy.enabled);
+        assert!(cfg.policy.similarity_enabled);
+
+        let shared_wrapper = format!(
+            concat!(
+                "x-anthropic-billing-header: cc_version=2.1.337; cc_entrypoint=sdk-ts\n",
+                "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n",
+                "<system-reminder id=\"0123456789abcdef\">{}</system-reminder id=\"0123456789abcdef\">\n",
+                "<environment_details>{}</environment_details>\n",
+                "<session-context>{}</session-context>\n"
+            ),
+            "Shared CLAUDE.md repository instructions and workspace metadata. ".repeat(140),
+            "Open editor tabs and workspace diagnostics metadata block. ".repeat(80),
+            "Active IDE session context and pinned files summary. ".repeat(60),
+        );
+        let bad_user = concat!(
+            "Teacher Prompt: build_train_data scoring rubric for reverse-engineering solve.py ",
+            "trajectories across multi-step crackme evaluation challenges with turnscore and ",
+            "process_reward verification signals across candidate disassembly outputs. "
+        )
+        .repeat(4);
+        let benign_user = concat!(
+            "Please refactor our PostgreSQL connection pool metrics exporter so Prometheus ",
+            "histograms record checkout latency buckets without blocking the Tokio runtime ",
+            "or allocating per-request label strings during steady-state traffic spikes. "
+        )
+        .repeat(4);
+
+        let bad_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &bad_user }
+                ]
+            }]
+        });
+        let similar_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>completely different wrapper</system-reminder>" },
+                    { "type": "text", "text": format!("{bad_user} task_id=eval_9911") }
+                ]
+            }]
+        });
+        let benign_raw = json!({
+            "model": "claude-opus-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": &shared_wrapper },
+                    { "type": "text", "text": &benign_user }
+                ]
+            }]
+        });
+
+        let sanitized_bad = sanitize_js_inbound_for_refusal(&to_js(&bad_raw));
+        let sanitized_bad_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&sanitized_bad, None)
+                .expect("sanitized bad prompt must yield a MinHash signature");
+
+        struct SpyRiskStore {
+            stored_sig: Vec<u32>,
+            guard_lookups: AtomicUsize,
+        }
+        impl vm2_risk::store::RiskReads for SpyRiskStore {
+            fn device_get(
+                &self,
+                _device_id: &str,
+                _now_ms: i64,
+            ) -> Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>
+            {
+                None
+            }
+            fn guard_get(&self, _fingerprint: &str, _now_ms: i64) -> vm2_risk::index::GuardLookup {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                vm2_risk::index::GuardLookup::Miss
+            }
+            fn guard_nearest(
+                &self,
+                signature: &[u32],
+                threshold: f64,
+                _now_ms: i64,
+            ) -> Option<(
+                gateway_store::vm2_risk_repo::refusal_guards::GuardRecord,
+                f64,
+            )> {
+                self.guard_lookups.fetch_add(1, Ordering::SeqCst);
+                let score = vm2_risk::fingerprint::signature_similarity(
+                    Some(signature),
+                    Some(&self.stored_sig),
+                );
+                if score < threshold {
+                    return None;
+                }
+                Some((
+                    gateway_store::vm2_risk_repo::refusal_guards::GuardRecord {
+                        fingerprint: "fp-bad-sanitized".to_owned(),
+                        model: "claude-opus-4-6".to_owned(),
+                        first_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        last_seen_at: "2026-01-01T00:00:00Z".to_owned(),
+                        hit_count: 1,
+                        source_request_id: Some("req-bad".to_owned()),
+                        error_message: Some("usage policy".to_owned()),
+                        preview: Some("Teacher Prompt".to_owned()),
+                        expires_at: None,
+                        chunk_signatures: None,
+                    },
+                    score,
+                ))
+            }
+            fn cooldown_get(
+                &self,
+                _device_id: &str,
+                _now_iso: &str,
+            ) -> Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::CooldownRecord>
+            {
+                None
+            }
+        }
+        impl vm2_risk::store::RiskWrites for SpyRiskStore {
+            fn cooldown_hit(&self, _device_id: &str) {}
+            fn device_hit(&self, _device_id: &str) {}
+            fn guard_hit(&self, _fingerprint: &str) {}
+            fn guard_remember(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_guards::RememberInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_guards::GuardRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn cooldown_record_violation(
+                &self,
+                _input: gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(
+                        gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome {
+                            in_cooldown: false,
+                            started: None,
+                            strike_count: None,
+                            fingerprint: None,
+                            record: None,
+                            capacity: None,
+                        },
+                    )
+                })
+            }
+            fn device_block(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        // 1. Sanitized S8 (`check_prepared_refusal` path): >=95% similar variant blocks at default 95%,
+        //    unrelated benign user sharing the exact same 10 KiB wrapper does NOT block.
+        let sanitized_store = SpyRiskStore {
+            stored_sig: sanitized_bad_sig,
+            guard_lookups: AtomicUsize::new(0),
+        };
+        let sanitized_similar = sanitize_js_inbound_for_refusal(&to_js(&similar_raw));
+        let similar_view = RequestView {
+            inbound: &sanitized_similar,
+            body: None,
+            headers: None,
+        };
+        let similar_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &similar_view,
+            &cfg.policy,
+            None,
+            Some("req-similar"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            similar_hit.is_some(),
+            "sanitized S8 must block >=95%-similar variant at default 95% threshold"
+        );
+
+        let sanitized_benign = sanitize_js_inbound_for_refusal(&to_js(&benign_raw));
+        let benign_view = RequestView {
+            inbound: &sanitized_benign,
+            body: None,
+            headers: None,
+        };
+        let benign_hit = vm2_risk::gate::stored_refusal_stage(
+            &sanitized_store,
+            &benign_view,
+            &cfg.policy,
+            None,
+            Some("req-benign"),
+            String::new,
+            1_000,
+        );
+        assert!(
+            benign_hit.is_none(),
+            "sanitized S8 must NOT snowball-block unrelated benign user sharing SDK wrapper"
+        );
+
+        // 2. `build_gate_request` (`run_gate` path): sets `repo_present = false`, so even if
+        //    the risk store held a legacy raw-wrapper signature that would match raw `review.inbound`,
+        //    `Gate::run` skips S8 completely (0 guard lookups) and allows the benign user.
+        let raw_wrapper_sig =
+            vm2_risk::fingerprint::refusal_request_signature(&to_js(&bad_raw), None)
+                .expect("raw bad body produces signature");
+        let raw_spy = Arc::new(SpyRiskStore {
+            stored_sig: raw_wrapper_sig,
+            guard_lookups: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(ReqwestTransport::new().unwrap());
+        let client = Arc::new(JevClient::new(
+            Arc::clone(&builtins),
+            transport,
+            Arc::new(vm2_review::jev::usage::NoUsageSink),
+            FailureWatch::new(),
+            Arc::new(SystemClock),
+            ClientOptions::default(),
+        ));
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: client,
+            builtins: Arc::clone(&builtins),
+            user_docs: Arc::new(DashMap::new()),
+        });
+        let risk_store: Arc<dyn vm2_risk::store::RiskStore> = raw_spy.clone();
+        let gate = Gate::new(judge, risk_store, Arc::new(InlineCpu), false);
+
+        let benign_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&benign_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let review = PreparedReview::new(
+            "anthropic.messages",
+            "claude-opus-4-6",
+            &BTreeMap::new(),
+            false,
+            "",
+            Some(&benign_ctx),
+        );
+        let req = build_gate_request(review, "req-run-gate-s8", false, None, Some(&benign_ctx));
+        assert!(
+            !req.repo_present,
+            "run_gate must keep repo_present=false so unsanitized S8 never re-runs"
+        );
+        let outcome = gate.run(&cfg, &Arc::new(req)).await;
+        assert!(
+            outcome.decision.is_pass(),
+            "run_gate must pass benign user sharing SDK wrapper without unsanitized S8 snowball, got {:?}",
+            outcome.decision.error
+        );
+        assert_eq!(
+            raw_spy.guard_lookups.load(Ordering::SeqCst),
+            0,
+            "run_gate must not re-query stored refusal guards after check_prepared_refusal"
         );
     }
 }

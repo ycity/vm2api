@@ -1,5 +1,5 @@
 //! vm2d CRAG (plan.md S8): per-slot CRAG licenses, the host subscription (Authority protocol,
-//! host identity, H2 seat roster), the CRAG runtime inventory, the native Claude store updater
+//! host identity, H2 seat roster), the CRAG runtime inventory, shared store synchronization
 //! and the CRAG shop (orders, supplier, receipts, polling jobs).
 //!
 //! Node sources (read-only reference, `.cache/vm2-merge-2148/src/lib`):
@@ -7,7 +7,6 @@
 //! - `vm/crag-subscription.mjs`, `vm/kvm-crag-subscription.mjs` → [`subscription`], [`kvm`],
 //!   [`authority`], [`host_id`]
 //! - `vm/crag-runtime-inventory.mjs` → [`inventory`]
-//! - `vm/claude-store-updater.mjs` → [`store_updater`]
 //! - `admin/crag-shop*.mjs`, `admin/crag-subscription-routes.mjs` → [`shop`], [`routes`]
 //!
 //! - P8 additions: [`package`] (CRAG v2 package trust), [`kernel_catalog`]
@@ -34,8 +33,9 @@
 //!   [`shop::ShopService::handle`] (one service per shop, [`shop::ShopConfig::crag`] /
 //!   [`shop::ShopConfig::gemini`]). The response carries `Cache-Control`, `ETag`,
 //!   `X-Snapshot-Cache`, `Set-Cookie`; the panel adds CORS headers (304 included).
-//! - Jobs: [`shop::jobs::register`] (activation 2 s, expiry 60 s, catalog warm 5 min) and
-//!   [`shop::jobs::register_subscription_refresh`] (15 s), all leader-only.
+//! - Jobs: [`shop::jobs::register`] (activation 2 s, credit sync 3 s, expiry 60 s, catalog warm
+//!   5 min), [`shop::jobs::register_subscription_refresh`] and
+//!   [`shop::jobs::register_seat_settlement`] (15 s), all leader-only.
 
 pub mod artifacts;
 pub mod authority;
@@ -54,7 +54,6 @@ pub mod release_kernel;
 pub mod routes;
 pub mod shared_store;
 pub mod shop;
-pub mod store_updater;
 pub mod subscription;
 
 pub use error::{CragError, CragResult};

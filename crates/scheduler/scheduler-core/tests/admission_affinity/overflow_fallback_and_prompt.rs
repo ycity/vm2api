@@ -143,7 +143,9 @@ pub(crate) async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_
                 id: CompactString::const_new("pool_1"),
                 // Build squeeze intentionally onto bound session's node; test overflow spill mechanics only.
                 unbound_idle_first_window_seconds: 0,
-                // D2 default: SpillImmediately + session_busy_wait_ms = 0
+                // D2: SpillImmediately + session_busy_wait_ms = 0
+                session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+                session_busy_wait_ms: 0,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
@@ -520,6 +522,19 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
         ..Default::default()
     });
 
+    // A legacy routing row cannot establish parentage. Start the parent on vm1.
+    let mut parent = base_req(
+        "root",
+        "pool_1",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "parent-uuid",
+        None,
+    );
+    parent.exclude_nodes.push("claude_vm:vm2".into());
+    let root = eng.acquire(parent).await.unwrap();
+    assert_eq!(root.selected_node.node_key, "claude_vm:vm1");
+
     // Subagent 1 follows parent on vm1 (even though vm2 has higher tier 9!)
     let mut sub1 = base_req(
         "sub1",
@@ -550,6 +565,7 @@ pub(crate) async fn subagent_follows_parent_vm_and_respects_max_subagents_limit(
     let r2 = eng.acquire(sub2).await.unwrap();
     assert_eq!(r2.selected_node.node_key, "claude_vm:vm2");
 
+    release_ok(&eng, &root.lease_id);
     release_ok(&eng, &r1.lease_id);
     release_ok(&eng, &r2.lease_id);
 }

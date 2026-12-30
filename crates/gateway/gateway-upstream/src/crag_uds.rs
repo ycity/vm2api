@@ -27,6 +27,7 @@ pub const DEFAULT_CRAG_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const DEFAULT_CRAG_SPEC_RELOAD_PATH: &str = "/internal/v1/spec/reload";
 pub const DEFAULT_NATIVE_TOOLS_MODE: &str = "caller";
 pub const HEADER_KIN_INTERNAL_TOKEN: &str = "x-kin-internal-token";
+pub(crate) const HEADER_MAX_REQUEST_BYTES: &str = "x-kin-max-request-bytes";
 pub const HEADER_INTERNAL_TOKEN: &str = "x-internal-token";
 pub const HEADER_GATEWAY_REQUEST_ID: &str = "x-gateway-request-id";
 pub const HEADER_TENANT_ID: &str = "x-tenant-id";
@@ -147,6 +148,11 @@ pub struct CragEnvironmentSectionSpec {
     pub locale_value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Client `# Memory` directory for `caller_paths_verbatim_v1` workers (vm2api#4806), which
+    /// write `# Memory` as exactly this path. Kept regardless of `enabled`: `# Memory` is not part
+    /// of the environment section. Older workers ignore the unknown key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_dir: Option<String>,
 }
 
 fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
@@ -159,9 +165,14 @@ fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
 
 impl CragEnvironmentSectionSpec {
     pub fn sanitized(&self) -> Self {
+        let memory_dir = self
+            .memory_dir
+            .as_deref()
+            .and_then(gateway_ir::validate_caller_cwd);
         if !self.enabled {
             return Self {
                 slot_defaults: self.slot_defaults.clone(),
+                memory_dir,
                 ..Self::default()
             };
         }
@@ -186,6 +197,7 @@ impl CragEnvironmentSectionSpec {
                 .cwd
                 .as_deref()
                 .and_then(gateway_ir::validate_caller_cwd),
+            memory_dir,
         }
     }
 }
@@ -388,16 +400,6 @@ impl CragPromptSpec {
             native_tools_mode: default_native_tools_mode(),
             builtin_task_kind: None,
         }
-    }
-
-    pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
-        self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
-        self
-    }
-
-    pub fn with_builtin_task_kind(mut self, kind: Option<&str>) -> Self {
-        self.builtin_task_kind = sanitize_builtin_task_kind(kind);
-        self
     }
 
     pub fn sanitized(&self) -> Self {
@@ -608,6 +610,7 @@ pub struct CragDispatchRequest {
 }
 
 impl CragDispatchRequest {
+    #[cfg(test)]
     pub fn build_envelope_bytes(&self) -> Result<Bytes, GatewayError> {
         self.build_envelope_bytes_with_prompt_spec(None, None)
     }
@@ -1093,6 +1096,7 @@ impl CragUdsClient {
         &self.config
     }
 
+    #[cfg(test)]
     pub fn pooled_idle_connections(&self, socket_path: &Path) -> usize {
         self.pool.get(socket_path).map(|q| q.len()).unwrap_or(0)
     }
@@ -1311,6 +1315,7 @@ impl CragUdsClient {
         entry.pop_front()
     }
 
+    #[cfg(test)]
     /// Dispatch a streaming or non-streaming Anthropic Messages request to `kin-kernel` over UDS.
     ///
     /// Strictly enforces `CragLicenseVerifier::check_slot` BEFORE touching the socket (fail-closed).
@@ -1362,6 +1367,14 @@ impl CragUdsClient {
 
         if req.stream {
             http_req_builder = http_req_builder.header(TE, "trailers");
+        }
+        // The kernel needs the live limit before reading the JSON policy envelope.
+        if let Some(limit) = self
+            .fleet_store
+            .routing()
+            .kernel_request_limit(payload.len())
+        {
+            http_req_builder = http_req_builder.header(HEADER_MAX_REQUEST_BYTES, limit);
         }
         if let Some(gw_id) = req.gateway_request_id.as_deref().filter(|s| !s.is_empty()) {
             if let Ok(val) = HeaderValue::from_str(gw_id) {
@@ -1553,6 +1566,7 @@ impl CragUdsClient {
         Ok(status)
     }
 
+    #[cfg(test)]
     /// Hot-reload CRAG's active protocol spec over the slot's UDS socket
     /// (`POST /internal/v1/spec/reload` with `x-kin-internal-token` / `x-internal-token`).
     pub async fn reload_spec(
@@ -1723,6 +1737,36 @@ mod tests {
         }
     }
 
+    /// vm2api#4806: the client `# Memory` dir survives `sanitized()` whether or not the
+    /// environment section is enabled (`# Memory` is not part of it), and an internal path is
+    /// dropped like an internal `cwd`.
+    #[test]
+    fn crag_4806_environment_spec_keeps_valid_memory_dir_regardless_of_enabled() {
+        let mem = concat!(
+            "/",
+            "Users",
+            "/localuser/.claude/projects/-Users-localuser-demo/memory"
+        );
+        for enabled in [true, false] {
+            let spec = CragEnvironmentSectionSpec {
+                enabled,
+                memory_dir: Some(mem.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                spec.sanitized().memory_dir.as_deref(),
+                Some(mem),
+                "{enabled}"
+            );
+            let internal = CragEnvironmentSectionSpec {
+                enabled,
+                memory_dir: Some("/run/kin/work/.claude/projects/-x/memory".to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(internal.sanitized().memory_dir, None, "{enabled}");
+        }
+    }
+
     #[test]
     fn crag_605_environment_master_switch_stays_independent_of_sub_switches() {
         // Master `enabled: true` with ALL sub-switches `false` MUST stay `enabled: true` (no collapsing).
@@ -1736,6 +1780,7 @@ mod tests {
             timezone_value: Some("Asia/Shanghai".to_owned()),
             locale_value: Some("zh_CN.UTF-8".to_owned()),
             cwd: None,
+            memory_dir: None,
         };
         let sanitized = env_base_only.sanitized();
         assert!(sanitized.enabled);
@@ -1757,6 +1802,7 @@ mod tests {
             timezone_value: Some("UTC".to_owned()),
             locale_value: Some("en_US.UTF-8".to_owned()),
             cwd: None,
+            memory_dir: None,
         };
         let sanitized_off = env_disabled.sanitized();
         assert!(!sanitized_off.enabled);
@@ -1797,6 +1843,7 @@ mod tests {
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: Some("fr_FR.UTF-8".to_owned()),
                     cwd: None,
+                    memory_dir: None,
                 },
             },
         );
@@ -1891,7 +1938,10 @@ mod tests {
         struct DummyFleet(Arc<str>);
         impl FleetSnapshotStore for DummyFleet {
             fn routing(&self) -> Arc<RoutingSnapshot> {
-                Arc::new(RoutingSnapshot::default())
+                Arc::new(RoutingSnapshot {
+                    raw: serde_json::json!({"failover":{"max_request_mib":128}}),
+                    ..Default::default()
+                })
             }
             fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
                 None
@@ -1957,7 +2007,8 @@ mod tests {
                     hits.fetch_add(1, Ordering::SeqCst);
                     let _ = tls.write_all(b"OK\n").await;
                     let _ = tls.flush().await;
-                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        assert_eq!(req.headers()[HEADER_MAX_REQUEST_BYTES], "134217728");
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(StatusCode::OK)
@@ -2169,6 +2220,7 @@ mod tests {
                     timezone_value: Some("America/New_York".to_owned()),
                     locale_value: None,
                     cwd: None,
+                    memory_dir: None,
                 },
             },
         )

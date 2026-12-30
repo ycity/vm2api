@@ -153,7 +153,9 @@ impl SlotDirectory for SlotRecordsDirectory {
             .iter()
             .any(|(_, vm)| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())));
         let rt_by_id = if has_codex {
-            load_codex_runtime_map(self.store.as_ref()).await
+            load_codex_runtime_map(self.store.as_ref())
+                .await
+                .unwrap_or_default()
         } else {
             std::collections::HashMap::new()
         };
@@ -225,15 +227,13 @@ pub struct FileLegacySlots {
 
 async fn load_codex_runtime_map(
     store: Option<&vm2_store::Store>,
-) -> std::collections::HashMap<String, Value> {
+) -> Option<std::collections::HashMap<String, Value>> {
     let Some(st) = store else {
-        return std::collections::HashMap::new();
+        return Some(Default::default());
     };
-    let Ok(rows) = st.codex_slot_runtime().list_all().await else {
-        return std::collections::HashMap::new();
-    };
+    let rows = st.codex_slot_runtime().list_all().await.ok()?;
     rows.into_iter()
-        .filter_map(|rec| {
+        .map(|rec| {
             let id = rec.vm_id.clone();
             serde_json::to_value(rec).ok().map(|v| (id, v))
         })
@@ -243,17 +243,23 @@ async fn load_codex_runtime_map(
 #[async_trait::async_trait]
 impl vm2_panel::p10::LegacySlots for FileLegacySlots {
     async fn list(&self) -> Vec<Value> {
+        self.list_snapshot().await.0
+    }
+
+    async fn list_snapshot(&self) -> (Vec<Value>, bool) {
         let now = vm2_jscompat::time::now_millis();
         let routing = (self.routing)();
-        let scanned = vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir()).0;
+        let (scanned, skipped) = vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir());
         let has_codex = scanned
             .iter()
             .any(|(_, vm)| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())));
         let rt_by_id = if has_codex {
             load_codex_runtime_map(self.store.as_ref()).await
         } else {
-            std::collections::HashMap::new()
+            Some(Default::default())
         };
+        let complete = skipped.is_empty() && rt_by_id.is_some();
+        let rt_by_id = rt_by_id.unwrap_or_default();
         let mut out = Vec::with_capacity(scanned.len());
         for (id, vm) in scanned {
             let mut val = vm_value(&vm);
@@ -269,7 +275,7 @@ impl vm2_panel::p10::LegacySlots for FileLegacySlots {
                 ),
             );
         }
-        out
+        (out, complete)
     }
 
     async fn summary(&self, id: &str) -> Option<Value> {
@@ -335,6 +341,7 @@ pub struct SlotDetailKernel {
 struct DetailProbe<'a> {
     k: &'a SlotDetailKernel,
     vm: &'a Value,
+    routing: &'a Value,
     timeout_ms: u64,
 }
 
@@ -351,6 +358,10 @@ impl vm2_panel::handlers::slots::process_status::ProcessProbe for DetailProbe<'_
 
     async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
         kernel_telemetry_apply(&self.k.project_root, self.vm, &body, self.timeout_ms).await
+    }
+
+    fn guest_identity(&self) -> vm2_slot::kernel_config::GuestIdentity {
+        self.k.host.exec_deps.guest_identity(self.vm, self.routing)
     }
 }
 
@@ -429,6 +440,7 @@ impl SlotDetailKernel {
         let probe = DetailProbe {
             k: self,
             vm,
+            routing,
             timeout_ms: 2500,
         };
         vm2_panel::handlers::slots::process_status::read_slot_process_status(
@@ -439,6 +451,24 @@ impl SlotDetailKernel {
 }
 
 /// `readSanitizedCodexComputerProfile(projectRoot, vm)` of every Codex record (panel-api.mjs:308).
+/// `openai_degradation` for every Codex VM row (never-probed slots as `unknown`), with the
+/// plugin's scheduled-round eligibility and next-check time. Non-Codex rows get no entry.
+fn openai_degradation_views(
+    records: &[Value],
+    states: &HashMap<String, vm2_store::repos::plugins::PluginSlotStateRecord>,
+    sched: &vm2_monitors::openai_degraded::ScheduleContext,
+) -> HashMap<String, Value> {
+    records
+        .iter()
+        .filter(|v| vm2_schedcfg::codex::is_codex_vm(v))
+        .filter_map(|v| {
+            let id = v.get("id").and_then(Value::as_str)?;
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("stopped");
+            Some((id.to_owned(), sched.vm_view(status, states.get(id))))
+        })
+        .collect()
+}
+
 fn codex_computer_profiles(
     project_root: &std::path::Path,
     records: &[Value],
@@ -495,18 +525,25 @@ impl FileSlotData {
                     )
                 };
                 let plugins = st.plugins();
-                let degraded = plugins.slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID);
+                let degraded = async {
+                    let id = vm2_monitors::openai_degraded::PLUGIN_ID;
+                    let (states, rec) =
+                        tokio::join!(plugins.slot_state_map(id), plugins.get_plugin(id));
+                    states.ok().map(|m| (m, rec.ok().flatten()))
+                };
                 let ((l, l_ms), (i, i_ms), d) = tokio::join!(lifecycles, identities, degraded);
                 phases.push(("lifecycles", l_ms));
                 phases.push(("identities", i_ms));
-                (l, i, d.ok())
+                (l, i, d)
             }
             None => (None, None, None),
         };
+        let (lifecycles, billing_restarted) = lifecycles.unzip();
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
             routing: (self.routing)(),
             lifecycles,
+            billing_restarted: billing_restarted.unwrap_or_default(),
             slot_identities,
             phase_ms: phases,
             supplier_tags: self
@@ -520,42 +557,20 @@ impl FileSlotData {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
-        if let Some(map) = degraded {
-            inputs.openai_degradation = map
-                .into_iter()
-                .map(|(vid, rec)| {
-                    (
-                        vid,
-                        vm2_monitors::openai_degraded::vm_degradation_view(&rec),
-                    )
-                })
-                .collect();
+        if let Some((states, plugin_rec)) = degraded {
+            // Every Codex slot gets a view (never-probed ones as `unknown`) carrying the same
+            // scheduled-round eligibility / next-check time the plugin page shows.
+            let sched = vm2_monitors::openai_degraded::ScheduleContext::from_record(
+                plugin_rec.as_ref(),
+                vm2_jscompat::time::now_millis() as i64,
+            );
+            inputs.openai_degradation = openai_degradation_views(records, &states, &sched);
         }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();
         if let Some(b) = &self.billing {
-            let now = vm2_jscompat::time::now_millis();
-            let summaries: Vec<Value> = records
-                .iter()
-                .map(|r| {
-                    vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                        r,
-                        now,
-                        Some(&inputs.routing),
-                    )
-                })
-                .collect();
-            let accounts: Vec<Value> = inputs
-                .account_snapshot
-                .as_ref()
-                .and_then(|s| s.get("accounts"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let windows = vm2_panel::handlers::slots::billing::account_windows_for_billing(
-                &accounts, &summaries, now,
-            );
+            let windows = billing_windows(records, &inputs);
             inputs.billing = b.get(&windows, bypass).await.ok().map(|v| (*v).clone());
             inputs
                 .phase_ms
@@ -563,6 +578,32 @@ impl FileSlotData {
         }
         inputs
     }
+}
+
+/// The quota windows `records` are billed over.
+fn billing_windows(
+    records: &[Value],
+    inputs: &vm2_panel::handlers::slots::ListInputs,
+) -> Vec<Value> {
+    let now = vm2_jscompat::time::now_millis();
+    let summaries: Vec<Value> = records
+        .iter()
+        .map(|r| {
+            vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                r,
+                now,
+                Some(&inputs.routing),
+            )
+        })
+        .collect();
+    let accounts: Vec<Value> = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    vm2_panel::handlers::slots::billing::account_windows_for_billing(&accounts, &summaries, now)
 }
 
 pub(crate) fn apply_codex_samples(
@@ -671,12 +712,19 @@ pub(crate) fn apply_codex_samples(
 impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     /// Scan slot records and merge live Codex slot runtime (PR #4294) into Codex slots.
     async fn records(&self) -> Vec<Value> {
+        self.records_snapshot().await.0
+    }
+
+    async fn records_snapshot(&self) -> (Vec<Value>, bool) {
         let now = vm2_jscompat::time::now_millis();
         let dir = self.vm_store.vms_dir();
-        let scanned =
-            tokio::task::spawn_blocking(move || vm2_slot::vm_file::scan_vm_records(&dir).0)
+        let Ok((scanned, skipped)) =
+            vm2_panel::swr::spawn_blocking_load(move || vm2_slot::vm_file::scan_vm_records(&dir))
                 .await
-                .unwrap_or_default();
+        else {
+            return (Vec::new(), false);
+        };
+        let mut complete = skipped.is_empty();
         let values: Vec<(String, Value)> = scanned
             .into_iter()
             .map(|(id, vm)| (id, vm_value(&vm)))
@@ -694,6 +742,7 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "[panel] codex slot runtime batch read failed");
+                    complete = false;
                     Default::default()
                 }),
             _ => Default::default(),
@@ -718,7 +767,7 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                 out.push(val);
             }
         }
-        out
+        (out, complete)
     }
 
     async fn inputs(
@@ -814,6 +863,38 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
         }
     }
 
+    async fn billing_since_change(
+        &self,
+        records: &[Value],
+        inputs: &vm2_panel::handlers::slots::ListInputs,
+        bypass: bool,
+    ) -> Option<Value> {
+        let billing = self.billing.as_ref()?;
+        let cuts: Vec<_> = records
+            .iter()
+            .filter_map(|r| {
+                let vm = r.get("id")?.as_str()?;
+                let since_ms = (*inputs.billing_restarted.get(vm)?)?;
+                Some(vm2_panel::billing_stats::OwnerCut {
+                    vm: vm.to_owned(),
+                    since_ms,
+                })
+            })
+            .collect();
+        if cuts.is_empty() {
+            return None;
+        }
+        let mut windows = billing_windows(records, inputs);
+        windows.retain(|w| cuts.iter().any(|c| w["vm_id"] == c.vm.as_str()));
+        match billing.get_since_owner_change(&windows, cuts, bypass).await {
+            Ok(v) => Some((*v).clone()),
+            Err(error) => {
+                tracing::warn!(%error, "[billing] usage since the change of tenant unavailable");
+                None
+            }
+        }
+    }
+
     fn has_lifecycle_tracker(&self) -> bool {
         self.store.is_some()
     }
@@ -850,11 +931,37 @@ impl vm2_panel::p7::GeminiInventory for HostGeminiInventory {
 }
 
 /// Scheduler side effects of pool writes.
-pub struct ResyncHooks(pub ResyncCallback);
+pub struct ResyncHooks {
+    pub on_resync: ResyncCallback,
+    pub engine: Arc<SchedulerEngine>,
+    pub store: Arc<gateway_store::SchedulerPersistenceStore>,
+}
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::SchedulerHooks for ResyncHooks {
     fn config_changed(&self, reason: &str) {
-        (self.0)(reason);
+        (self.on_resync)(reason);
+    }
+
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str> {
+        let health = self.engine.health();
+        if !health.bootstrapped || health.role != scheduler_proto::Role::Leader {
+            return Err("scheduler_unavailable");
+        }
+        let result = self.engine.delete_sticky(&query);
+        let (_, settled) = crate::handover::flush_scheduler_deltas(
+            &self.engine,
+            Some(&self.store),
+            "panel-sticky",
+        )
+        .await;
+        if !settled {
+            return Err("sticky_persistence_failed");
+        }
+        Ok(result.deleted)
     }
 }
 
@@ -1078,6 +1185,7 @@ pub fn resolve_panel_max_body_bytes(env: &vm2_core::EnvMap, cfg_max_body_bytes: 
 
 /// Inputs of [`build`].
 pub struct PanelInputs<'a> {
+    pub extension: Option<Arc<dyn vm2_panel::ext::PanelExtension>>,
     pub image_keys: Option<crate::proxy::GatewayDataPlane>,
     pub env: &'a vm2_core::EnvMap,
     pub project_root: PathBuf,
@@ -1105,6 +1213,7 @@ pub struct PanelInputs<'a> {
     pub credentials: Arc<HostCredentialsService>,
     pub price_catalog: Arc<PriceCatalog>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
     pub distill_factory: Option<vm2_review::distill::DistillRules>,
@@ -1124,8 +1233,9 @@ pub struct PanelInputs<'a> {
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
-    pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1304,10 +1414,15 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         store: i.store.clone(),
         slots: dir.clone(),
         gemini: Arc::new(HostGeminiInventory(gemini_inventory.clone())),
-        scheduler: Arc::new(ResyncHooks(i.on_resync.clone())),
+        scheduler: Arc::new(ResyncHooks {
+            on_resync: i.on_resync.clone(),
+            engine: i.engine.clone(),
+            store: i.gateway_store.scheduler_store.clone(),
+        }),
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
+            client_releases: i.client_releases.clone(),
         }),
         proxies: Some(i.slots.proxies.clone()),
         cluster: Some(Arc::new(vm2_panel::handlers::cluster_manager::ManagerApi {
@@ -1317,6 +1432,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             facts: Arc::new(ClusterFacts {
                 images: i.slots.images.clone(),
                 allow_tcg: i.slots.allow_tcg,
+                host_memory: Some(i.host_memory.clone()),
             }),
             migrations: crate::cp_wire::p6::migrations(
                 &i.slots,
@@ -1329,6 +1445,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             creator_columns: true,
         })),
         cluster_cache: Default::default(),
+        machines: Some(vm2_cluster::machines::Machines::new(
+            i.slots.engine.connector().clone(),
+            i.slots.cluster.clone(),
+            vm2_panel::config::resolve_public_host(&panel_env(i.env)),
+        )),
     });
 
     // P10 full assembly.
@@ -1360,7 +1481,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         gemini_host: gemini_inventory,
         kernel_sync: ksync.clone(),
         on_change: i.on_resync.clone(),
-        http_client: i.http_client.clone(),
     });
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),
@@ -1369,6 +1489,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
+        engine: i.engine.clone(),
+        fleet: i.gateway_store.clone(),
     }));
     p10.accounts = Arc::new(ProcessAccountQuota {
         rt: i.p6r.clone(),
@@ -1386,6 +1508,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
     p10.pool_live = Arc::new(ProcessPoolLive::new(
         i.engine.clone(),
@@ -1516,6 +1639,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             live: usage.live.clone(),
         });
         let routing_for_keys = i.live_routing.clone();
+        let key_engine = i.engine.clone();
+        data.key_snapshot = Some(Arc::new(move || key_engine.config_snapshot().raw.clone()));
         data.live_default_key_concurrency = Some(Arc::new(move || {
             resolve_default_key_concurrency(&routing_for_keys())
         }));
@@ -1553,7 +1678,15 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     )))
     .visible_slots(Arc::new(OwnedSlots {
         vm_store: i.slots.vm_store.clone(),
-    }))
+    }));
+    let state = match i.extension {
+        Some(ext) => state.extension(ext),
+        None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
+        None => state,
+    }
     .build();
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
@@ -1684,12 +1817,7 @@ mod quota_tests {
 
     #[tokio::test]
     async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -1784,5 +1912,79 @@ mod quota_tests {
             .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
             .await
             .ok();
+    }
+}
+
+#[cfg(test)]
+mod openai_degradation_view_tests {
+    use super::*;
+    use vm2_monitors::openai_degraded::ScheduleContext;
+    use vm2_store::repos::plugins::{PluginRecord, PluginSlotStateRecord};
+
+    #[test]
+    fn codex_rows_get_schedule_views_and_claude_rows_get_none() {
+        let now = 1_800_000_000_000_i64;
+        let plugin = PluginRecord {
+            id: "openai-degraded".into(),
+            enabled: true,
+            config: json!({ "interval_sec": 300 }),
+            last_run_at: Some(vm2_slot::util::iso_from_ms(now - 60_000)),
+            ..Default::default()
+        };
+        let sched = ScheduleContext::from_record(Some(&plugin), now);
+        let records = vec![
+            json!({ "id": "vm-c-new", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-res", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-c-ok", "platform": "openai", "status": "running", "codex": {} }),
+            json!({ "id": "vm-a-1", "platform": "anthropic", "status": "running" }),
+        ];
+        let mut states = HashMap::new();
+        states.insert(
+            "vm-c-res".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-res".into(),
+                status: "normal".into(),
+                consecutive_degraded: 0,
+                restricted: true,
+                ..Default::default()
+            },
+        );
+        states.insert(
+            "vm-c-ok".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-c-ok".into(),
+                status: "normal".into(),
+                ..Default::default()
+            },
+        );
+        // A state row for a Claude slot must never surface on it.
+        states.insert(
+            "vm-a-1".to_owned(),
+            PluginSlotStateRecord {
+                vm_id: "vm-a-1".into(),
+                status: "degraded".into(),
+                ..Default::default()
+            },
+        );
+
+        let views = openai_degradation_views(&records, &states, &sched);
+        assert!(!views.contains_key("vm-a-1"));
+        assert_eq!(views.len(), 3);
+
+        let next = json!(vm2_slot::util::iso_from_ms(now + 240_000));
+        let new = &views["vm-c-new"];
+        assert_eq!(new["status"], "unknown");
+        assert_eq!(new["scheduled_eligible"], true);
+        assert_eq!(new["next_scheduled_probe_at"], next);
+
+        let res = &views["vm-c-res"];
+        assert_eq!(res["restricted"], true);
+        assert_eq!(res["image_key_available"], true);
+        assert_eq!(res["scheduled_eligible"], true);
+        assert_eq!(res["degraded_threshold"], 3);
+
+        let ok = &views["vm-c-ok"];
+        assert_eq!(ok["scheduled_eligible"], false);
+        assert_eq!(ok["next_scheduled_probe_at"], Value::Null);
     }
 }

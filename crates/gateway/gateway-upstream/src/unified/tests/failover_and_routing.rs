@@ -275,12 +275,22 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                         r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
                     )))
                     .unwrap()
-            } else {
+            } else if n == 2 {
                 http::Response::builder()
                     .status(200)
                     .header("content-type", "application/json")
                     .body(http_body_util::Full::new(Bytes::from(
                         r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                    )))
+                    .unwrap()
+            } else {
+                // CRAG's principal cooldown gate (6.0.46): a 429 that never went upstream.
+                http::Response::builder()
+                    .status(429)
+                    .header("content-type", "application/json")
+                    .header("retry-after", "2")
+                    .body(http_body_util::Full::new(Bytes::from(
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 2s","details":{"retry_after_sec":2,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":2}}}"#,
                     )))
                     .unwrap()
             }
@@ -405,17 +415,20 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1) Non-switched single-node 429 (`max_account_switches = 0`): must release lease with
     //    `retry_after_sec = Some(2)` + `quota_headers`, enter timed cooldown (no sink), and
-    //    answer the client with the generic pool 429 (`client_canonical`) plus Retry-After.
+    //    answer the client with the pool-busy 429 (`client_canonical`) plus Retry-After.
     let out1 = runner.execute_unified(req_ctx("req-429-a")).await.unwrap();
+    let plain_429_body = match &out1 {
+        UnifiedExecutionOutcome::Immediate(resp) => resp.body.clone(),
+        other => panic!("expected Immediate 429, got {other:?}"),
+    };
     match out1 {
         UnifiedExecutionOutcome::Immediate(resp) => {
             assert_eq!(resp.status.as_u16(), 429);
-            assert!(String::from_utf8_lossy(&resp.body).contains("pool_rate_limited"));
+            assert!(String::from_utf8_lossy(&resp.body).contains("pool_overloaded"));
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -423,7 +436,7 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
                 Some("2")
             );
         }
-        other => panic!("expected Immediate 429 pool_rate_limited, got {other:?}"),
+        other => panic!("expected Immediate 429 pool_overloaded, got {other:?}"),
     }
     let snap_cooling = engine.live_snapshot();
     let view_cooling = snap_cooling
@@ -511,10 +524,63 @@ pub(super) async fn execute_unified_non_2xx_429_retry_after_triggers_timed_coold
         UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
         other => panic!("expected Immediate 200 after cooldown recovery, got {other:?}"),
     }
+
+    // 3) A CRAG local-gate 429 gets the same client reply and the same scheduler cooldown as the
+    //    plain upstream 429 above; only the attempt log keeps the gate's fields.
+    let log_sink = Arc::new(super::support::CaptureLogSink::new());
+    let runner_logged = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        log_sink.clone(),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(QaStubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let out4 = runner_logged
+        .execute_unified(req_ctx("req-429-gate"))
+        .await
+        .unwrap();
+    match out4 {
+        UnifiedExecutionOutcome::Immediate(resp) => {
+            assert_eq!(resp.status.as_u16(), 429);
+            assert_eq!(resp.body, plain_429_body);
+            assert_eq!(
+                resp.headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("2")
+            );
+        }
+        other => panic!("expected Immediate 429 from the local gate, got {other:?}"),
+    }
+    let snap_gate = engine.live_snapshot();
+    let view_gate = snap_gate
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "api_endpoint:anth-097")
+        .expect("node runtime present");
+    assert!(view_gate.restricted);
+    assert_eq!(view_gate.restriction_until_ms, Some(16_200));
+    assert_eq!(view_gate.sink_seq, 0);
+    let attempts = log_sink.take_attempt_rows();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].error_scope.as_deref(), Some("upstream"));
+    let details: Value =
+        serde_json::from_str(attempts[0].error_details_json.as_deref().unwrap()).unwrap();
+    assert_eq!(details["error_scope"], "principal_cooldown");
+    assert_eq!(details["cooldown_source"], "crag_local_gate");
+    assert_eq!(details["cooldown_remaining_sec"], 2);
     srv_handle.abort();
 }
 
-pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches()
+pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches()
 {
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -721,7 +787,6 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // Prime session stick onto `api_endpoint:anth-home` (first turn committed 200 OK).
@@ -740,13 +805,13 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .expect("stable scheduler session");
 
     // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
-    //    and returns 529 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
+    //    and returns 429 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(503, Ordering::SeqCst);
     let out_busy = runner.execute_unified(mk_ctx("req-busy")).await.unwrap();
     match out_busy {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -757,7 +822,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert_eq!(v["error"]["code"], "pool_overloaded");
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(
         home_hits.load(Ordering::SeqCst) >= 2,
@@ -771,14 +836,14 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
 
     // B) The wrap kernel's own no-capacity envelope is `KernelBusy` too, so it follows the same
     //    home policy as `runtime_queue_full`: waits on `anth-home`, never touches `anth-other`,
-    //    and ends with the home-busy 529 instead of the kernel's body. (Before C: a 5xx bans
+    //    and ends with the home-busy 429 instead of the kernel's body. (Before C: a 5xx bans
     //    `anth-home` for 30s, which would send the next turn to `anth-other`.)
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_CAPACITY_MODE, Ordering::SeqCst);
     let out_kernel = runner.execute_unified(mk_ctx("req-kernel")).await.unwrap();
     match out_kernel {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -791,7 +856,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert_eq!(v["error"]["code"], "pool_overloaded");
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(
         home_hits.load(Ordering::SeqCst) >= 2,
@@ -804,7 +869,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
     );
 
     // B2) The same envelope marked `x-should-failover: false` is not retried, and the client
-    //     still gets the generic pool 503 with a Retry-After, never the kernel's body.
+    //     still gets the pool-busy 429 with a Retry-After, never the kernel's body.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(KERNEL_NO_FAILOVER_MODE, Ordering::SeqCst);
     let out_no_failover = runner
@@ -813,7 +878,7 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .unwrap();
     match out_no_failover {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 503);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -824,15 +889,15 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
             assert!(!body.contains("no compatible capacity"), "{body}");
             assert!(!body.contains("worker_error"), "{body}");
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            assert_eq!(v["error"]["code"], "pool_overloaded");
         }
-        other => panic!("expected Immediate 503, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert_eq!(home_hits.load(Ordering::SeqCst), 1);
     assert_eq!(other_hits.load(Ordering::SeqCst), 0);
 
     // B3) With the default wait (`home_slot_busy_max_wait_ms = 0`: wait until the deadline), a
-    //     wait that uses up the whole budget ends as the home-busy 529. It must not dispatch
+    //     wait that uses up the whole budget ends as the home-busy 429. It must not dispatch
     //     once more into an expired deadline: that times out and charges the home node a
     //     timeout failure for a slot that is merely busy.
     let fleet_short = Arc::new(QaTestFleetStore {
@@ -871,11 +936,11 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         .unwrap();
     match out_deadline {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 529);
+            assert_eq!(resp.status.as_u16(), 429);
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
             assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
         }
-        other => panic!("expected Immediate 529, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert_eq!(
         home_hits.load(Ordering::SeqCst),
@@ -1108,7 +1173,6 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let banned = |id: &str| {
         let (until_ms, _, _) = engine.transient_ban_snapshot(&format!("api_endpoint:{id}"));
@@ -1154,7 +1218,7 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         "kernel no-capacity must not count as a node failure"
     );
 
-    // 3) No other node has room either: the client gets the generic pool 503 with a
+    // 3) No other node has room either: the client gets the pool-busy 429 with a
     //    Retry-After, never the kernel's body, and still no ban.
     other_mode.store(KERNEL, Ordering::SeqCst);
     let exhausted = runner
@@ -1163,7 +1227,7 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
         .unwrap();
     match exhausted {
         UnifiedExecutionOutcome::Immediate(resp) => {
-            assert_eq!(resp.status.as_u16(), 503);
+            assert_eq!(resp.status.as_u16(), 429);
             assert_eq!(
                 resp.headers
                     .get(http::header::RETRY_AFTER)
@@ -1174,9 +1238,9 @@ pub(super) async fn execute_unified_kernel_no_capacity_switches_without_ban_and_
             assert!(!body.contains("no compatible capacity"), "{body}");
             assert!(!body.contains("worker_error"), "{body}");
             let v: Value = serde_json::from_slice(&resp.body).unwrap();
-            assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            assert_eq!(v["error"]["code"], "pool_overloaded");
         }
-        other => panic!("expected Immediate 503, got {other:?}"),
+        other => panic!("expected Immediate 429, got {other:?}"),
     }
     assert!(!banned("anth-home"));
     assert!(!banned("anth-other"));
@@ -1276,8 +1340,8 @@ pub(super) fn kernel_no_capacity_terminal_is_desensitized() {
         false,
         false,
     );
-    assert_eq!(rendered.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(code_of(&rendered), "pool_capacity_exhausted");
+    assert_eq!(rendered.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(code_of(&rendered), "pool_overloaded");
     assert_eq!(
         rendered
             .headers
@@ -1328,9 +1392,9 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     );
     assert!(revoked.canonical.retryable);
     let shown = revoked.client_canonical();
-    assert_eq!(shown.status, 503);
-    assert_eq!(shown.code.as_str(), "pool_unavailable");
-    assert_eq!(shown.message, CLIENT_POOL_UNAVAILABLE_MESSAGE);
+    assert_eq!(shown.status, 429);
+    assert_eq!(shown.code.as_str(), "pool_overloaded");
+    assert_eq!(shown.message, CLIENT_POOL_BUSY_MESSAGE);
     // The raw text is still what failure reports carry.
     assert!(revoked.canonical.message.contains("revoked"));
 
@@ -1346,14 +1410,14 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     assert!(limited.canonical.retryable);
     let shown = limited.client_canonical();
     assert_eq!(shown.status, 429);
-    assert_eq!(shown.message, CLIENT_POOL_RATE_LIMITED_MESSAGE);
+    assert_eq!(shown.message, CLIENT_POOL_BUSY_MESSAGE);
 
     let gemini_verify = PendingAttemptFailure::from_gemini_canonical(
         mk(403, "permission_denied", "Verify your account to continue."),
         None,
         None,
     );
-    assert_eq!(gemini_verify.client_canonical().status, 503);
+    assert_eq!(gemini_verify.client_canonical().status, 429);
     assert!(!gemini_verify.client_canonical().message.contains("Verify"));
 
     let escaped_raw = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Verify your account to continue.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validationUrl":"https://accounts.google.com/signin/continue?sarp=1\u0026scc=1\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini\u0026plt=AKgnsbt7_xyz"}}]}}"#;
@@ -1385,7 +1449,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         canonical: mk(403, "crag_license_denied", "license_invalid"),
         ..PendingAttemptFailure::from_canonical(mk(403, "x", "y"), None, false)
     };
-    assert_eq!(license.client_canonical().status, 503);
+    assert_eq!(license.client_canonical().status, 429);
 
     // Request-side failures pass through untouched.
     let bad_request = PendingAttemptFailure::from_canonical(
@@ -1436,7 +1500,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(plain_403.canonical.retryable);
-    assert_eq!(plain_403.client_canonical().status, 503);
+    assert_eq!(plain_403.client_canonical().status, 429);
     // A disabled organization is an account fault too.
     let disabled_org = PendingAttemptFailure::from_canonical(
         mk(
@@ -1448,7 +1512,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(disabled_org.canonical.retryable);
-    assert_eq!(disabled_org.client_canonical().status, 503);
+    assert_eq!(disabled_org.client_canonical().status, 429);
     // A 400 that the refusal classifier labels (billing, not policy) is account-side as well: only a
     // policy verdict opts out, not any verdict.
     let no_credit = PendingAttemptFailure::from_canonical(
@@ -1461,7 +1525,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
         false,
     );
     assert!(no_credit.canonical.retryable);
-    assert_eq!(no_credit.client_canonical().status, 503);
+    assert_eq!(no_credit.client_canonical().status, 429);
 }
 
 pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_failure() {
@@ -1943,6 +2007,56 @@ pub(super) fn from_canonical_keeps_kernel_busy_timeout_and_context_classes_for_p
         class_of(404, "not_found_error", "nope", false),
         ErrorClass::Client4xx
     );
+
+    // Single-model Codex capacity error (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
+    // classifies as model-scoped RateLimit429 and refuses frame-observation upgrade to
+    // account-wide QuotaExhausted.
+    let single_model_cap = PendingAttemptFailure::from_canonical(
+        CanonicalStreamError {
+            code: CompactString::const_new("turn_rate_limit_exceeded"),
+            message: "Codex is at capacity, please try again later".to_owned(),
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        None,
+        true,
+    );
+    assert_eq!(single_model_cap.error_class, ErrorClass::RateLimit429);
+    assert_eq!(
+        single_model_cap.scheduler_signature.as_deref(),
+        Some(scheduler_core::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE)
+    );
+    assert!(!single_model_cap.retry_same_account);
+    assert_eq!(single_model_cap.quota_exhausted_confirmed, Some(false));
+
+    let rejected_5h_obs = crate::codex_rate_limits::FrameQuotaObservation {
+        quota: Some(scheduler_proto::QuotaHeaders {
+            rejected_5h: true,
+            resets_at_ms: Some(1_700_018_000_000),
+            ..Default::default()
+        }),
+        retry_after_sec: Some(18_000),
+    };
+    let after_obs = single_model_cap.with_frame_observation(Some(&rejected_5h_obs), None);
+    assert_eq!(after_obs.error_class, ErrorClass::RateLimit429);
+    assert_eq!(after_obs.retry_after_sec, None);
+
+    // Control: a non-model-capacity 429 still upgrades to account-wide QuotaExhausted on rejected_5h.
+    let generic_429 = PendingAttemptFailure::from_canonical(
+        CanonicalStreamError {
+            code: CompactString::const_new("rate_limit_exceeded"),
+            message: "Too many requests".to_owned(),
+            status: 429,
+            retryable: true,
+            is_context_length_exceeded: false,
+        },
+        None,
+        true,
+    )
+    .with_frame_observation(Some(&rejected_5h_obs), None);
+    assert_eq!(generic_429.error_class, ErrorClass::QuotaExhausted);
+    assert_eq!(generic_429.retry_after_sec, Some(18_000));
 }
 
 /// R4/R5: a ban-triggered switch is queued for `slot_switch_enqueue_buffer_ms` and the new slot
@@ -2144,6 +2258,7 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         },
         ..Default::default()
     });
+    super::session_identity_and_codex::prefer_codex_slot_a(&eng);
     let vm = |id: &str, acct: &str, url: &str| gateway_store::VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key: CompactString::from(format!("codex_vm:{id}")),
@@ -2207,7 +2322,6 @@ pub(super) async fn switch_queue_dispatch_only_after_full_sanitize() {
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let drain = |out: UnifiedExecutionOutcome| async move {
         match out {
@@ -2492,7 +2606,6 @@ pub(super) async fn anthropic_advisor_result_unprocessable_400_self_heals_on_sam
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2614,6 +2727,7 @@ pub(super) async fn pre_ttfb_lease_heartbeat_keeps_short_ttl_lease_alive_past_ex
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("sess_hb_1"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("header")),
             parent_session_id: None,
@@ -2936,7 +3050,6 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -2952,7 +3065,7 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     };
     assert_eq!(imm1.status.as_u16(), 400);
     let body1 = String::from_utf8_lossy(&imm1.body);
-    assert!(body1.contains("refusal_guard"), "got: {body1}");
+    assert!(body1.contains("client_protocol_400_guard"), "got: {body1}");
     assert!(body1.contains("工具调用历史配对损坏"), "got: {body1}");
     assert!(
         !body1.contains("toolu_01abc"),
@@ -2968,6 +3081,15 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
             .unwrap_or("")
             .contains("toolu_01abc")
     );
+    let details1: Value = serde_json::from_str(
+        rows[0]
+            .error_details
+            .as_deref()
+            .expect("triggering 400 usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details1["ban_reason"], "upstream_400:tool_pair_broken");
+    assert_eq!(details1["upstream_status"], 400);
 
     // 2) Repeat hit on same banned session: pre-dispatch blocks with dynamic copy, not generic string
     let res2 = runner
@@ -2984,7 +3106,20 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
     assert!(!body2.contains("此会话已封禁，请开启新会话。"));
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-    // 3) Clear active ban and trigger 200 non-stream refusal with stop_details.category = "reasoning_extraction"
+    let rows2 = usage_rows.lock().unwrap().clone();
+    assert_eq!(rows2.len(), 2);
+    let details2: Value = serde_json::from_str(
+        rows2[1]
+            .error_details
+            .as_deref()
+            .expect("pre-dispatch blocked usage row must record structured error_details"),
+    )
+    .unwrap();
+    assert_eq!(details2["ban_scope"], "session");
+    assert_eq!(details2["ban_reason"], "upstream_400:tool_pair_broken");
+
+    // 3) Clear active ban and trigger 200 non-stream refusal: HTTP 200 must NOT record a ban
+    //    (only genuine upstream HTTP 400 responses may ban a session).
     *risk_store.active_ban.lock().unwrap() = None;
     let _res3 = runner
         .execute_unified(make_req("req-re-3", "sess-copy-2"))
@@ -2998,9 +3133,10 @@ pub(super) async fn execute_unified_replaces_blockable_400_client_copy_with_1m_b
         "expected 60_000ms session ban for tool_pair_broken, got: {bans:?}"
     );
     assert!(
-        bans.iter()
-            .any(|(reason, ttl)| reason == "upstream:reasoning_extraction" && *ttl == 60_000),
-        "expected reasoning_extraction 60_000ms session ban, got: {bans:?}"
+        !bans
+            .iter()
+            .any(|(reason, _)| reason == "upstream:reasoning_extraction"),
+        "HTTP 200 refusal must not record a session ban, got: {bans:?}"
     );
 
     srv_handle.abort();
@@ -3230,7 +3366,6 @@ pub(super) async fn upstream_refusal_stalled_risk_store_retains_inflight_token_a
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -3504,7 +3639,6 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
             },
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -3578,13 +3712,18 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_unblocked_off) = res_unblocked_off else {
         panic!("expected immediate 400 on unblocked refusal");
     };
-    let body_unblocked_off = String::from_utf8_lossy(&imm_unblocked_off.body);
-    assert!(
-        body_unblocked_off.contains(
-            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
-        ),
-        "confirmed unblocked copy should not claim session block, got: {body_unblocked_off}"
-    );
+    // Nothing was blocked, so the caller sees the upstream's own error, not `refusal_guard`.
+    let assert_upstream_error = |body: &[u8]| {
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_ne!(body["error"]["code"], "refusal_guard", "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("toolu_01timeout")),
+            "{body}"
+        );
+    };
+    assert_upstream_error(&imm_unblocked_off.body);
 
     // 3) Confirmed unblocked with commercial notice ON:
     let mut unblocked_on_snap = RefusalPolicySnapshot::default();
@@ -3612,17 +3751,7 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_unblocked_on) = res_unblocked_on else {
         panic!("expected immediate 400 on commercial unblocked refusal");
     };
-    let body_unblocked_on = String::from_utf8_lossy(&imm_unblocked_on.body);
-    assert!(
-        body_unblocked_on.contains("工具调用历史配对损坏"),
-        "commercial unblocked copy should keep category label: {body_unblocked_on}"
-    );
-    for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
-        assert!(
-            !body_unblocked_on.to_ascii_lowercase().contains(forbidden),
-            "commercial unblocked copy must not claim block ({forbidden}): {body_unblocked_on}"
-        );
-    }
+    assert_upstream_error(&imm_unblocked_on.body);
 
     // 4) Stalled risk store (timeout) with commercial notice ON and session blocking enabled:
     //    background write will persist the session ban, so commercial copy MUST keep blocked wording.
@@ -3806,15 +3935,721 @@ pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_ris
     let UnifiedExecutionOutcome::Immediate(imm_disabled) = res_disabled else {
         panic!("expected immediate 400 on stalled disabled refusal");
     };
-    let body_disabled = String::from_utf8_lossy(&imm_disabled.body);
-    assert!(
-        body_disabled.contains(
-            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
-        ),
-        "timed-out refusal with session blocking disabled should use unblocked copy, got: {body_disabled}"
-    );
+    assert_upstream_error(&imm_disabled.body);
     disabled_gate_open.store(true, Ordering::SeqCst);
     disabled_gate_notify.notify_waiters();
 
     srv_handle.abort();
+}
+
+#[test]
+fn claude_retry_veto_survives_both_sse_decoders() {
+    use gateway_platform::UpstreamEventDecoder;
+    let data = json!({"type":"error", "error":{
+        "type":"api_error", "status":503, "retryable":true,
+        "message":"interrupted", "details":{"retryable":false}
+    }})
+    .to_string();
+    let native = assemble_native_anthropic_message_from_sse_with_id_map(
+        &[(Some("error".into()), data.clone())],
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("native error frame");
+    let mut events = Vec::new();
+    ClaudeUpstreamEventDecoder::new()
+        .decode_chunk(None, &data, &mut events)
+        .unwrap();
+    let [FlatStreamEvent::Error(converted)] = events.as_slice() else {
+        panic!("expected one converted error");
+    };
+    assert_eq!((native.status, converted.status), (503, 503));
+    assert_eq!((native.retryable, converted.retryable), (false, false));
+}
+
+#[tokio::test]
+async fn claude_retry_veto_before_first_sse_frame() {
+    use super::thinking_signature_repair::exec_anthropic_json_or_sse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for veto in ["none", "header", "response_headers"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let server = tokio::spawn(async move {
+            let header = if veto == "header" {
+                "x-should-failover: false\r\n"
+            } else {
+                ""
+            };
+            let mut body = ": ping\n\n".to_owned();
+            if veto == "response_headers" {
+                // A data-only control frame larger than the raw diagnostic capture limit.
+                let frame = json!({"type":"response_headers", "headers":{
+                    "X-Should-Failover":"False", "x-padding":"a".repeat(65536)
+                }});
+                body.push_str(&format!("data: {frame}\n\n"));
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 200
+            );
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 16384];
+                if socket.read(&mut buf).await.unwrap() != 0 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+            }
+        });
+        let (runner, _) = claude_slot_pair(
+            url.clone(),
+            url,
+            json!({"failover":{"max_account_switches":1}}),
+        );
+        let (status, _) = exec_anthropic_json_or_sse(
+            &runner,
+            "req-disconnect",
+            json!({
+                "model":"claude-sonnet-4-6", "stream":true,"max_tokens":128000,
+                "messages":[{"role":"user", "content":"hello"}]
+            }),
+        )
+        .await;
+        server.abort();
+        assert!(status >= 400);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            if veto == "none" { 2 } else { 1 },
+            "veto={veto}"
+        );
+    }
+}
+
+async fn claude_error_dispatches(
+    endpoint_kind: &InboundEndpointKind,
+    path: &str,
+    request: Bytes,
+    http_status: u16,
+    body: Bytes,
+    header_veto: bool,
+) -> (usize, usize, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let slot = |index: usize| {
+        let hits = hits.clone();
+        let body = body.clone();
+        spawn_qa_mock_server(move |_| {
+            hits[index].fetch_add(1, Ordering::SeqCst);
+            let mut reply = http::Response::builder().status(http_status).header(
+                "content-type",
+                if http_status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            );
+            if header_veto {
+                reply = reply.header("x-should-failover", "false");
+            }
+            let response = reply.body(http_body_util::Full::new(body.clone())).unwrap();
+            async move { response }
+        })
+    };
+    let (a, primary) = slot(0).await;
+    let (b, backup) = slot(1).await;
+    let (runner, _) = claude_slot_pair(
+        a,
+        b,
+        json!({
+            "failover":{"max_account_switches":1, "signature_repair":true},
+            "compatibility":{"preserve_thinking_signatures":true}
+        }),
+    );
+    let outcome = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: "req-veto".into(),
+            method: "POST".into(),
+            path: path.into(),
+            endpoint_kind: endpoint_kind.clone(),
+            headers: HeaderMap::new(),
+            raw_body: request,
+            api_key: ApiKeyAuthRecord {
+                id: "ak-veto".into(),
+                status: "active".into(),
+                tier_policy: Some(json!({"category":"api"})),
+                allowed_pool_ids: vec!["__virtual_claude__".into()],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await
+        .unwrap();
+    let mut output = Vec::new();
+    match outcome {
+        UnifiedExecutionOutcome::Stream(mut response) => {
+            while let Some(chunk) = response.body_rx.recv().await {
+                output.extend_from_slice(&chunk);
+            }
+        }
+        UnifiedExecutionOutcome::Immediate(response) => {
+            assert!(response.status.is_client_error() || response.status.is_server_error());
+            if http_status == 409 {
+                assert_eq!(response.status, StatusCode::CONFLICT);
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    primary.abort();
+    backup.abort();
+    (
+        hits[0].load(Ordering::SeqCst),
+        hits[1].load(Ordering::SeqCst),
+        String::from_utf8_lossy(&output).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn claude_retry_veto_counts_dispatches() {
+    const PARTIAL: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[]}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial-answer\"}}\n\n",
+    );
+    const SIGNATURE: &str = "messages.1.content.0: Invalid `signature` in `thinking` block";
+    const BETA: &str =
+        "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.";
+    const ADVISOR: &str = "Advisor tool result content could not be processed";
+    let mut failures = Vec::new();
+    // Use the native Messages path without enabling the small max_tokens output limiter.
+    let messages = json!({"model":"claude-sonnet-4-6", "max_tokens":128000,
+        "messages":[{"role":"user", "content":"hello"}]});
+    let responses = json!({"model":"claude-sonnet-4-6", "input":"hello"});
+    // Each case gets fresh slots so a previous cooldown cannot mask a second dispatch.
+    for (kind, message, http_status, partial) in [
+        ("api_error", "interrupted", 200, false),
+        ("authentication_error", "expired", 200, false),
+        ("rate_limit_error", "slow down", 200, false),
+        ("api_error", "interrupted", 200, true),
+        ("api_error", "interrupted", 503, false),
+        ("invalid_request_error", SIGNATURE, 200, false),
+        ("invalid_request_error", SIGNATURE, 400, false),
+        ("invalid_request_error", ADVISOR, 400, false),
+        ("invalid_request_error", BETA, 400, false),
+        (
+            "partial_provider_output_nonretryable",
+            "interrupted",
+            409,
+            false,
+        ),
+    ] {
+        for (endpoint_kind, path, request) in [
+            (
+                InboundEndpointKind::AnthropicMessages,
+                "/v1/messages",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiChatCompletions,
+                "/v1/chat/completions",
+                &messages,
+            ),
+            (
+                InboundEndpointKind::OpenAiResponsesHttp,
+                "/v1/responses",
+                &responses,
+            ),
+        ] {
+            if path != "/v1/messages" && (http_status != 200 || message == SIGNATURE) {
+                continue;
+            }
+            for stream in [false, true] {
+                if http_status != 200 && stream {
+                    continue;
+                }
+                let mut request = request.clone();
+                request["stream"] = json!(stream);
+                for veto in ["none", "body", "header", "response_headers"] {
+                    if veto == "response_headers" && http_status != 200 {
+                        continue;
+                    }
+                    let mut error =
+                        json!({"type":"error", "error":{"type":kind,"message":message}});
+                    if veto == "body" {
+                        error["error"]["details"] = json!({"retryable":false});
+                    }
+                    let mut body = if http_status == 200 {
+                        let prefix = if partial { PARTIAL } else { "" };
+                        if kind == "authentication_error" {
+                            format!("data: {error}")
+                        } else {
+                            format!("{prefix}event: error\ndata: {error}\n\n")
+                        }
+                    } else {
+                        error.to_string()
+                    };
+                    // A wrap slot may have sent HTTP 200 before the provider responded.
+                    if veto == "response_headers" {
+                        body.insert_str(0, "event: response_headers\ndata: {\"type\":\"response_headers\",\"headers\":{\"x-should-failover\":\"false\"}}\n\n");
+                    }
+                    let (first, backup, output) = claude_error_dispatches(
+                        &endpoint_kind,
+                        path,
+                        Bytes::from(request.to_string()),
+                        http_status,
+                        Bytes::from(body),
+                        veto == "header",
+                    )
+                    .await;
+                    let counts = (first, backup);
+                    let expected = if veto != "none" || http_status == 409 || (partial && stream) {
+                        (1, 0)
+                    } else if kind == "invalid_request_error" {
+                        (2, 0)
+                    } else {
+                        (1, 1)
+                    };
+                    let case = format!(
+                        "{path} stream={stream} partial={partial} {http_status} {kind} {message} {veto}"
+                    );
+                    if counts != expected {
+                        failures.push(format!("{case}: {counts:?} expected {expected:?}"));
+                    }
+                    if stream && partial {
+                        assert!(output.contains("partial-answer"), "{case}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn claude_slot_pair(
+    a_url: String,
+    b_url: String,
+    routing: Value,
+) -> (FailoverRunner, Arc<scheduler_core::ManualClock>) {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+
+    struct SlotFleet(Vec<gateway_store::VmRuntimeRecord>, Value);
+    impl FleetSnapshotStore for SlotFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: self.1.clone(),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0
+                .iter()
+                .find(|v| v.vm_id.as_str() == id)
+                .cloned()
+                .map(Arc::new)
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            self.0.iter().cloned().map(Arc::new).collect()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("slot-tok"))
+        }
+    }
+
+    struct SlotLicense;
+    impl gateway_risk::CragLicenseVerifier for SlotLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let clock = Arc::new(ManualClock::new(10_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let slots = [("vm-a", MemberRole::Active), ("vm-b", MemberRole::Standby)];
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-gate"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: slots
+                .iter()
+                .map(|(id, _)| BackendNodeConfig {
+                    node_key: NodeKey::from(format!("claude_vm:{id}")),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::from(*id),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                })
+                .collect(),
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, role))| PoolMemberConfig {
+                        node_key: NodeKey::from(format!("claude_vm:{id}")),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::from(*id),
+                        enabled: true,
+                        member_role: *role,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: (i + 1) as i32,
+                    })
+                    .collect(),
+                // Short, so requests that find every slot parked give up quickly.
+                queue_wait_ms: 10,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let fleet = Arc::new(SlotFleet(
+        [("vm-a", &a_url, "a"), ("vm-b", &b_url, "b")]
+            .into_iter()
+            .map(|(id, url, n)| gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::from(id),
+                node_key: CompactString::from(format!("claude_vm:{id}")),
+                account_id: Some(CompactString::from(format!(
+                    "11111111-1111-4111-8111-00000000000{n}"
+                ))),
+                dataplane: CompactString::const_new("http_mock"),
+                proxy_url: Some(url.clone()),
+                persona_preset: Some("official_full".to_owned()),
+                ..Default::default()
+            })
+            .collect(),
+        routing,
+    ));
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(QaAllowAllGate),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(SlotLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    (runner, clock)
+}
+
+/// CRAG's local-gate 429 takes the whole slot out until the gate lifts, so other models move to
+/// another slot without being penalised; a real upstream Fable 429 still cools only Fable.
+pub(super) async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    const OK: u16 = 200;
+    const LOCAL_GATE: u16 = 1;
+    const UPSTREAM_429: u16 = 429;
+
+    async fn slot(
+        mode: Arc<AtomicU16>,
+        hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        spawn_qa_mock_server(move |_req| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mode = mode.load(Ordering::SeqCst);
+            async move {
+                let (status, retry_after, body) = match mode {
+                    LOCAL_GATE => (
+                        429,
+                        Some("120"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"principal upstream rate limit active; retry after 120s","details":{"retry_after_sec":120,"error_scope":"principal_cooldown","cooldown_source":"crag_local_gate","cooldown_remaining_sec":120}}}"#,
+                    ),
+                    UPSTREAM_429 => (
+                        429,
+                        Some("30"),
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+                    ),
+                    _ => (
+                        200,
+                        None,
+                        concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        ),
+                    ),
+                };
+                let mut builder = http::Response::builder()
+                    .status(status)
+                    .header(
+                        "content-type",
+                        if status == 200 {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        },
+                    );
+                if let Some(secs) = retry_after {
+                    builder = builder.header("retry-after", secs);
+                }
+                builder
+                    .body(http_body_util::Full::new(Bytes::from(body)))
+                    .unwrap()
+            }
+        })
+        .await
+    }
+
+    let a_mode = Arc::new(AtomicU16::new(OK));
+    let b_mode = Arc::new(AtomicU16::new(OK));
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let (a_url, a_srv) = slot(Arc::clone(&a_mode), Arc::clone(&a_hits)).await;
+    let (b_url, b_srv) = slot(Arc::clone(&b_mode), Arc::clone(&b_hits)).await;
+    let hits = || (a_hits.load(Ordering::SeqCst), b_hits.load(Ordering::SeqCst));
+
+    let (runner, clock) = claude_slot_pair(
+        a_url,
+        b_url,
+        json!({ "failover": { "max_account_switches": 1 } }),
+    );
+    let engine = runner.engine();
+    let sent = AtomicUsize::new(0);
+    let send = async |session: &'static str, model: &str| {
+        let n = sent.fetch_add(1, Ordering::SeqCst);
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::from(format!("req-gate-{n}")),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::from_iter([(
+                http::header::HeaderName::from_static("x-session-id"),
+                http::HeaderValue::from_static(session),
+            )]),
+            raw_body: Bytes::from(
+                json!({
+                    "model": model,
+                    "stream": true,
+                    "max_tokens": 16,
+                    "messages": [{ "role": "user", "content": session }],
+                    "metadata": { "user_id": session }
+                })
+                .to_string(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-gate"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        };
+        // Status and Retry-After, either rendered or still as the scheduler's error.
+        match runner.execute_unified(ctx).await {
+            Ok(UnifiedExecutionOutcome::Immediate(resp)) => (
+                resp.status.as_u16(),
+                resp.headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()),
+            ),
+            Ok(UnifiedExecutionOutcome::Stream(mut stream)) => {
+                while stream.body_rx.recv().await.is_some() {}
+                (stream.status.as_u16(), None)
+            }
+            Err(GatewayError::Schedule(err)) => (err.http_status_code(), err.retry_after_sec()),
+            other => panic!("expected a reply or a scheduler refusal, got {other:?}"),
+        }
+    };
+    let slot_a = || {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm-a")
+            .expect("slot a present")
+    };
+    let ok = (200, None);
+    let sticky = "550e8400-e29b-41d4-a716-4466554400a1";
+    let sibling = "550e8400-e29b-41d4-a716-4466554400a4";
+    let second = "550e8400-e29b-41d4-a716-4466554400a2";
+    let third = "550e8400-e29b-41d4-a716-4466554400a3";
+
+    assert_eq!(send(sticky, "claude-sonnet-4-6").await, ok);
+    assert_eq!(send(sibling, "claude-sonnet-4-6").await, ok);
+    assert_eq!(hits(), (2, 0));
+
+    // The pinned slot's gate closes: the same request is answered by the other slot.
+    a_mode.store(LOCAL_GATE, Ordering::SeqCst);
+    assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (3, 1));
+    let parked = slot_a();
+    assert!(parked.restricted);
+    assert_eq!(parked.restriction_until_ms, Some(130_000));
+    assert_eq!(parked.active_model_cooldowns, 0);
+    assert_eq!(parked.node_cooldown_until_ms, 0);
+    assert_eq!(parked.sink_seq, 0);
+    assert_eq!(parked.consecutive_failures, 0);
+
+    // No further request reaches the parked slot, although it would answer now.
+    // Sessions pinned to it, and new ones, go straight to the other slot.
+    a_mode.store(OK, Ordering::SeqCst);
+    for (session, b_total) in [(sticky, 2), (sibling, 3), (second, 4)] {
+        assert_eq!(send(session, "claude-opus-5-5").await, ok);
+        assert_eq!(hits(), (3, b_total));
+    }
+
+    // Both slots parked: the client gets a 429 and no slot is tried again.
+    clock.advance_ms(20_000);
+    b_mode.store(LOCAL_GATE, Ordering::SeqCst);
+    // The request that discovers b's gate has nowhere left to go. The client-facing Retry-After
+    // keeps the existing 60s ceiling for pool-busy replies.
+    assert_eq!(send(second, "claude-sonnet-4-6").await, (429, Some(60)));
+    assert_eq!(hits(), (3, 5));
+    // Later requests are refused without touching a slot. The scheduler error carries the nearest
+    // expiry; the HTTP layer renders it as the same pool-busy 429.
+    assert_eq!(send(third, "claude-sonnet-4-6").await, (503, Some(100)));
+    assert_eq!(hits(), (3, 5));
+    b_mode.store(OK, Ordering::SeqCst);
+
+    // At expiry the slot serves again, and the session goes back to it.
+    clock.advance_ms(100_000);
+    assert_eq!(send(sticky, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (4, 5));
+    assert!(!slot_a().restricted);
+
+    clock.advance_ms(20_000);
+    a_mode.store(UPSTREAM_429, Ordering::SeqCst);
+    assert_eq!(send(third, "claude-fable-5-2").await, ok);
+    assert_eq!(hits(), (5, 6));
+    let cooled = slot_a();
+    assert_eq!(cooled.node_cooldown_until_ms, 0);
+    assert!(
+        !cooled.model_cooldowns.is_empty()
+            && cooled
+                .model_cooldowns
+                .iter()
+                .all(|m| format!("{m:?}").contains("fable")),
+        "only Fable may cool: {:?}",
+        cooled.model_cooldowns
+    );
+    // The Fable-only cooldown still leaves slot a serving Opus: it takes over when b refuses.
+    a_mode.store(OK, Ordering::SeqCst);
+    b_mode.store(UPSTREAM_429, Ordering::SeqCst);
+    assert_eq!(send(second, "claude-opus-5-5").await, ok);
+    assert_eq!(hits(), (6, 7));
+
+    a_srv.abort();
+    b_srv.abort();
+}
+
+/// Two policy refusals within ten minutes pause the whole account only when
+/// `failover.refusal_account_cooldown` is on.
+pub(super) async fn upstream_refusals_pause_the_account_only_when_switched_on() {
+    use super::thinking_signature_repair::{
+        build_single_anthropic_runner, exec_anthropic_json_or_sse,
+    };
+    for (routing, paused) in [
+        (json!({}), false),
+        (
+            json!({ "failover": { "refusal_account_cooldown": false } }),
+            false,
+        ),
+        (
+            json!({ "failover": { "refusal_account_cooldown": true } }),
+            true,
+        ),
+    ] {
+        let (base_url, server) = spawn_qa_mock_server(|_req| async {
+            http::Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from_static(
+                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"This request violates our usage policy."}}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+        let runner = build_single_anthropic_runner(&base_url, None, routing.clone());
+        for n in 1..=2 {
+            let (status, _) = exec_anthropic_json_or_sse(
+                &runner,
+                &format!("req-refusal-cooldown-{n}"),
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": false,
+                    "max_tokens": 64,
+                    "messages": [{ "role": "user", "content": "Hello" }]
+                }),
+            )
+            .await;
+            assert_eq!(status, 400, "{routing}");
+        }
+        let node = runner.engine().live_snapshot().nodes.remove(0);
+        assert_eq!(
+            node.node_cooldown_reason.as_deref() == Some("refusal_protective_cooldown"),
+            paused,
+            "{routing}: {:?}",
+            node.node_cooldown_reason
+        );
+        server.abort();
+    }
 }

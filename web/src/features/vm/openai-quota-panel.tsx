@@ -18,7 +18,7 @@ import {
 } from '@/features/vm/openai-credits'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { codexWindowMeterLabel, vmWindows } from '@/features/vm/vm-rack-model'
+import { vmWindows } from '@/features/vm/vm-rack-model'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -74,6 +74,7 @@ export function OpenaiQuotaPanel({
   })
 
   const resetQuota = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,
@@ -193,6 +194,27 @@ export function OpenaiQuotaPanel({
       />
     </div>
   )
+}
+
+function codexWindowMeterLabel(
+  id: string,
+  windowMinutes?: number | null
+): string {
+  const m = id.match(/^(\d+)([mhd])$/)
+  if (m) {
+    const unit = m[2] === 'd' ? '天' : m[2] === 'h' ? '小时' : '分钟'
+    return `${m[1]} ${unit}已用`
+  }
+  if (windowMinutes != null && windowMinutes > 0) {
+    if (windowMinutes > 1440 && windowMinutes % 1440 === 0) {
+      return `${windowMinutes / 1440} 天已用`
+    }
+    if (windowMinutes % 60 === 0) {
+      return `${windowMinutes / 60} 小时已用`
+    }
+    return `${windowMinutes} 分钟已用`
+  }
+  return `${id} 已用`
 }
 
 function quotaHint(

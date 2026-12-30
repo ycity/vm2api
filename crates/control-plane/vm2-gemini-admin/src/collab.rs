@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// `proxyPool` as the Gemini routes read it.
 pub trait ProxyPoolView: Send + Sync {
@@ -33,6 +34,11 @@ pub trait ProxyPoolView: Send + Sync {
     /// `typeof pool.bindLimitFor === 'function' ? pool.bindLimitFor('gemini') : (no limit)`.
     fn bind_limit_gemini(&self) -> Option<f64> {
         None
+    }
+    /// `degraded_pool_ids`: rows kept for degraded accounts, never picked automatically.
+    /// `None` = the pool could not be read, so nothing may be picked.
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
     /// `pool.labelOf(id)` (`None` = method absent: the route uses `proxy.label`).
     fn label_of(&self, _id: &str) -> Option<Option<String>> {
@@ -58,6 +64,16 @@ pub trait ProxyPoolView: Send + Sync {
     }
     /// `pool.remove(id)`.
     fn remove(&self, _id: &str) {}
+    /// One point-in-time copy of the pool for a whole inventory request
+    /// (`createInventoryProxyLookup`): read under a single pool lock, answered from memory after
+    /// that. `wait` bounds how long the copy may wait for the pool lock before answering with the
+    /// previous copy. `None` = no copy (each lookup reads the pool).
+    fn snapshot(
+        &self,
+        _wait: std::time::Duration,
+    ) -> BoxFuture<'_, Option<Arc<dyn ProxyPoolView>>> {
+        Box::pin(async { None })
+    }
 }
 
 /// What `environmentView` derives from an environment's model lists (the `collapseEnvModelList`
@@ -70,6 +86,9 @@ pub struct ModelProjection {
     pub visible: Vec<String>,
     /// `visibleCallModels` (`None` when the host sent no `call_models` array).
     pub call_visible: Option<Vec<String>>,
+    /// Every probed model of the environment, switched off or not. Model tests pick from it: they
+    /// decide whether the account can be scheduled, which the policy switch must not change.
+    pub testable: Vec<String>,
     /// `{ ...callModelEfforts, ...modelEfforts }`.
     pub model_efforts: Map<String, Value>,
 }
@@ -91,11 +110,31 @@ pub trait OwnersStore: Send + Sync {
     fn get_owner(&self, env_id: &str) -> Option<String>;
     fn set_owner(&self, env_id: &str, owner: Option<&str>);
     fn remove(&self, env_id: &str);
+    /// Management assigns an existing environment (`None` = the platform pool). Another tenant
+    /// than before starts billing from zero; [`Self::set_owner`] on a new environment does not.
+    fn change_owner(&self, env_id: &str, owner: Option<&str>) {
+        match owner {
+            Some(o) => self.set_owner(env_id, Some(o)),
+            None => self.remove(env_id),
+        }
+    }
 }
 
 /// `supplierTagStore.get('gemini', id)` / `set` / `remove` / `applyFromBody`
 /// (implemented by [`crate::supplier::SupplierTagStore`]).
 pub trait SupplierTags: Send + Sync {
+    fn external_mode(&self) -> bool {
+        false
+    }
+    fn allow_platform_proxy_fallback(&self) -> bool {
+        true
+    }
+    fn allow_external_owner_ids(&self) -> bool {
+        false
+    }
+    fn default_schedule_level_for(&self, _tag: &Value) -> Option<i64> {
+        None
+    }
     fn get(&self, env_id: &str) -> Option<Value>;
     /// `supplierTagStore.mapFor('gemini')`: every tag from one read of the store.
     fn map(&self) -> HashMap<String, Value>;
@@ -240,14 +279,14 @@ pub trait SchedulerView: Send + Sync {
     }
     /// `geminiScheduler?.invalidateCatalogCache?.()`.
     fn invalidate_catalog_cache(&self) {}
-    /// `geminiScheduler?.clearRestriction?.(id)`.
-    async fn clear_restriction(&self, _env_id: &str) {}
-    /// A completed authorization or in-place import replaces the old credential.
-    async fn credential_replaced(&self, env_id: &str) {
-        self.clear_restriction(env_id).await;
+    async fn credential_replaced(&self, _env_id: &str) {}
+    fn model_result(&self, _id: &str, _model: &str, _result: &Value) {}
+    fn recheck_model(&self, _id: &str) -> Option<String> {
+        None
     }
-    /// `schedulerRuntime?.unrestNode?.(formatNodeKey('gemini_env', id), { clearBan })`.
-    async fn unrest_env(&self, _env_id: &str, _clear_ban: bool) {}
+    fn quota_group(&self, _model: &str) -> Option<String> {
+        None
+    }
     /// `triggerSchedulerSync(reason)` (`syncSchedulerConfig` / `syncConfigNow`).
     async fn sync_config_now(&self, _reason: &str) {}
     /// `geminiScheduler.listEnvironments().length`.
@@ -258,8 +297,6 @@ pub trait SchedulerView: Send + Sync {
     fn list_environments(&self) -> Vec<Value> {
         Vec::new()
     }
-    /// `geminiScheduler?.clearPermanentBan?.(id)`.
-    async fn clear_permanent_ban(&self, _env_id: &str) {}
     /// Whether global `routing.pool.reset_priority` is enabled (defaults to `true`).
     fn reset_priority(&self) -> bool {
         true
@@ -282,6 +319,9 @@ pub struct SlotReadBatch {
     pub identities: HashMap<String, Value>,
     /// Raw active lifecycle row per environment that has one.
     pub lifecycles: HashMap<String, Value>,
+    /// Environments that changed tenants with their account unchanged
+    /// ([`SlotSync::billing_restarted`]).
+    pub billing_restarted: std::collections::HashSet<String>,
     /// `formatLifecycleSummary(row, nowMs)` (applied when a view is rendered).
     pub format_lifecycle: fn(&Value, i64) -> Option<Value>,
     /// PostgreSQL statements the batch issued (slow-log accounting).
@@ -302,6 +342,11 @@ pub trait SlotSync: Send + Sync {
     /// `None` = no batch read (the view falls back to the per-id methods).
     fn read_batch<'a>(&'a self, _env_ids: &'a [String]) -> BoxFuture<'a, Option<SlotReadBatch>> {
         Box::pin(async { None })
+    }
+    /// The environment changed tenants: only its current lifecycle counts, archived account totals
+    /// and retained logs include the previous tenant's spend.
+    fn billing_restarted(&self, _env_id: &str) -> bool {
+        false
     }
     /// Returns whether a backfill happened (`didBackfill`).
     fn sync_for_read(&self, _envs: &[Value], _full_list: bool) -> bool {
@@ -325,6 +370,11 @@ pub trait SlotSync: Send + Sync {
     fn lifecycle_event(&self, _event: Value) {}
     /// `syncGeminiSlotAndLifecycle(env, { loaded, ownerUserId, loadSource, actor })`.
     fn sync_slot_and_lifecycle(&self, _env: &Value, _opts: &Value) {}
+    /// A person is enabling this environment: automatic stops made before now are undone and only
+    /// newer evidence may stop it again.
+    fn manual_enabled<'a>(&'a self, _env_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NoSlotSync;
@@ -410,4 +460,42 @@ pub trait IdentityPort: Send + Sync {
 #[async_trait]
 pub trait GeoDetect: Send + Sync {
     async fn detect_geo(&self, proxy_id: &str) -> Option<Value>;
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    struct Tagged;
+    impl SupplierTags for Tagged {
+        fn default_schedule_level_for(&self, tag: &Value) -> Option<i64> {
+            tag["level"].as_i64()
+        }
+        fn get(&self, _: &str) -> Option<Value> {
+            None
+        }
+        fn map(&self) -> HashMap<String, Value> {
+            HashMap::new()
+        }
+        fn set(&self, _: &str, _: Option<&Value>) -> Option<Value> {
+            None
+        }
+        fn apply_from_body(
+            &self,
+            _: &str,
+            _: &Value,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<Option<Value>, crate::supplier::TagError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn schedule_policy_is_opt_in() {
+        let base = crate::supplier::SupplierTagStore::new(None, Arc::new(|| 1));
+        let tag = serde_json::json!({"level": 3});
+        assert_eq!(base.default_schedule_level_for(&tag), None);
+        assert_eq!(Tagged.default_schedule_level_for(&tag), Some(3));
+    }
 }

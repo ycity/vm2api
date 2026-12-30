@@ -2,14 +2,14 @@
 //!
 //! The snapshot only marks a node `enabled` by status `deleted` / `disabled`; whether a running
 //! slot may take work (stopped, `schedulable: false`, a hard temp park, an IPv6-blocked proxy, the
-//! Gemini host health) reaches the engine through telemetry. Node pushes the full batch every 2 s
+//! Gemini host prerequisites) reaches the engine through telemetry. Node pushes the full batch every 2 s
 //! (45 s heartbeat); vm2d pushes this batch right after every topology push and on its resync tick.
 //!
 //! Ported per Claude slot: `schedulable` / `unschedulable_reason` from `vm.unschedulable`,
 //! `schedulable === false` (not a leftover quota auto-off), hard-down status, hard temp park;
 //! `active_hours_ok` / `active_hours_window`; `proxy_ready` (blocked IPv6 proxy); `plan_tier`;
 //! `quota_override`; `model_allowlist`; the temp-park fields; `runtime_capabilities`.
-//! Per Gemini environment: `schedulable` / `unschedulable_reason` (`geminiUnschedulableReason`),
+//! Per Gemini environment: `schedulable` / `unschedulable_reason` from the host projection,
 //! `host_memory_pressure`, `proxy_ready`, `crag_license_ok`.
 //!
 //! TELEM ([`build_telemetry_batch`] / [`claude_update_live`]): the live part over [`SlotLive`] /
@@ -26,7 +26,6 @@ use crate::gemini::env_node_id;
 use crate::js::{is_nullish, prop, to_js_string, truthy};
 use crate::tier::resolve_claude_plan_tier;
 use serde_json::{Map, Value, json};
-use vm2_core::jscompat_local::string::js_trim;
 
 /// `isLeftoverQuotaScheduleOff(vm)` (pool/availability.mjs:560).
 fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
@@ -49,6 +48,16 @@ fn is_leftover_quota_schedule_off(vm: &Value) -> bool {
     RE.is_match(&s)
 }
 
+/// Epoch ms of the slot's latest OAuth credential rotation (`vm.claude.refreshed_at`), or `None`
+/// when the record has no parsable timestamp. The scheduler uses it to recognise a 401 that
+/// only reports the token a rotation replaced (#4740).
+fn credential_rotated_at_ms(vm: &Value) -> Option<u64> {
+    let raw = crate::js::path(Some(vm), &["claude", "refreshed_at"])
+        .or_else(|| prop(Some(vm), "refreshed_at"))?;
+    let ms = vm2_core::jscompat_local::time::date_parse(&to_js_string(Some(raw)))?;
+    (ms.is_finite() && ms > 0.0).then_some(ms as u64)
+}
+
 /// The proxy pool as `vmProxyReady` sees it (`readinessById` / `readinessByVmId`).
 pub struct ProxyView<'a> {
     pub rows: &'a [vm2_sched_helpers::slot::jscompat_local::json::JsObject],
@@ -69,28 +78,25 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
         crate::js::path(Some(vm), &["proxy", "id"]),
         prop(Some(vm), "proxy_id"),
     );
-    let vm_id = prop(Some(vm), "id")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| to_js_string(Some(v)));
-    let mut hit = if truthy(pid) {
+    // A stale reverse listing cannot stand in for a deleted, explicitly named exit.
+    let hit = if truthy(pid) {
         let id = to_js_string(pid);
         pool.rows
             .iter()
             .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str()))
     } else {
-        None
+        prop(Some(vm), "id")
+            .and_then(Value::as_str)
+            .and_then(|vid| {
+                pool.rows.iter().find(|r| {
+                    vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
+                        .iter()
+                        .any(|b| b == vid)
+                })
+            })
     };
-    if hit.is_none() {
-        if let Some(vid) = &vm_id {
-            hit = pool.rows.iter().find(|r| {
-                vm2_sched_helpers::slot::exit::bound_vm_ids_of(r)
-                    .iter()
-                    .any(|b| b == vid)
-            });
-        }
-    }
     let Some(row) = hit else {
-        return true;
+        return !truthy(pid);
     };
     let row_v = JsValue::Object(row.clone());
     if vm2_sched_helpers::slot::socks::proxy_blocked_reason(Some(&row_v), pool.ipv6_enabled)
@@ -98,7 +104,8 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
     {
         return false;
     }
-    let enabled = row.get("enabled") != Some(&JsValue::Bool(false));
+    // PG row_to_json supplies INTEGER 0/1, the in-memory pool supplies booleans.
+    let enabled = row.get("enabled").is_some_and(JsValue::truthy);
     if vm2_sched_helpers::slot::naming::is_local_egress_proxy(Some(&row_v)) {
         return enabled;
     }
@@ -142,6 +149,9 @@ pub struct SlotLive {
     /// `TelemetrySource::ControlPlane` fact: the engine ignores it for data-plane-owned node types,
     /// whose ledger the data plane feeds itself, so the two writers never overwrite each other.
     pub daily_sessions_used: Option<u32>,
+    /// Images generated today by this Codex slot's account in the gate's reset zone
+    /// (hydrated from PG `usage_logs`). `None` = omitted (zero diff when off).
+    pub daily_images_used: Option<u32>,
 }
 
 /// What `#resolveClaudeGateInputs` resolved plus the per-slot live gate state.
@@ -321,6 +331,9 @@ pub fn claude_update_live(
         "plan_tier".into(),
         json!(resolve_claude_plan_tier(vm, acct)),
     );
+    if let Some(rotated_at_ms) = credential_rotated_at_ms(vm) {
+        m.insert("credential_rotated_at_ms".into(), json!(rotated_at_ms));
+    }
     m.insert(
         "model_allowlist".into(),
         json!(normalize_model_allowlist(vm)),
@@ -341,7 +354,7 @@ pub fn claude_update_live(
     }
     m.insert(
         "quota_override".into(),
-        vm2_sched_helpers::panel::slots::quota::vm_quota_override_of(v).unwrap_or(Value::Null),
+        crate::claude::claude_quota_override(vm),
     );
     if quota.is_some() {
         if let Some(used) = live.daily_sessions_used {
@@ -384,117 +397,19 @@ pub fn claude_update_live(
     Some(Value::Object(m))
 }
 
-const GEMINI_HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
-
-/// `geminiUnschedulableReason(env)` (:836). `transient` = `isTransientUnschedulableReason`.
-pub fn gemini_unschedulable_reason(
-    env: &Value,
-    transient: &dyn Fn(&str) -> bool,
-) -> Option<String> {
-    let e = Some(env);
-    if prop(e, "enabled") == Some(&Value::Bool(false))
-        || prop(e, "disabled") == Some(&Value::Bool(true))
-        || prop(e, "auth_state").and_then(Value::as_str) == Some("disabled")
-    {
-        return Some("disabled".into());
-    }
-    if let Some(s) = prop(e, "status").and_then(Value::as_str) {
-        let st = js_trim(s).to_lowercase();
-        if GEMINI_HARD_DOWN.contains(&st.as_str()) {
-            return Some(format!("env_{st}"));
-        }
-    }
-    if prop(e, "oauth_imported") == Some(&Value::Bool(true)) {
-        return Some("oauth_imported".into());
-    }
-    let auth = prop(e, "auth_state");
-    if truthy(auth) && auth.and_then(Value::as_str) != Some("authorized") {
-        return Some(format!("auth_{}", to_js_string(auth)));
-    }
-    let account = prop(e, "account");
-    if let Some(Value::Object(_)) = account {
-        // `geminiAccountBlockingErrorReason(account)` (gemini/slot-prefs.mjs:133).
-        match prop(account, "state").and_then(Value::as_str) {
-            Some("reauth_required") => return Some("reauth_required".into()),
-            Some("error") => {
-                let code = prop(account, "error_code")
-                    .and_then(Value::as_str)
-                    .map(|s| js_trim(s).to_lowercase())
-                    .unwrap_or_default();
-                match code.as_str() {
-                    "gemini_oauth_client_mismatch" => {
-                        return Some("oauth_client_mismatch".into());
-                    }
-                    "gemini_oauth_required" | "gemini_auth_failed" => {
-                        return Some("reauth_required".into());
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        let elig = prop(account, "eligibility")
-            .and_then(Value::as_str)
-            .map(|s| js_trim(s).to_lowercase())
-            .unwrap_or_default();
-        if elig == "verification_required" {
-            return Some("verification_required".into());
-        }
-        if elig == "location_unsupported" {
-            return Some("location_unsupported".into());
-        }
-        if elig == "ineligible" || prop(account, "ineligible") == Some(&Value::Bool(true)) {
-            return Some("account_ineligible".into());
-        }
-    }
-    if prop(e, "schedulable") == Some(&Value::Bool(false)) {
-        let r = prop(e, "unschedulable_reason");
-        let reason = if truthy(r) {
-            to_js_string(r)
-        } else {
-            "schedulable_false".into()
-        };
-        if transient(&reason) {
-            return None;
-        }
-        return Some(reason);
-    }
-    if prop(e, "healthy") == Some(&Value::Bool(false)) {
-        let r = [
-            prop(e, "health_reason"),
-            prop(e, "error"),
-            prop(e, "health_error"),
-        ]
-        .into_iter()
-        .find(|x| truthy(*x))
-        .flatten();
-        return Some(if truthy(r) {
-            to_js_string(r)
-        } else {
-            "unhealthy".into()
-        });
-    }
-    None
-}
-
 /// One Gemini environment's update (the record-derived fields). `allowlist` =
 /// `geminiEnvModelAllowlists(envs).get(id) || []` (v203 :3984, a control-plane fact that is never
 /// omitted: `[]` keeps the node a wildcard and clears a stale list).
-pub fn gemini_update(
-    env: &Value,
-    transient: &dyn Fn(&str) -> bool,
-    allowlist: Option<&[String]>,
-) -> Option<Value> {
+pub fn gemini_update(env: &Value, allowlist: Option<&[String]>) -> Option<Value> {
     let id = env_node_id(env);
     if id.is_empty() {
         return None;
     }
     let e = Some(env);
-    let reason = gemini_unschedulable_reason(env, transient);
     Some(json!({
         "node_key": format_node_key("gemini_env", &id),
-        "schedulable": reason.is_none(),
-        "unschedulable_reason": reason,
+        "schedulable": env["schedulable"],
+        "unschedulable_reason": env["unschedulable_reason"],
         "active_hours_ok": true,
         "host_memory_pressure": prop(e, "memory_pressure") == Some(&Value::Bool(true))
             || prop(e, "host_memory_pressure") == Some(&Value::Bool(true)),
@@ -502,16 +417,6 @@ pub fn gemini_update(
         "crag_license_ok": prop(e, "license_ok") != Some(&Value::Bool(false)),
         "model_allowlist": allowlist.unwrap_or(&[]),
     }))
-}
-
-/// `TRANSIENT_UNSCHEDULABLE_REASONS` (gemini/slot-prefs.mjs:110).
-pub const TRANSIENT_GEMINI_REASONS: &[&str] =
-    &["upstream_502", "proxy_502", "quota_exhausted_paused"];
-
-/// `isTransientUnschedulableReason(reason)` (gemini/slot-prefs.mjs:114).
-pub fn is_transient_gemini_reason(reason: &str) -> bool {
-    let r = js_trim(reason).to_lowercase();
-    TRANSIENT_GEMINI_REASONS.contains(&r.as_str())
 }
 
 /// The process-wide live inputs of one [`build_telemetry_batch`] call.
@@ -550,7 +455,6 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
         health: input.kernel_health.as_ref(),
         now,
         reset_priority: true,
-        default_vm_conc: 4.0,
         default_vm_rpm: None,
         default_primary_sessions: None,
         default_subagents: None,
@@ -577,13 +481,18 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 &sctx,
                 l.daily_sessions_used,
             ) {
-                if let (Some(restricted_ids), Value::Object(m)) =
-                    (input.openai_degraded_restricted_vm_ids.as_ref(), &mut u)
-                {
+                if let (Some(states), Value::Object(m)) = (input.openai_degraded.as_ref(), &mut u) {
+                    m.insert(
+                        "openai_degraded".into(),
+                        Value::Bool(states.contains_key(&id)),
+                    );
                     m.insert(
                         "openai_degraded_restricted".into(),
-                        Value::Bool(restricted_ids.contains(&id)),
+                        Value::Bool(states.get(&id) == Some(&true)),
                     );
+                }
+                if let (Some(used), Value::Object(m)) = (l.daily_images_used, &mut u) {
+                    m.insert("daily_images_used".into(), json!(used));
                 }
                 out.push(u);
             }
@@ -610,7 +519,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
             .iter()
             .find(|(k, _)| *k == id)
             .map(|(_, v)| v.as_slice());
-        if let Some(mut u) = gemini_update(env, &is_transient_gemini_reason, allow) {
+        if let Some(mut u) = gemini_update(env, allow) {
             let key = u["node_key"].as_str().unwrap_or_default().to_owned();
             let ext = (live.gemini_external)(&key, &id);
             if let Value::Object(m) = &mut u {
@@ -631,7 +540,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         crate::tier::gemini_shared_quota_util_pcts(prop(e, "account"), now);
                     let runtime_max_conc = {
                         let x = crate::js::to_number(prop(e, "runtime_max_concurrency"));
-                        (x.is_finite() && x >= 1.0).then(|| x.floor())
+                        (x.is_finite() && x >= 1.0).then(|| x.floor().min(f64::from(u32::MAX)))
                     };
                     let kernel_busy = match prop(e, "kernel_busy") {
                         Some(Value::Bool(b)) => *b,
@@ -657,9 +566,11 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                         now,
                     );
                     m.insert("kernel_busy".into(), json!(kernel_busy));
-                    if let Some(rmc) = runtime_max_conc {
-                        m.insert("runtime_max_concurrency".into(), crate::js::n(rmc));
-                    }
+                    // `null` clears the last value: a host without this field was rolled back.
+                    m.insert(
+                        "runtime_max_concurrency".into(),
+                        runtime_max_conc.map_or(Value::Null, crate::js::n),
+                    );
                     m.insert(
                         "model_group_quotas".into(),
                         Value::Object(model_group_quotas),
@@ -684,4 +595,131 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_reload_keeps_weight_separate_from_restriction_and_quota() {
+        let now = 1_800_000_000_000u64;
+        let reset = now + 36 * 3_600_000;
+        let mut input = crate::TopologyInput {
+            now_ms: now as f64,
+            vms: vec![
+                json!({"id":"c", "platform":"openai", "status":"running", "codex":{}, "policy":{"priority":10}, "schedule_level_manual":8, "reset_7d":reset}),
+            ],
+            db_pools: vec![
+                json!({"id":"p", "members":[{"node_type":"codex_vm","node_id":"c","weight_tier_override":9,"sub_weight_override":23}]}),
+            ],
+            routing: json!({"vendors":{"openai":{"scheduler":{"reset_priority":false}}}}),
+            ..Default::default()
+        };
+        let live = BatchLive {
+            ipv6_enabled: false,
+            proxy_pool: None,
+            ctx: &LiveCtx::default(),
+            omit_codex_dynamic: true,
+            slot_live: &|_| SlotLive::default(),
+            gemini_external: &|_, _| 0.0,
+        };
+        for gate in [None, Some(false), Some(true), None] {
+            input.openai_degraded = Some(gate.map(|r| ("c".to_string(), r)).into_iter().collect());
+            let config = crate::build_config_snapshot(&input).snapshot;
+            let node = &config["nodes"][0];
+            assert_eq!(node["weight_tier"], if gate.is_some() { 1 } else { 6 });
+            let pool = config["pools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "p")
+                .unwrap();
+            assert!(pool["members"][0]["weight_tier_override"].is_null());
+            assert_eq!(pool["members"][0]["sub_weight_override"], 23);
+            let row: scheduler_proto::NodeTelemetryUpdate =
+                serde_json::from_value(build_telemetry_batch(&input, &live).remove(0)).unwrap();
+            assert_eq!(row.openai_degraded, Some(gate.is_some()));
+            assert_eq!(row.openai_degraded_restricted, Some(gate == Some(true)));
+            assert_eq!(row.codex_weight_reset_7d_at_ms, Some(reset));
+            assert_eq!(row.quota_reset_7d_at_ms, None);
+        }
+        input.openai_degraded = None;
+        let unknown = build_telemetry_batch(&input, &live).remove(0);
+        assert!(unknown.get("openai_degraded").is_none());
+        assert!(unknown.get("openai_degraded_restricted").is_none());
+    }
+
+    #[test]
+    fn proxy_readiness_uses_reverse_bindings_only_for_legacy_slots() {
+        use vm2_sched_helpers::slot::json_bridge::object_from_serde;
+        let ready = |vm: &Value, row: Value| {
+            let rows = [object_from_serde(&row).unwrap()];
+            let pool = ProxyView {
+                rows: &rows,
+                ipv6_enabled: false,
+            };
+            claude_update(vm, None, 0., false, Some(&pool), None).unwrap()["proxy_ready"] == true
+        };
+        let vm = json!({"id":"vm-1", "status":"running", "proxy":{"id":"px-1"}});
+        let stale = json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":1});
+        assert!(!ready(&vm, stale));
+        assert!(ready(&vm, json!({"id":"px-1", "enabled":1})));
+        let legacy = json!({"id":"vm-1", "status":"running"});
+        assert!(!ready(
+            &legacy,
+            json!({"id":"px-2", "bound_vm_id":"vm-1", "enabled":false})
+        ));
+    }
+
+    fn update(vm: Value) -> Value {
+        claude_update_live(
+            &vm,
+            None,
+            0.,
+            false,
+            None,
+            None,
+            &SlotLive::default(),
+            &LiveCtx::default(),
+        )
+        .expect("claude update")
+    }
+
+    /// `list_vms` summaries carry the Claude refresh time at the top level.
+    #[test]
+    fn credential_rotation_time_reaches_telemetry_from_the_slot_summary() {
+        let u = update(json!({
+            "id": "vm-1",
+            "status": "running",
+            "refreshed_at": "2026-12-23T17:01:06.581Z"
+        }));
+        assert_eq!(u["credential_rotated_at_ms"], json!(1_798_045_266_581u64));
+    }
+
+    /// A raw slot record keeps it under `claude`.
+    #[test]
+    fn credential_rotation_time_reads_the_raw_record_shape_too() {
+        let u = update(json!({
+            "id": "vm-1",
+            "status": "running",
+            "claude": {"refreshed_at": "2026-12-23T17:01:06.581Z"}
+        }));
+        assert_eq!(u["credential_rotated_at_ms"], json!(1_798_045_266_581u64));
+    }
+
+    #[test]
+    fn credential_rotation_time_is_omitted_when_absent_or_unparsable() {
+        for vm in [
+            json!({"id": "vm-1", "status": "running"}),
+            json!({"id": "vm-1", "status": "running", "refreshed_at": null}),
+            json!({"id": "vm-1", "status": "running", "refreshed_at": "not a date"}),
+        ] {
+            let u = update(vm.clone());
+            assert!(
+                u.get("credential_rotated_at_ms").is_none(),
+                "must omit for {vm}"
+            );
+        }
+    }
 }

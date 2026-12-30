@@ -1,10 +1,10 @@
 //! Three-layer USD pricing engine SSOT (`override > models.dev > builtin`) & quota sync-flush
 //! policy aligned 1:1 with `src/lib/admin/{builtin-rates,price-catalog,pricing}.mjs`
-//! (`BUILTIN_SOURCE = "builtin-2026-10-14"`).
+//! (`BUILTIN_PRICE_VERSION` identifies the built-in rate table).
 
 use crate::error::parse_rfc3339_ms;
 use arc_swap::ArcSwap;
-use gateway_proto::{CacheTtl, TokenUsage};
+use gateway_proto::CacheTtl;
 use gateway_store::{ApiKeyAuthRecord, WindowQuotaState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -13,10 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BUILTIN_PRICE_SOURCE: &str = "builtin";
-pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-19";
+pub const BUILTIN_PRICE_VERSION: &str = "builtin-2026-12-26";
 mod image_billing;
 pub use image_billing::*;
-pub const PRICING_CURRENCY: &str = "USD";
 pub const UNPRICED_MODEL: &str = "unpriced";
 pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 pub const SETTINGS_KEY_OVERRIDES: &str = "model_price_overrides";
@@ -76,7 +75,7 @@ const fn band(
     }
 }
 
-/// Official Anthropic list-price snapshot (USD / 1M tokens) matching `builtin-rates.mjs:65-100` (26 models).
+/// Official Anthropic list-price snapshot (USD / 1M tokens) matching `builtin-rates.mjs`.
 const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-fable-5",
@@ -111,6 +110,13 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-mythos-5-2",
         standard: band(8.0, 40.0, 0.2, 10.0, 16.0),
+        fast: None,
+        long_tier: None,
+    },
+    AnthropicModelPrice {
+        id: "claude-opus-5-6",
+        standard: band(4.0, 20.0, 0.2, 5.0, 8.0),
+        // Fast is Google Cloud only. This table has no channel discriminator.
         fast: None,
         long_tier: None,
     },
@@ -165,6 +171,12 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     AnthropicModelPrice {
         id: "claude-3-opus",
         standard: band(15.0, 75.0, 1.5, 18.75, 30.0),
+        fast: None,
+        long_tier: None,
+    },
+    AnthropicModelPrice {
+        id: "claude-sonnet-5-6",
+        standard: band(2.0, 10.0, 0.1, 2.5, 4.0),
         fast: None,
         long_tier: None,
     },
@@ -239,7 +251,7 @@ const ANTHROPIC_RATES: &[AnthropicModelPrice] = &[
     },
 ];
 
-/// Full 47-entry `BUILTIN_ALIASES` table matching `builtin-rates.mjs:360-408`.
+/// `BUILTIN_ALIASES` table matching `builtin-rates.mjs`.
 const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("fable", "claude-fable-5"),
     ("mythos", "claude-mythos-5"),
@@ -252,6 +264,8 @@ const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("claude-mythos-5.2", "claude-mythos-5-2"),
     ("claude-opus-5.5", "claude-opus-5-5"),
     ("claude-sonnet-5.5", "claude-sonnet-5-5"),
+    ("claude-opus-5.6", "claude-opus-5-6"),
+    ("claude-sonnet-5.6", "claude-sonnet-5-6"),
     ("claude-haiku-5.5", "claude-haiku-5-5"),
     ("claude-haiku-3-5", "claude-3-5-haiku"),
     ("gpt-3.5-turbo-0125", "gpt-3.5-turbo"),
@@ -311,25 +325,6 @@ pub struct AnthropicPricingInput {
     pub cache_creation_1h_tokens: u64,
     pub cache_ttl: Option<CacheTtl>,
     pub fast_mode: bool,
-}
-
-impl AnthropicPricingInput {
-    pub fn from_token_usage(
-        usage: &TokenUsage,
-        cache_ttl: Option<CacheTtl>,
-        fast_mode: bool,
-    ) -> Self {
-        Self {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_input_tokens,
-            cache_creation_tokens: usage.cache_creation_input_tokens,
-            cache_creation_5m_tokens: 0,
-            cache_creation_1h_tokens: 0,
-            cache_ttl,
-            fast_mode,
-        }
-    }
 }
 
 /// Computed USD breakdown for one Anthropic request, aligned with `UsageLogRow` and `BillingDelta`.
@@ -835,21 +830,31 @@ pub struct ImageUsageInput {
     pub text_input_tokens: Option<u64>,
     pub image_input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_split: Option<(u64, u64)>,
     pub output_text_tokens: Option<u64>,
     pub output_image_tokens: Option<u64>,
 }
 
 impl ImageUsageInput {
-    fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
-        self.checked_inputs_with_cache(None)
+    /// An omitted cache count keeps the historical full input price, but is
+    /// different evidence from an upstream-confirmed zero. A complete split
+    /// can also establish the count without a separate total.
+    pub fn cache_count_omitted(usage: &Value) -> bool {
+        let details = &usage["input_tokens_details"];
+        usage["input_tokens"].as_u64().is_some_and(|n| n > 0)
+            && ["cached_tokens", "cached_tokens_details"]
+                .iter()
+                .all(|key| usage[*key].is_null() && details[*key].is_null())
     }
 
-    fn checked_inputs_with_cache(&self, split: Option<(u64, u64)>) -> Option<(u64, u64, u64, u64)> {
+    pub(crate) fn checked_inputs(&self) -> Option<(u64, u64, u64, u64)> {
+        let split = self.cached_split;
         let input = self.input_tokens;
         let output = self.output_tokens;
         let text = self.text_input_tokens?;
         let img_in = self.image_input_tokens?;
-        let cached = self.cached_input_tokens.unwrap_or(0);
+        let cached = self.cached_input_tokens?;
 
         if text.checked_add(img_in) != Some(input) || cached > input {
             return None;
@@ -933,9 +938,33 @@ impl ImageUsageInput {
         let in_details = obj.get("input_tokens_details").and_then(Value::as_object);
         let text_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("text_tokens")));
         let image_input_tokens = in_details.and_then(|d| json_safe_u64(d.get("image_tokens")));
-        let cached_input_tokens = match in_details.and_then(|d| d.get("cached_tokens")) {
-            None | Some(Value::Null) => Some(0),
-            Some(v) => json_safe_u64(Some(v)),
+        // Responses reports the cache alongside input_tokens_details. Accept the
+        // historical nested shape as a fallback, never add the two together.
+        let cache = obj
+            .get("cached_tokens")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens"));
+        let parts = obj
+            .get("cached_tokens_details")
+            .filter(|v| !v.is_null())
+            .or_else(|| in_details?.get("cached_tokens_details"))
+            .filter(|v| !v.is_null());
+        let cached_split = parts.and_then(|v| {
+            Some((
+                json_safe_u64(v.get("cached_text_tokens").or_else(|| v.get("text_tokens")))?,
+                json_safe_u64(
+                    v.get("cached_image_tokens")
+                        .or_else(|| v.get("image_tokens")),
+                )?,
+            ))
+        });
+        let cached_input_tokens = match cache {
+            _ if parts.is_some() && cached_split.is_none() => None,
+            Some(v) if !v.is_null() => json_safe_u64(Some(v)),
+            _ if cached_split.is_some() => cached_split.and_then(|(a, b)| a.checked_add(b)),
+            // No cache evidence. Price both modalities as uncached and mark
+            // the omission separately in the usage log.
+            _ => Some(0),
         };
         if cached_input_tokens.is_none() {
             return Self {
@@ -952,7 +981,11 @@ impl ImageUsageInput {
             Some(v) => {
                 if let Some(od) = v.as_object() {
                     let img_tok = json_safe_u64(od.get("image_tokens"));
-                    let txt_tok = json_safe_u64(od.get("text_tokens"));
+                    // Codex omits the zero text split when image tokens exhaust the output.
+                    let txt_tok = match od.get("text_tokens") {
+                        None if img_tok == Some(output_tokens) => Some(0),
+                        value => json_safe_u64(value),
+                    };
                     if img_tok.is_none() || txt_tok.is_none() {
                         // Force fail-closed output modality mismatch.
                         (Some(output_tokens.saturating_add(1)), Some(1))
@@ -974,6 +1007,7 @@ impl ImageUsageInput {
             text_input_tokens,
             image_input_tokens,
             cached_input_tokens,
+            cached_split,
             output_text_tokens,
             output_image_tokens,
         }
@@ -1001,6 +1035,7 @@ pub struct UnifiedPricingInput {
     pub advisor_usage: Vec<AdvisorIterationUsage>,
     pub image: Option<ImageUsageInput>,
     pub channel: PricingChannelContext,
+    pub openai_write: Option<gateway_ir::OpenAiCacheWrite>,
 }
 
 impl UnifiedPricingInput {
@@ -1062,7 +1097,12 @@ impl UnifiedPricingInput {
 
         let is_openai_wire = is_openai_wire_usage_map(obj);
         let cache_read_tokens = cache_read_opt.unwrap_or(0);
-        let cache_creation_tokens = cache_create_opt.unwrap_or(0);
+        let openai_write = is_openai_wire
+            .then(|| gateway_ir::OpenAiCacheWrite::from_details(details, cache_create_opt))
+            .flatten();
+        let cache_creation_tokens = cache_create_opt
+            .or_else(|| openai_write.and_then(|w| w.sum()))
+            .unwrap_or(0);
         let input_tokens = if is_openai_wire {
             raw_input
                 .saturating_sub(cache_read_tokens)
@@ -1111,6 +1151,7 @@ impl UnifiedPricingInput {
             advisor_usage,
             image: None,
             channel: PricingChannelContext::default(),
+            openai_write,
         }
     }
 }
@@ -1308,7 +1349,7 @@ impl CompiledCatalog {
 }
 
 // ============================================================================
-// Builtin 3-Platform Rate Tables (Anthropic 26 + OpenAI 59 + Google 17)
+// Builtin 3-Platform Rate Tables (Anthropic 28 + OpenAI 59 + Google 20)
 // ============================================================================
 
 #[derive(Clone, Copy, Default)]
@@ -1420,15 +1461,19 @@ fn openai_from(
     base
 }
 
-fn openai_62(input: f64, output: f64, cache_read: f64) -> ModelPriceSpec {
+// https://developers.openai.com/api/docs/pricing.md (2026-12-26)
+// Fast doubles each context band. Only models in the Flex table get the half-rate band.
+fn openai_gpt6(input: f64, output: f64, cache_read: f64, flex: bool) -> ModelPriceSpec {
     openai_from(
         input,
         output,
         cache_read,
         input * 1.25,
         OpenAiExtra {
+            flex: flex.then_some((input * 0.5, output * 0.5, cache_read * 0.5)),
             fast: Some((input * 2.0, output * 2.0, cache_read * 2.0)),
             long_standard: Some((input * 2.0, output * 1.5, cache_read * 2.0)),
+            long_flex: flex.then_some((input, output * 0.75, cache_read)),
             long_fast: Some((input * 4.0, output * 3.0, cache_read * 4.0)),
             ..Default::default()
         },
@@ -1544,70 +1589,14 @@ fn openai_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
     static MAP: OnceLock<BTreeMap<&'static str, ModelPriceSpec>> = OnceLock::new();
     MAP.get_or_init(|| {
         let rows: &[(&str, ModelPriceSpec)] = &[
-            ("gpt-6.2-astra", openai_62(8.0, 40.0, 0.4)),
-            ("gpt-6.2-sol", openai_62(2.0, 10.0, 0.1)),
-            (
-                "gpt-6-astra",
-                openai_from(
-                    10.0,
-                    50.0,
-                    1.0,
-                    12.5,
-                    OpenAiExtra {
-                        flex: Some((5.0, 25.0, 0.5)),
-                        fast: Some((20.0, 100.0, 2.0)),
-                        long_standard: Some((20.0, 75.0, 2.0)),
-                        long_flex: Some((10.0, 37.5, 1.0)),
-                        long_fast: Some((40.0, 150.0, 4.0)),
-                        unpriced_long_context: false,
-                    },
-                ),
-            ),
-            (
-                "gpt-6.1-sol",
-                openai_from(
-                    2.0,
-                    10.0,
-                    0.1,
-                    2.5,
-                    OpenAiExtra {
-                        flex: Some((1.0, 5.0, 0.05)),
-                        fast: Some((4.0, 20.0, 0.2)),
-                        long_standard: Some((4.0, 15.0, 0.2)),
-                        long_flex: Some((2.0, 7.5, 0.1)),
-                        long_fast: Some((8.0, 30.0, 0.4)),
-                        unpriced_long_context: false,
-                    },
-                ),
-            ),
-            (
-                "gpt-6-sol",
-                openai_from(
-                    2.0,
-                    10.0,
-                    0.2,
-                    2.5,
-                    OpenAiExtra {
-                        flex: Some((1.0, 5.0, 0.1)),
-                        fast: Some((4.0, 20.0, 0.4)),
-                        ..Default::default()
-                    },
-                ),
-            ),
-            (
-                "gpt-6-luna",
-                openai_from(
-                    0.1,
-                    0.5,
-                    0.01,
-                    0.125,
-                    OpenAiExtra {
-                        flex: Some((0.05, 0.25, 0.005)),
-                        fast: Some((0.2, 1.0, 0.02)),
-                        ..Default::default()
-                    },
-                ),
-            ),
+            ("gpt-6.3-astra", openai_gpt6(8.0, 40.0, 0.4, false)),
+            ("gpt-6.2-astra", openai_gpt6(8.0, 40.0, 0.4, false)),
+            ("gpt-6.2-sol", openai_gpt6(2.0, 10.0, 0.1, false)),
+            ("gpt-6-astra", openai_gpt6(10.0, 50.0, 1.0, true)),
+            ("gpt-6.1-sol", openai_gpt6(2.0, 10.0, 0.1, true)),
+            ("gpt-6.1-terra", openai_gpt6(1.0, 5.0, 0.05, true)),
+            ("gpt-6-sol", openai_gpt6(2.0, 10.0, 0.2, true)),
+            ("gpt-6-luna", openai_gpt6(0.1, 0.5, 0.01, true)),
             (
                 "gpt-5.6-sol",
                 openai_from(
@@ -3428,6 +3417,14 @@ impl PriceCatalog {
             };
         };
 
+        let openai_write = input
+            .openai_write
+            .filter(|_| resolved.platform == PricingPlatform::OpenAi);
+        let (cache_5m, cache_1h) = if openai_write.is_some() {
+            (0, 0)
+        } else {
+            (cache_5m, cache_1h)
+        };
         let req_speed = billed_speed_str(input.speed.as_deref());
         let (mode, service_tier): (&'static str, Option<String>) =
             if resolved.platform == PricingPlatform::OpenAi {
@@ -3469,6 +3466,11 @@ impl PriceCatalog {
             .input_tokens
             .saturating_add(input.cache_read_tokens)
             .saturating_add(cache_5m)
+            .saturating_add(if openai_write.is_some() {
+                input.cache_creation_tokens
+            } else {
+                0
+            })
             .saturating_add(cache_1h);
 
         let selected = select_band(&resolved.price, mode, prompt_tokens);
@@ -3519,7 +3521,15 @@ impl PriceCatalog {
         let cache_read_cost = usd(input.cache_read_tokens, rates.cache_read);
         let cache_5m_cost = usd(cache_5m, rates.cache_5m);
         let cache_1h_cost = usd(cache_1h, rates.cache_1h);
-        let cache_creation_cost = cache_5m_cost + cache_1h_cost;
+        let cache_creation_cost = if let Some(w) = openai_write {
+            let (short, long, unsplit) = w.split(input.cache_creation_tokens);
+            // Only the unclassified remainder keeps the catalog's legacy single write price.
+            usd(short, rates.input * 1.25)
+                + usd(long, rates.input * 2.5)
+                + usd(unsplit, rates.cache_5m)
+        } else {
+            cache_5m_cost + cache_1h_cost
+        };
         let web_search_rate = resolved
             .price
             .per_call
@@ -3788,6 +3798,7 @@ mod tests {
             text_input_tokens: Some(100),
             image_input_tokens: Some(200),
             cached_input_tokens: Some(0),
+            cached_split: None,
             output_text_tokens: Some(0),
             output_image_tokens: Some(1000),
         }
@@ -3795,13 +3806,34 @@ mod tests {
 
     #[test]
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
-        assert_eq!(anthropic_builtin_map().len(), 26);
-        assert_eq!(openai_builtin_map().len(), 59);
+        assert_eq!(anthropic_builtin_map().len(), 28);
+        assert_eq!(openai_builtin_map().len(), 61);
         assert_eq!(google_builtin_map().len(), 20);
-        assert_eq!(BUILTIN_ALIASES.len(), 48);
+        assert_eq!(BUILTIN_ALIASES.len(), 50);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 20);
+        assert_eq!(cat.list_catalog(0).len(), 28 + 61 + 20);
+        for (family, input) in [("opus", 4.0), ("sonnet", 2.0)] {
+            let id = format!("claude-{family}-5-6");
+            let alias = format!("claude-{family}-5.6");
+            assert_eq!(cat.resolve_price(&alias, 0).unwrap().id, id);
+            let usage = UnifiedPricingInput {
+                input_tokens: 1_000_000,
+                output_tokens: 1_000_000,
+                cache_read_tokens: 1_000_000,
+                cache_creation_tokens: 2_000_000,
+                cache_creation_5m_tokens: 1_000_000,
+                cache_creation_1h_tokens: 1_000_000,
+                ..Default::default()
+            };
+            let cost = cat.calculate_cost(&id, &usage, 1.0, 0);
+            assert_eq!(cost.db_pricing_model(), id);
+            close(cost.input_cost, input);
+            close(cost.output_cost, input * 5.0);
+            close(cost.cache_read_cost, input * 0.05);
+            close(cost.cache_creation_5m_cost, input * 1.25);
+            close(cost.cache_creation_1h_cost, input * 2.0);
+        }
         assert!(cat.resolve_price("gemini-3.1-flash-image", 0).is_none());
 
         // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations
@@ -4024,6 +4056,55 @@ mod tests {
     }
 
     #[test]
+    fn gpt6_modes_fill_catalog_gaps_across_the_272k_boundary() {
+        // Standard USD at 272000 and 272001 prompt tokens, including 100k cache reads.
+        for (model, short, long, flex) in [
+            ("gpt-6.3-astra", 1.456, 2.892016, false),
+            ("gpt-6-sol", 0.374, 0.743004, true),
+            ("gpt-6-luna", 0.0187, 0.0371502, true),
+            ("gpt-6.1-terra", 0.182, 0.361502, true),
+        ] {
+            let cat = PriceCatalog::new();
+            let charge = |tier: &str, prompt: u64| {
+                let input = UnifiedPricingInput::from_wire_usage_json(&json!({
+                    "input_tokens":prompt, "input_tokens_details":{"cached_tokens":100_000},
+                    "output_tokens":1_000, "service_tier":tier
+                }));
+                cat.calculate_cost(model, &input, 1.5, 0)
+            };
+            close(charge("standard", 272_000).total_cost, short);
+            close(charge("standard", 272_001).total_cost, long);
+            let snapshot = json!({"openai": {(model): {"price": {
+                "input":8,"output":40,"cache_read":0.4,"modes":{}
+            }}}});
+            cat.update_from_settings_json(None, Some(&snapshot));
+            let (base, sources) = cat.resolve_price_with_mode_sources(model, 0).unwrap();
+            assert_eq!(base.source, "models.dev");
+            assert_eq!(sources["priority"], BUILTIN_PRICE_SOURCE);
+            for (tier, factor) in [("fast", 2.0), ("priority", 2.0), ("flex", 0.5)] {
+                if tier == "flex" && !flex {
+                    assert!(!charge(tier, 272_000).known);
+                    continue;
+                }
+                for (prompt, usd) in [(272_000, short), (272_001, long)] {
+                    let cost = charge(tier, prompt);
+                    assert!(cost.known, "{model} {tier}");
+                    assert_eq!(cost.long_context, prompt > 272_000);
+                    close(cost.total_cost, usd * factor);
+                    close(cost.actual_cost, round8(usd * factor * 1.5));
+                }
+            }
+            assert!(!charge("ultrafast", 272_000).known);
+            let manual = json!({(format!("openai/{model}")): {
+                "input":9,"output":44,"cache_read":0.5,
+                "modes":{"priority":{"input":20,"output":90,"cache_read":1}}
+            }});
+            cat.update_from_settings_json(Some(&manual), Some(&snapshot));
+            close(charge("fast", 272_001).total_cost, 3.63002);
+        }
+    }
+
+    #[test]
     fn pricing_openai_tiers_272k_unpriced_and_ultrafast_promotion_parity() {
         let cat = PriceCatalog::new();
         let during_promo = ULTRAFAST_PROMOTION_END_MS - 1;
@@ -4148,6 +4229,44 @@ mod tests {
         close(c56.input_cost, 4.0);
         close(c56.cache_read_cost, 0.2);
         close(c56.cache_creation_cost, 2.5);
+    }
+
+    #[test]
+    fn openai_write_ttls_are_disjoint_and_use_the_inclusive_context_band() {
+        let cat = PriceCatalog::new();
+        for n in [271999, 272000, 272001] {
+            for (tier, boost) in [("default", 1.), ("priority", 2.)] {
+                let mut u = json!({"input_tokens":n,"output_tokens":100,"service_tier":tier,
+                    "input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,
+                    "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}});
+                for detailed in [true, false] {
+                    let usage = UnifiedPricingInput::from_wire_usage_json(&u);
+                    let c = cat.calculate_cost("gpt-6.3-astra", &usage, 1.5, 0);
+                    assert!(c.known);
+                    assert_eq!(c.long_context, n > 272000);
+                    let (p, out, r) = if n > 272000 {
+                        (16., 60., 0.8)
+                    } else {
+                        (8., 40., 0.4)
+                    };
+                    let write = if detailed { 13750. } else { 8750. };
+                    close(c.cache_creation_cost, write * p * boost / 1e6);
+                    close(
+                        c.actual_cost,
+                        ((n as f64 - 11000. + write) * p + out * 100. + r * 4000.) * boost * 1.5
+                            / 1e6,
+                    );
+                    assert_eq!(
+                        (c.cache_creation_5m_tokens, c.cache_creation_1h_tokens),
+                        (0, 0)
+                    );
+                    u["input_tokens_details"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("cache_write_tokens_details");
+                }
+            }
+        }
     }
 
     #[test]

@@ -15,11 +15,9 @@
 //!   Legacy 9p is what production runs (33 of 33 slots); the custom-erofs
 //!   branch is ported but **not used in production**.
 //!
-//! The spec keeps Node's argument order ([`ContainerSpec::to_run_argv`] is
-//! byte-identical to the Node argv) and exposes typed accessors for the later
-//! Engine API mapping. Everything Node probes on the host (files, AppArmor,
-//! vsock, uid) is an explicit input ([`HostFacts`], [`SlotFacts`]), so the
-//! builder is a pure function. Codex/GPT records are refused.
+//! [`crate::engine_create::create_body`] translates the ordered arguments into an Engine API
+//! request. Host probes (files, AppArmor, vsock, uid) are explicit inputs ([`HostFacts`],
+//! [`SlotFacts`]), so the builder is a pure function.
 
 use std::sync::OnceLock;
 
@@ -126,34 +124,22 @@ impl SeccompProfile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecurityOpt {
     NoNewPrivileges,
-    /// `seccomp=<path>`: Node passes the host path of the bundled file.
-    Seccomp {
-        profile: SeccompProfile,
-        path: String,
-    },
+    Seccomp(SeccompProfile),
     AppArmor(String),
 }
 
 impl SecurityOpt {
-    /// The `docker run --security-opt` value (what Node passes to the CLI).
-    pub fn render(&self) -> String {
-        match self {
-            SecurityOpt::NoNewPrivileges => "no-new-privileges".into(),
-            SecurityOpt::Seccomp { path, .. } => format!("seccomp={path}"),
-            SecurityOpt::AppArmor(p) => format!("apparmor={p}"),
-        }
-    }
-
     /// The `HostConfig.SecurityOpt` value for the Engine API: the Docker CLI
     /// replaces `seccomp=<file>` by `seccomp=<compact JSON of the file>`
     /// (`parseSecurityOpts`, `json.Compact`), which is also what `docker
     /// inspect` reports back and what the rebuild check compares.
     pub fn engine_value(&self) -> String {
         match self {
-            SecurityOpt::Seccomp { profile, .. } => {
+            SecurityOpt::Seccomp(profile) => {
                 format!("seccomp={}", json_compact(profile.text()))
             }
-            other => other.render(),
+            SecurityOpt::NoNewPrivileges => "no-new-privileges".into(),
+            SecurityOpt::AppArmor(p) => format!("apparmor={p}"),
         }
     }
 }
@@ -233,64 +219,6 @@ pub enum RunArg {
     Workdir(String),
 }
 
-impl RunArg {
-    fn render(&self, out: &mut Vec<String>) {
-        let mut flag = |f: &str, v: String| {
-            out.push(f.to_string());
-            out.push(v);
-        };
-        match self {
-            RunArg::Detach => out.push("-d".into()),
-            RunArg::Name(v) => flag("--name", v.clone()),
-            RunArg::Hostname(v) => flag("--hostname", v.clone()),
-            RunArg::Network(v) => flag("--network", v.clone()),
-            RunArg::Ip(v) => flag("--ip", v.clone()),
-            RunArg::Restart(v) => flag("--restart", v.clone()),
-            RunArg::StopTimeout(v) => flag("--stop-timeout", v.to_string()),
-            RunArg::Memory(v) => flag("--memory", v.clone()),
-            RunArg::MemorySwap(v) => flag("--memory-swap", v.clone()),
-            RunArg::MemoryReservation(v) => flag("--memory-reservation", v.clone()),
-            RunArg::PidsLimit(v) => flag("--pids-limit", v.clone()),
-            RunArg::Cpus(v) => flag("--cpus", v.clone()),
-            RunArg::User(v) => flag("--user", v.clone()),
-            RunArg::GroupAdd(v) => flag("--group-add", v.clone()),
-            RunArg::ReadOnly => out.push("--read-only".into()),
-            RunArg::Tmpfs { path, opts } => flag("--tmpfs", format!("{path}:{opts}")),
-            RunArg::SecurityOpt(o) => flag("--security-opt", o.render()),
-            RunArg::Init => out.push("--init".into()),
-            RunArg::CapDrop(v) => flag("--cap-drop", v.clone()),
-            RunArg::CapAdd(v) => flag("--cap-add", v.clone()),
-            RunArg::Device(v) => flag("--device", v.clone()),
-            RunArg::Label { key, value } => flag("--label", format!("{key}={value}")),
-            RunArg::Volume {
-                source,
-                target,
-                readonly,
-            } => flag(
-                "-v",
-                format!("{source}:{target}{}", if *readonly { ":ro" } else { "" }),
-            ),
-            RunArg::BindMount {
-                source,
-                target,
-                readonly,
-            } => flag(
-                "--mount",
-                format!(
-                    "type=bind,source={source},target={target}{}",
-                    if *readonly { ",readonly" } else { "" }
-                ),
-            ),
-            RunArg::MacAddress(v) => flag("--mac-address", v.clone()),
-            RunArg::Env(v) => flag("-e", v.clone()),
-            RunArg::AddHost(v) => flag("--add-host", v.clone()),
-            RunArg::Dns(v) => flag("--dns", v.clone()),
-            RunArg::DnsOpt(v) => flag("--dns-opt", v.clone()),
-            RunArg::Workdir(v) => flag("-w", v.clone()),
-        }
-    }
-}
-
 /// What the container is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecKind {
@@ -316,14 +244,6 @@ pub struct ImageChoice {
     pub source: ImageSource,
 }
 
-/// A mount as Docker sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountView<'a> {
-    pub source: &'a str,
-    pub target: &'a str,
-    pub readonly: bool,
-}
-
 /// A slot container to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSpec {
@@ -334,17 +254,6 @@ pub struct ContainerSpec {
 }
 
 impl ContainerSpec {
-    /// `docker run …` argv without the leading `docker` (byte-identical to Node).
-    pub fn to_run_argv(&self) -> Vec<String> {
-        let mut out = vec!["run".to_string()];
-        for a in &self.args {
-            a.render(&mut out);
-        }
-        out.push(self.image.image.clone());
-        out.extend(self.cmd.iter().cloned());
-        out
-    }
-
     fn find<'s, T: 's>(&'s self, f: impl Fn(&'s RunArg) -> Option<T>) -> Option<T> {
         self.args.iter().find_map(f)
     }
@@ -365,13 +274,6 @@ impl ContainerSpec {
         .unwrap_or("")
     }
 
-    pub fn memory(&self) -> Option<&str> {
-        self.find(|a| match a {
-            RunArg::Memory(v) => Some(v.as_str()),
-            _ => None,
-        })
-    }
-
     pub fn env(&self) -> Vec<&str> {
         self.args
             .iter()
@@ -380,14 +282,6 @@ impl ContainerSpec {
                 _ => None,
             })
             .collect()
-    }
-
-    /// Value of an env var (last wins, like Docker).
-    pub fn env_value(&self, key: &str) -> Option<&str> {
-        self.env()
-            .into_iter()
-            .rev()
-            .find_map(|e| e.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
     }
 
     pub fn labels(&self) -> Vec<(&str, &str)> {
@@ -399,204 +293,13 @@ impl ContainerSpec {
             })
             .collect()
     }
-
-    pub fn mounts(&self) -> Vec<MountView<'_>> {
-        self.args
-            .iter()
-            .filter_map(|a| match a {
-                RunArg::Volume {
-                    source,
-                    target,
-                    readonly,
-                }
-                | RunArg::BindMount {
-                    source,
-                    target,
-                    readonly,
-                } => Some(MountView {
-                    source,
-                    target,
-                    readonly: *readonly,
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn security_opts(&self) -> Vec<&SecurityOpt> {
-        self.args
-            .iter()
-            .filter_map(|a| match a {
-                RunArg::SecurityOpt(o) => Some(o),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The canonical JSON form used by the golden tests (same shape as the
-    /// generator's `normalizeRun`).
-    pub fn normalized(&self) -> JsValue {
-        let mut o = JsObject::new();
-        let one = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
-            self.args
-                .iter()
-                .filter_map(f)
-                .last()
-                .map(JsValue::from)
-                .unwrap_or(JsValue::Null)
-        };
-        let many = |f: &dyn Fn(&RunArg) -> Option<String>| -> JsValue {
-            JsValue::Array(self.args.iter().filter_map(f).map(JsValue::from).collect())
-        };
-        o.set(
-            "name",
-            one(&|a| matches!(a, RunArg::Name(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "hostname",
-            one(&|a| matches!(a, RunArg::Hostname(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "network",
-            one(&|a| matches!(a, RunArg::Network(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "ip",
-            one(&|a| matches!(a, RunArg::Ip(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "restart",
-            one(&|a| matches!(a, RunArg::Restart(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "stop_timeout",
-            one(&|a| matches!(a, RunArg::StopTimeout(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory",
-            one(&|a| matches!(a, RunArg::Memory(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory_swap",
-            one(&|a| matches!(a, RunArg::MemorySwap(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "memory_reservation",
-            one(&|a| matches!(a, RunArg::MemoryReservation(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "pids_limit",
-            one(&|a| matches!(a, RunArg::PidsLimit(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cpus",
-            one(&|a| matches!(a, RunArg::Cpus(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "user",
-            one(&|a| matches!(a, RunArg::User(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "group_add",
-            many(&|a| matches!(a, RunArg::GroupAdd(_)).then(|| render_value(a))),
-        );
-        o.set("read_only", self.args.contains(&RunArg::ReadOnly));
-        o.set("init", self.args.contains(&RunArg::Init));
-        o.set(
-            "tmpfs",
-            many(&|a| matches!(a, RunArg::Tmpfs { .. }).then(|| render_value(a))),
-        );
-        o.set(
-            "security_opt",
-            many(&|a| matches!(a, RunArg::SecurityOpt(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cap_drop",
-            many(&|a| matches!(a, RunArg::CapDrop(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "cap_add",
-            many(&|a| matches!(a, RunArg::CapAdd(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "devices",
-            many(&|a| matches!(a, RunArg::Device(_)).then(|| render_value(a))),
-        );
-        let mut labels = JsObject::new();
-        for (k, v) in self.labels() {
-            labels.set(k, v);
-        }
-        o.set("labels", labels);
-        o.set(
-            "mounts",
-            JsValue::Array(
-                self.args
-                    .iter()
-                    .filter_map(|a| match a {
-                        RunArg::Volume {
-                            source,
-                            target,
-                            readonly,
-                        }
-                        | RunArg::BindMount {
-                            source,
-                            target,
-                            readonly,
-                        } => {
-                            let mut m = JsObject::new();
-                            m.set("type", "bind");
-                            m.set("source", source.clone());
-                            m.set("target", target.clone());
-                            m.set("readonly", *readonly);
-                            Some(JsValue::Object(m))
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-            ),
-        );
-        o.set(
-            "env",
-            many(&|a| matches!(a, RunArg::Env(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "add_host",
-            many(&|a| matches!(a, RunArg::AddHost(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "dns",
-            many(&|a| matches!(a, RunArg::Dns(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "dns_opt",
-            many(&|a| matches!(a, RunArg::DnsOpt(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "workdir",
-            one(&|a| matches!(a, RunArg::Workdir(_)).then(|| render_value(a))),
-        );
-        o.set(
-            "mac_address",
-            one(&|a| matches!(a, RunArg::MacAddress(_)).then(|| render_value(a))),
-        );
-        o.set("detach", self.args.contains(&RunArg::Detach));
-        o.set("image", self.image.image.clone());
-        o.set(
-            "cmd",
-            JsValue::Array(self.cmd.iter().cloned().map(JsValue::from).collect()),
-        );
-        JsValue::Object(o)
-    }
-}
-
-fn render_value(a: &RunArg) -> String {
-    let mut v = Vec::new();
-    a.render(&mut v);
-    v.pop().unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
 // Inputs
+
+/// The kernel's DMI directory, also the bind target of a Docker slot's own DMI files.
+pub const SYS_DMI_ID: &str = "/sys/devices/virtual/dmi/id";
 
 /// Host-level facts Node probes at call time.
 #[derive(Clone, Debug)]
@@ -626,9 +329,9 @@ pub struct HostFacts {
     pub vsock_device: bool,
     /// All four `/var/lib/lxcfs/proc/*` files exist.
     pub lxcfs_files: bool,
-    /// `fs.existsSync(WORKER_BIN)`. vm2d passes `false`: `kin-worker` is not staged for local
-    /// slots (D22); kept so the Node goldens replay unchanged.
-    pub worker_bin: bool,
+    /// [`SYS_DMI_ID`] exists. WSL2 and some ARM kernels lack it, and runc cannot create a mount
+    /// point inside sysfs, so binding over it there would fail the container start.
+    pub sys_dmi_id: bool,
     /// `KIN_KERNEL_BIN` is set and exists (`mountKernel`).
     pub kernel_bin: bool,
     /// `oauthAuthBinPath(projectRoot)` exists.
@@ -638,13 +341,6 @@ pub struct HostFacts {
 impl HostFacts {
     pub fn host_of(&self, p: &str) -> String {
         map_host_path(p, &self.host_map, &self.cwd)
-    }
-
-    fn seccomp(&self, profile: SeccompProfile) -> SecurityOpt {
-        SecurityOpt::Seccomp {
-            profile,
-            path: jspath::join(&[&self.seccomp_dir, profile.file_name()]),
-        }
     }
 }
 
@@ -671,36 +367,188 @@ pub struct SlotFacts {
     pub accel: String,
     /// custom-erofs / custom-OS facts (not used in production).
     pub custom: CustomFacts,
-    /// The computer is an Apple persona (`macos_persona.json`): a Docker slot shows it as a Mac.
-    pub macos: Option<MacosFacts>,
+    /// Read-only physical-machine persona overrides (`/sys/devices/virtual/dmi/id`, `/proc/cpuinfo`, etc.).
+    pub physical_persona: PhysicalPersonaFacts,
 }
 
-/// What a macOS computer directory offers for the Docker projection.
-#[derive(Clone, Debug, Default)]
-pub struct MacosFacts {
-    /// `/System` source relative to the computer dir: `system/System` (new layout) or
-    /// `persona/System` (older `kin-computer`); `None` = neither exists.
-    pub system_rel: Option<String>,
-    /// `system/Library` exists (`/Library/Application Support/ClaudeCode/…`).
-    pub library: bool,
+/// Which physical-machine persona files/dirs exist and should be mounted read-only into a Docker slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhysicalPersonaFacts {
+    pub sys_dmi_id: bool,
+    pub usr_lib_os_release: bool,
+    pub etc_timezone: bool,
+    pub proc_cpuinfo: bool,
+    pub proc_meminfo: bool,
+    pub host_alias: bool,
 }
 
-/// Where the macOS persona tools (`sw_vers`, `system_profiler`, `uname`, …) sit inside a Docker slot.
-pub const MACOS_PERSONA_BIN: &str = "/var/lib/kin-persona/persona/usr/local/bin";
-/// The slot images' `PATH` (a superset of every `docker/kin-os/*` image `ENV PATH`).
-pub const SLOT_IMAGE_PATH: &str = "/usr/local/lib/nodejs/current/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
 
-/// The `/Users/<user>` home of a macOS Docker slot: the darwin profile's `machine_home`
-/// when it is a plain `/Users/<name>`, else `/Users/<slot user>`.
-fn macos_user_home(vm: &JsValue, slot_user: &str) -> String {
-    let profile_home = vm
-        .get("machine_profile")
-        .filter(|p| p.get("os_family").and_then(JsValue::as_str) == Some("darwin"))
-        .and_then(|p| p.get("machine_home"))
-        .and_then(JsValue::as_str)
-        .and_then(|h| h.strip_prefix("/Users/"))
-        .filter(|u| crate::kind::is_valid_slot_username(&JsValue::from(*u)));
-    format!("/Users/{}", profile_home.unwrap_or(slot_user))
+fn write_atomic_0644(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Materialize per-slot bare-metal `system/proc/{cpuinfo,meminfo}` from `system/hardware/*`.
+/// Never emits a `hypervisor` CPUID flag. Returns `(cpuinfo_ready, meminfo_ready)`.
+pub fn ensure_persona_proc_files(fingerprint_dir: &std::path::Path) -> (bool, bool) {
+    let hw = fingerprint_dir.join("system").join("hardware");
+    if !hw.is_dir() {
+        return (false, false);
+    }
+    let proc_dir = fingerprint_dir.join("system").join("proc");
+    if std::fs::create_dir_all(&proc_dir).is_err() {
+        return (false, false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&proc_dir, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let brand = read_trimmed(&hw.join("cpu_brand"))
+        .unwrap_or_else(|| "12th Gen Intel(R) Core(TM) i5-12400".into());
+    let is_amd =
+        brand.to_ascii_lowercase().contains("amd") || brand.to_ascii_lowercase().contains("ryzen");
+    let vendor_id = if is_amd {
+        "AuthenticAMD"
+    } else {
+        "GenuineIntel"
+    };
+    let logical = read_trimmed(&hw.join("logical_cpus"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(8)
+        .clamp(1, 128);
+    let cores = read_trimmed(&hw.join("physical_cores"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or((logical / 2).max(1))
+        .clamp(1, logical);
+    let family = read_trimmed(&hw.join("cpu_family"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if is_amd { 25 } else { 6 });
+    let model = read_trimmed(&hw.join("cpu_model"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(if is_amd { 80 } else { 154 });
+    let stepping = read_trimmed(&hw.join("cpu_stepping"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let (mhz, cache_kb, bogomips, flags, bugs) = if is_amd {
+        (
+            "3400.000",
+            "512 KB",
+            "7785.40",
+            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx mmxext fxsr_opt pdpe1gb rdtscp lm constant_tsc rep_good nopl nonstop_tsc cpuid extd_apicid aperfmperf rapl pni pclmulqdq monitor ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt aes xsave avx f16c rdrand lahf_lm cmp_legacy svm extapic cr8_legacy abm sse4a misalignsse 3dnowprefetch osvw ibs skinit wdt tce topoext perfctr_core perfctr_nb bpext perfctr_llc mwaitx cpb cat_l3 cdp_l3 hw_pstate ssbd mba ibrs ibpb stibp vmmcall fsgsbase bmi1 avx2 smep bmi2 erms invpcid cqm rdt_a rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves clzero irperf xsaveerptr rdpru wbnoinvd cppc arat npt lbrv svm_lock nrip_save tsc_scale vmcb_clean flushbyasid decodeassists pausefilter pfthreshold avic v_vmsave_vmload vgif v_spec_ctrl umip pku ospke vaes vpclmulqdq rdpid overflow_recov succor smca fsrm",
+            "sysret_ss_attrs spectre_v1 spectre_v2 spec_store_bypass srso",
+        )
+    } else {
+        (
+            "2600.000",
+            "18432 KB",
+            "5200.00",
+            "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc art arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm 3dnowprefetch cpuid_fault epb invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow vnmi flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb intel_pt sha_ni xsaveopt xsavec xgetbv1 xsaves split_lock_detect avx_vnni dtherm ida arat pln pts hwp hwp_notify hwp_act_window hwp_epp hwp_pkg_req hfi umip pku ospke waitpkg gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm md_clear serialize arch_lbr ibt flush_l1d arch_capabilities",
+            "spectre_v1 spectre_v2 spec_store_bypass swapgs eibrs_pbrsb bhi",
+        )
+    };
+    let mut cpuinfo = String::new();
+    for i in 0..logical {
+        let core_id = i % cores;
+        cpuinfo.push_str(&format!(
+            "processor	: {i}
+vendor_id	: {vendor_id}
+cpu family	: {family}
+model		: {model}
+model name	: {brand}
+stepping	: {stepping}
+microcode	: 0xa50000d
+cpu MHz		: {mhz}
+cache size	: {cache_kb}
+physical id	: 0
+siblings	: {logical}
+core id		: {core_id}
+cpu cores	: {cores}
+apicid		: {i}
+initial apicid	: {i}
+fpu		: yes
+fpu_exception	: yes
+cpuid level	: 22
+wp		: yes
+flags		: {flags}
+bugs		: {bugs}
+bogomips	: {bogomips}
+TLB size	: 2560 4K pages
+clflush size	: 64
+cache_alignment	: 64
+address sizes	: 48 bits physical, 48 bits virtual
+power management:
+
+"
+        ));
+    }
+
+    let ram_bytes = read_trimmed(&hw.join("ram_bytes"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(16u64 * 1024 * 1024 * 1024)
+        .max(4u64 * 1024 * 1024 * 1024);
+    let total_kb = ram_bytes / 1024;
+    let seed_byte = read_trimmed(
+        &fingerprint_dir
+            .join("system")
+            .join("etc")
+            .join("machine-id"),
+    )
+    .and_then(|s| s.bytes().next())
+    .unwrap_or(7) as u64;
+    let free_pct = 54 + (seed_byte % 14);
+    let free_kb = total_kb * free_pct / 100;
+    let buffers_kb = total_kb * 3 / 100;
+    let cached_kb = total_kb * 18 / 100;
+    let avail_kb = (free_kb + buffers_kb + cached_kb).min(total_kb * 92 / 100);
+    let active_kb = total_kb * 22 / 100;
+    let inactive_kb = total_kb * 16 / 100;
+    let slab_kb = total_kb * 4 / 100;
+    let meminfo = format!(
+        "MemTotal:       {total_kb:>8} kB
+MemFree:        {free_kb:>8} kB
+MemAvailable:   {avail_kb:>8} kB
+Buffers:        {buffers_kb:>8} kB
+Cached:         {cached_kb:>8} kB
+SwapCached:            0 kB
+Active:         {active_kb:>8} kB
+Inactive:       {inactive_kb:>8} kB
+SwapTotal:       8388608 kB
+SwapFree:        8388608 kB
+Dirty:                64 kB
+Writeback:             0 kB
+AnonPages:      {active_kb:>8} kB
+Mapped:           524288 kB
+Shmem:            131072 kB
+Slab:           {slab_kb:>8} kB
+Hugepagesize:       2048 kB
+"
+    );
+
+    let cpu_path = proc_dir.join("cpuinfo");
+    let mem_path = proc_dir.join("meminfo");
+    let cpu_ok = write_atomic_0644(&cpu_path, &cpuinfo).is_ok() && cpu_path.is_file();
+    let mem_ok = write_atomic_0644(&mem_path, &meminfo).is_ok() && mem_path.is_file();
+    (cpu_ok, mem_ok)
 }
 
 /// Facts only the custom-OS branches read (production runs none of them).
@@ -950,7 +798,7 @@ fn label_args(id: &str, kernel: &str, kvm: bool) -> Vec<RunArg> {
 }
 
 fn guest_bin_args(h: &HostFacts, guest_dir: &str) -> Vec<RunArg> {
-    if !(h.worker_bin || h.kernel_bin || h.oauth_helper) {
+    if !(h.kernel_bin || h.oauth_helper) {
         return Vec::new();
     }
     vec![vol(
@@ -1106,7 +954,9 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     if is_crag_v2(vm, routing) {
         a.push(RunArg::Init);
         if !(is_v4_custom_os_docker_slot(vm, routing, caps, env) && !native) {
-            a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::CragV2)));
+            a.push(RunArg::SecurityOpt(SecurityOpt::Seccomp(
+                SeccompProfile::CragV2,
+            )));
             if let Some(p) = crag_docker_apparmor_profile(h.apparmor_enabled, h.userns_restricted) {
                 a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(p.into())));
             }
@@ -1200,6 +1050,34 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 ));
             }
         }
+    } else {
+        if s.physical_persona.usr_lib_os_release {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "os-release"])),
+                "/usr/lib/os-release",
+                true,
+            ));
+        }
+        if s.physical_persona.etc_timezone {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&etc, "timezone"])),
+                "/etc/timezone",
+                true,
+            ));
+        }
+    }
+    if s.physical_persona.sys_dmi_id && h.sys_dmi_id {
+        a.push(vol(
+            h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
+            SYS_DMI_ID,
+            true,
+        ));
+    }
+    if s.physical_persona.host_alias && !js_trim(&s.computer_hostname).is_empty() {
+        a.push(RunArg::AddHost(format!(
+            "{}:127.0.1.1",
+            js_trim(&s.computer_hostname)
+        )));
     }
     // cragCustomOsDockerMountArgs (custom OS — not used in production)
     if is_v4_custom_os_docker_slot(vm, routing, caps, env) {
@@ -1230,30 +1108,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             });
         }
     }
-    // The macOS projection: `/Users/<user>` (same host dir as the Linux home), read-only
-    // `/System` and `/Library` from the computer (top-level mounts: the root is read-only).
-    let macos = s.macos.as_ref().filter(|_| !is_codex_vm(vm));
-    if let Some(m) = macos {
-        a.push(RunArg::Tmpfs {
-            path: "/Users".into(),
-            opts: DOCKER_HOME_TMPFS_OPTS.into(),
-        });
-        a.push(vol(h.host_of(&home), &macos_user_home(vm, &user), false));
-        if let Some(rel) = &m.system_rel {
-            a.push(vol(
-                h.host_of(&jspath::join(&[&computer_dir, rel])),
-                "/System",
-                true,
-            ));
-        }
-        if m.library {
-            a.push(vol(
-                h.host_of(&jspath::join(&[&computer_dir, "system", "Library"])),
-                "/Library",
-                true,
-            ));
-        }
-    }
     // dockerLxcfsMountArgs
     let lxcfs = js_trim(env.get_or_empty("KIN_DOCKER_LXCFS")).to_lowercase();
     if matches!(lxcfs.as_str(), "1" | "true" | "yes") && h.lxcfs_files {
@@ -1261,6 +1115,21 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             a.push(vol(
                 h.host_of(&format!("{LXCFS_PROC_DIR}/{f}")),
                 &format!("/proc/{f}"),
+                true,
+            ));
+        }
+    } else {
+        if s.physical_persona.proc_cpuinfo {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, "system", "proc", "cpuinfo"])),
+                "/proc/cpuinfo",
+                true,
+            ));
+        }
+        if s.physical_persona.proc_meminfo {
+            a.push(vol(
+                h.host_of(&jspath::join(&[&computer_dir, "system", "proc", "meminfo"])),
+                "/proc/meminfo",
                 true,
             ));
         }
@@ -1312,21 +1181,6 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Env(format!("KIN_VM_ID={id}")));
     a.push(RunArg::Env(format!("KIN_VM_NAME={}", display_name(&id))));
     a.push(RunArg::Env(format!("KIN_VM_OS={kernel}")));
-    if macos.is_some() {
-        a.push(RunArg::Env("CLAUDE_CODE_HOST_PLATFORM=darwin".into()));
-        let terminal = vm
-            .get("machine_profile")
-            .and_then(|p| p.get("terminal"))
-            .and_then(JsValue::as_str)
-            .map(js_trim)
-            .filter(|t| !t.is_empty() && *t != "unknown");
-        if let Some(t) = terminal {
-            a.push(RunArg::Env(format!("TERM_PROGRAM={t}")));
-        }
-        a.push(RunArg::Env(format!(
-            "PATH={MACOS_PERSONA_BIN}:{SLOT_IMAGE_PATH}"
-        )));
-    }
     a.extend(
         native_profile_env(vm, routing, &opts, env)
             .into_iter()
@@ -1744,7 +1598,9 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::PidsLimit(js_number_to_string(limits.pids)));
     a.push(RunArg::SecurityOpt(SecurityOpt::NoNewPrivileges));
     if vsock_active {
-        a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::KvmVsock)));
+        a.push(RunArg::SecurityOpt(SecurityOpt::Seccomp(
+            SeccompProfile::KvmVsock,
+        )));
         if h.apparmor_enabled {
             a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(
                 "unconfined".into(),
@@ -1778,16 +1634,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     })
 }
 
-/// Whether a KVM slot runs the custom-erofs mode (for callers outside this module).
-pub fn is_custom_erofs(vm: &JsValue, env: &SlotEnv) -> bool {
-    is_custom_kvm_mode(vm, &ModeOpts::default(), env)
-}
-
-/// `isCragDebian13Kernel` for callers outside this module.
-pub fn crag_debian13(vm: &JsValue) -> bool {
-    is_crag_debian13_kernel(&str_or_empty(vm.get("kernel")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1806,19 +1652,18 @@ mod tests {
             vhost_vsock_usable: false,
             vsock_device: false,
             lxcfs_files: false,
-            worker_bin: false,
+            sys_dmi_id: false,
             kernel_bin: false,
             oauth_helper: false,
         }
     }
 
-    fn docker_args(vm: &JsValue, macos: Option<MacosFacts>) -> Vec<RunArg> {
+    fn docker_args(vm: &JsValue) -> Vec<RunArg> {
         let env = SlotEnv::empty();
         let h = host();
         let slot = SlotFacts {
             computer_mac: "02:aa:bb:cc:dd:ee".into(),
             computer_hostname: "mbp-a1".into(),
-            macos,
             ..SlotFacts::default()
         };
         let routing = JsValue::Object(JsObject::new());
@@ -1839,7 +1684,7 @@ mod tests {
         let profile = crate::machine_profile::derive_slot_machine_profile(
             &crate::machine_profile::ProfileInput {
                 fallback_seed: "vm-07".into(),
-                os_family: "darwin".into(),
+                os_family: "linux".into(),
                 ..Default::default()
             },
         );
@@ -1847,7 +1692,7 @@ mod tests {
             JsObject::new()
                 .with("id", "vm-07")
                 .with("kernel", "debian-13")
-                .with("target_computer_os", "macos")
+                .with("target_computer_os", "linux")
                 .with("fingerprint", JsObject::new().with("username", "alice"))
                 .with("machine_profile", profile)
                 .with(
@@ -1877,6 +1722,23 @@ mod tests {
         })
     }
 
+    #[test]
+    fn guest_bin_mount_requires_a_staged_helper() {
+        for dir in [DOCKER_GUEST_BIN_DIR, KVM_GUEST_BIN_DIR] {
+            let mut h = host();
+            assert!(guest_bin_args(&h, dir).is_empty());
+            for (kernel, oauth) in [(true, false), (false, true)] {
+                h.kernel_bin = kernel;
+                h.oauth_helper = oauth;
+                let args = guest_bin_args(&h, dir);
+                assert_eq!(
+                    mount(&args, dir),
+                    Some(("/srv/vm2/data/run/slot-guest-bin", true))
+                );
+            }
+        }
+    }
+
     /// `LANG` / `LC_ALL` carry a locale the guest image compiles (the stock images only
     /// ship `C.UTF-8`), so `/bin/bash` never prints `setlocale` warnings; `vm.locale` is
     /// left as the slot's language tag.
@@ -1894,7 +1756,7 @@ mod tests {
                 o.set("kernel", kernel);
                 o.set("locale", locale);
             }
-            let e = envs(&docker_args(&vm, None));
+            let e = envs(&docker_args(&vm));
             assert!(
                 e.contains(&format!("LANG={want}")),
                 "{kernel} {locale}: {e:?}"
@@ -1932,66 +1794,14 @@ mod tests {
         }
     }
 
-    /// A macOS Docker slot shows `/Users/<user>` (the same host dir as `/home/<user>`),
-    /// read-only `/System` and `/Library`, a darwin host platform and the persona tools
-    /// first on `PATH`; a Linux slot gets none of it.
+    /// Docker slots are strictly Linux-only: never mount `/Users`, `/System`, `/Library`,
+    /// or inject `CLAUDE_CODE_HOST_PLATFORM=darwin`.
     #[test]
-    fn docker_macos_slot_projects_the_apple_persona() {
+    fn docker_slot_never_projects_macos_persona() {
         let vm = slot_vm();
-        let args = docker_args(
-            &vm,
-            Some(MacosFacts {
-                system_rel: Some("system/System".into()),
-                library: true,
-            }),
-        );
-        assert!(args.contains(&RunArg::ReadOnly));
-        assert!(args.contains(&RunArg::Tmpfs {
-            path: "/Users".into(),
-            opts: DOCKER_HOME_TMPFS_OPTS.into(),
-        }));
-        let user = vm
-            .get("machine_profile")
-            .and_then(|p| p.get("username"))
-            .and_then(JsValue::as_str)
-            .unwrap()
-            .to_string();
-        let home = mount(&args, "/home/alice").expect("linux home");
-        let users = mount(&args, &format!("/Users/{user}")).expect("/Users home");
-        assert_eq!(users, (home.0, false));
-        assert_eq!(
-            mount(&args, "/System"),
-            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/system/System", true))
-        );
-        assert_eq!(
-            mount(&args, "/Library"),
-            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/system/Library", true))
-        );
-        let e = envs(&args);
-        assert!(e.contains(&"CLAUDE_CODE_HOST_PLATFORM=darwin".to_string()));
-        assert!(e.iter().any(|v| v.starts_with("TERM_PROGRAM=")));
-        assert!(e.contains(&format!("PATH={MACOS_PERSONA_BIN}:{SLOT_IMAGE_PATH}")));
-        assert!(
-            SLOT_IMAGE_PATH
-                .ends_with(":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-        );
-
-        // Older computer layout: `/System` from the persona tree, no `/Library`.
-        let old = docker_args(
-            &vm,
-            Some(MacosFacts {
-                system_rel: Some("persona/System".into()),
-                library: false,
-            }),
-        );
-        assert_eq!(
-            mount(&old, "/System"),
-            Some(("/srv/vm2/vms/vm-07/kvm/fingerprint/persona/System", true))
-        );
-        assert!(mount(&old, "/Library").is_none());
-
-        let linux = docker_args(&vm, None);
+        let linux = docker_args(&vm);
         assert!(mount(&linux, "/System").is_none());
+        assert!(mount(&linux, "/Library").is_none());
         assert!(
             !linux
                 .iter()
@@ -2002,5 +1812,121 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("PATH=") || e.starts_with("CLAUDE_CODE_HOST_PLATFORM="))
         );
+    }
+
+    #[test]
+    fn physical_persona_proc_and_ro_mounts() {
+        let tmp = std::env::temp_dir().join(format!("vm2-persona-{}", std::process::id()));
+        let hw = tmp.join("system/hardware");
+        let etc = tmp.join("system/etc");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&hw).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+        std::fs::write(
+            hw.join("cpu_brand"),
+            "AMD Ryzen 5 5600G with Radeon Graphics",
+        )
+        .unwrap();
+        std::fs::write(hw.join("cpu_family"), "25").unwrap();
+        std::fs::write(hw.join("cpu_model"), "80").unwrap();
+        std::fs::write(hw.join("cpu_stepping"), "0").unwrap();
+        std::fs::write(hw.join("logical_cpus"), "12").unwrap();
+        std::fs::write(hw.join("physical_cores"), "6").unwrap();
+        std::fs::write(hw.join("ram_bytes"), "34359738368").unwrap();
+        std::fs::write(etc.join("machine-id"), "149b5019514b4fc7eb9ccfa604361d85").unwrap();
+
+        let (cpu_ok, mem_ok) = ensure_persona_proc_files(&tmp);
+        assert!(cpu_ok && mem_ok);
+        let cpuinfo = std::fs::read_to_string(tmp.join("system/proc/cpuinfo")).unwrap();
+        assert_eq!(cpuinfo.matches("processor	:").count(), 12);
+        assert!(cpuinfo.contains("AMD Ryzen 5 5600G with Radeon Graphics"));
+        assert!(!cpuinfo.contains("hypervisor"));
+        let meminfo = std::fs::read_to_string(tmp.join("system/proc/meminfo")).unwrap();
+        assert!(meminfo.contains("33554432 kB"));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "gpt-slot-10")
+                .with("platform", "openai")
+                .with("family", "codex")
+                .with("runtime_type", "docker")
+                .with("kernel", "debian-12")
+                .with(
+                    "proxy",
+                    JsObject::new().with("id", "px-1").with("kind", "local"),
+                ),
+        );
+        let env = SlotEnv::empty();
+        let mut host = HostFacts {
+            project_root: "/srv/vm2".into(),
+            cwd: "/srv/vm2".into(),
+            linux: true,
+            sys_dmi_id: true,
+            ..host()
+        };
+        let slot = SlotFacts {
+            computer_mac: "70:85:c2:47:51:1b".into(),
+            computer_hostname: "deskmini-x300-series-149b50".into(),
+            physical_persona: PhysicalPersonaFacts {
+                sys_dmi_id: true,
+                usr_lib_os_release: true,
+                etc_timezone: true,
+                proc_cpuinfo: true,
+                proc_meminfo: true,
+                host_alias: true,
+            },
+            ..SlotFacts::default()
+        };
+        let routing = JsValue::Object(JsObject::new());
+        let build = |host: &HostFacts| {
+            build_spec(&SpecInput {
+                vm: &vm,
+                routing: &routing,
+                env: &env,
+                host,
+                slot: &slot,
+                zone: "America/Denver",
+                image: ImageChoice {
+                    image: "ghcr.io/dofastted/kin-os-debian:12".into(),
+                    source: ImageSource::Catalog,
+                },
+            })
+            .unwrap()
+        };
+        let spec = build(&host);
+        for target in [
+            SYS_DMI_ID,
+            "/usr/lib/os-release",
+            "/etc/timezone",
+            "/proc/cpuinfo",
+            "/proc/meminfo",
+        ] {
+            assert!(
+                spec.args.iter().any(|a| matches!(
+                    a,
+                    RunArg::Volume { target: t, readonly: true, .. } if t == target
+                )),
+                "missing ro bind for {target}"
+            );
+        }
+        assert!(spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::AddHost(h) if h == "deskmini-x300-series-149b50:127.0.1.1"
+        )));
+        // The image's own UTC data must survive: `TZ=UTC` and `ZoneInfo("UTC")` read it.
+        assert!(!spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::Volume { target, .. } if target.starts_with("/usr/share/zoneinfo")
+        )));
+        // A host kernel without DMI (WSL2, some ARM) loses only the sysfs bind.
+        host.sys_dmi_id = false;
+        let without_dmi = build(&host);
+        let expected: Vec<_> = spec
+            .args
+            .iter()
+            .filter(|a| !matches!(a, RunArg::Volume { target, .. } if target == SYS_DMI_ID))
+            .collect();
+        assert_eq!(without_dmi.args.iter().collect::<Vec<_>>(), expected);
     }
 }

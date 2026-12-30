@@ -14,7 +14,7 @@ sensitive scanners, JEV client) and vm2-risk (stored refusals, device bans, cool
 | S0 population egress guard (off in production) | :533 | `prepare` |
 | S1 third-party capture guard (off in production) | :535-560 | `prepare` |
 | S2 trusted pool (`jev_profile = bypass_trusted`) | :565 | `GateRequest::trusted_pool` |
-| S3 GPT platform / account scope (`scope-wait`) | :571-584 | `prepare` |
+| S3 account scope of the selected account (`scope`); differs from Node, which also looks at the model name | :571-584 | `prepare` → vm2-review `jev_account_in_scope` |
 | S4 auto-mode classifier: running cooldown / device ban only | :588-597 | vm2-risk `classifier_hold` |
 | S5 distill, legacy whole-conversation scan (+ projected v2 inputs, deferred tool review) | :599-633 | `prepare` |
 | S6 running device cooldown (enforce) | :635 | vm2-risk `active_cooldown_block` |
@@ -91,8 +91,8 @@ JEV scope waits for an account (:3899, `claudeScopePending()` → `jev_scope_wai
 "claude")`). The decision is final: committed, stamped and stripped; re-running it for the next
 candidate is just another `review` call with `account` set.
 
-The JEV usage writer is `usage_sink::StoreUsageSink` (vm2-store `JevUsageRepo`, one statement per
-event; `tests/usage_sink_pg.rs` shows its tables equal Node's). The admission health-probe shape
+The JEV usage writer is `usage_sink::StoreUsageSink` (gateway-store `JevUsageRepo`, one statement
+per batch of up to 200 ms or 4,096 events). The admission health-probe shape
 is gateway-proto `health_probe::is_health_shape` with `officialTraffic` from
 `vm2_admission::system::official_traffic` (`tests/admission_health_shape.rs`: 2,098 cases, the
 264 Node-true ones included, 0 differ).

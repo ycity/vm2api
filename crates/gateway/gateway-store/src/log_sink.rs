@@ -15,12 +15,16 @@ use async_trait::async_trait;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio_postgres::types::ToSql;
+
+mod pg_batch;
+pub(crate) use pg_batch::exec_usage_unnest_pg;
+use pg_batch::flush_batch_pg;
 
 pub const DEFAULT_LOG_BATCH_SIZE: usize = 256;
 pub const DEFAULT_LOG_MAX_PENDING: usize = 20_000;
@@ -380,15 +384,21 @@ fn debug_unnest_sql() -> &'static str {
 
 /// Strip NUL bytes (PostgreSQL TEXT rejects `0x00`).
 pub fn strip_nul(s: &str) -> String {
+    pg_text(s).into_owned()
+}
+
+// The source rows outlive the UNNEST parameters. Only sanitized values need
+// their own storage while the driver encodes the batch.
+fn pg_text(s: &str) -> Cow<'_, str> {
     if s.contains('\0') {
-        s.replace('\0', "")
+        Cow::Owned(s.replace('\0', ""))
     } else {
-        s.to_string()
+        Cow::Borrowed(s)
     }
 }
 
-fn strip_nul_opt(opt: &Option<String>) -> Option<String> {
-    opt.as_deref().map(strip_nul)
+fn strip_nul_opt(opt: &Option<String>) -> Option<Cow<'_, str>> {
+    opt.as_deref().map(pg_text)
 }
 
 const MAX_TRUNCATED_DEBUG_HEADERS_BYTES: usize = 8 * 1024;
@@ -786,6 +796,7 @@ struct QueuedDebugRow {
 }
 
 struct Queues {
+    in_flight: usize,
     usage: VecDeque<UsageLogRow>,
     attempts: VecDeque<RequestAttemptRow>,
     debug: VecDeque<QueuedDebugRow>,
@@ -1054,6 +1065,7 @@ fn schedule_stale_finishes(
 /// `live:inflight` / `live:req:*` / `live:recent` (`redis-cache`) + `live:sess:conc:*`
 /// (`redis-state`) synchronization aligned with Node.
 pub struct GatewayLogSink {
+    weak_self: std::sync::Weak<Self>,
     db: StoreDatabase,
     cache: Option<Arc<GatewayCache>>,
     batch_size: usize,
@@ -1077,7 +1089,7 @@ pub struct GatewayLogSink {
     counters: Counters,
     wake: Arc<Notify>,
     flush_done: Notify,
-    flush_lock: tokio::sync::Mutex<()>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     closing: AtomicBool,
     closed: AtomicBool,
 }
@@ -1121,7 +1133,8 @@ impl GatewayLogSink {
             (None, None)
         };
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let sink = Arc::new(Self {
+        let sink = Arc::new_cyclic(|weak_self| Self {
+            weak_self: weak_self.clone(),
             db,
             cache,
             batch_size: config.batch_size.clamp(1, 10_000),
@@ -1130,6 +1143,7 @@ impl GatewayLogSink {
             synchronous_commit: config.synchronous_commit,
             max_debug_bytes: config.max_debug_bytes,
             queues: Mutex::new(Queues {
+                in_flight: 0,
                 usage: VecDeque::new(),
                 attempts: VecDeque::new(),
                 debug: VecDeque::new(),
@@ -1150,7 +1164,7 @@ impl GatewayLogSink {
             counters: Counters::default(),
             wake: Arc::new(Notify::new()),
             flush_done: Notify::new(),
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
@@ -1222,11 +1236,6 @@ impl GatewayLogSink {
         observers
             .iter()
             .any(|entry| entry.should_emit.as_ref().is_none_or(|gate| gate(kind)))
-    }
-
-    /// Number of Redis Pub/Sub commit hint batches dropped due to channel backpressure.
-    pub fn redis_hint_dropped_count(&self) -> usize {
-        self.counters.redis_hint_dropped.load(Ordering::Relaxed)
     }
 
     fn emit_committed_batch(&self, ids: Vec<String>, row_ids: Vec<String>) {
@@ -2079,13 +2088,6 @@ impl GatewayLogSink {
         }
     }
 
-    pub fn inflight_snapshot(&self) -> Vec<InflightMeta> {
-        self.inflight
-            .iter()
-            .map(|e| e.value().meta.clone())
-            .collect()
-    }
-
     pub fn panel_inflight(&self) -> Vec<serde_json::Value> {
         let mut items: Vec<(u64, String, serde_json::Value)> = self
             .inflight
@@ -2176,6 +2178,7 @@ impl GatewayLogSink {
         merge_items: Vec<PendingToolContinuationMerge>,
     ) {
         let mut q = self.queues.lock();
+        q.in_flight = 0;
         // Restore highest-priority billing/usage rows first at the front (FIFO order preserved).
         for row in usage_batch.into_iter().rev() {
             if q.total_len() >= self.max_pending {
@@ -2242,6 +2245,10 @@ impl GatewayLogSink {
 
     async fn flush_one_batch_inner(&self) -> (usize, usize, usize, usize, usize, Vec<String>) {
         let _guard = self.flush_lock.lock().await;
+        self.flush_one_batch_locked().await
+    }
+
+    async fn flush_one_batch_locked(&self) -> (usize, usize, usize, usize, usize, Vec<String>) {
         let (usage_items, attempt_items, debug_items, merge_items) = {
             let mut q = self.queues.lock();
             let mut u = Vec::with_capacity(q.usage.len().min(self.batch_size));
@@ -2276,6 +2283,7 @@ impl GatewayLogSink {
                     break;
                 }
             }
+            q.in_flight = u.len() + a.len() + d.len() + m.len();
             (u, a, d, m)
         };
 
@@ -2315,6 +2323,7 @@ impl GatewayLogSink {
             return (0, 0, 0, 0, err_count, Vec::new());
         }
 
+        self.queues.lock().in_flight = 0;
         self.counters
             .flushed_usage
             .fetch_add(outcome.usage_ok, Ordering::Relaxed);
@@ -2792,47 +2801,64 @@ impl LogSink for GatewayLogSink {
         self.wake.notify_waiters();
         self.live_wake.notify_waiters();
         self.redis_hint_gap_wake.notify_waiters();
-        Ok(stats)
+        stats
     }
 
     async fn flush_pending(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
-        Ok(self.flush_queued(timeout).await)
+        self.flush_queued(timeout).await
     }
 }
 
 impl GatewayLogSink {
+    // Acquire before spawning so concurrent timeouts cannot accumulate detached writers.
+    // Once started, the writer owns the lock through COMMIT or requeue, even if the
+    // handover deadline drops the JoinHandle. Replaying a merge could add its duration twice.
+    async fn flush_drain_batch(&self) -> Result<(usize, usize), StoreError> {
+        let guard = Arc::clone(&self.flush_lock).lock_owned().await;
+        if self.queues.lock().total_len() == 0 {
+            return Ok((0, 0));
+        }
+        let sink = self.weak_self.upgrade().ok_or_else(|| {
+            StoreError::Config("log drain requires a shared sink owner".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _guard = guard;
+            let (u, a, d, merges, errors, _) = sink.flush_one_batch_locked().await;
+            (u + a + d + merges, errors)
+        })
+        .await
+        .map_err(|err| StoreError::Database(format!("log drain writer failed: {err}")))
+    }
+
     /// Write out the queued usage/attempt/debug rows and pending Redis live removals within
     /// `timeout`, without closing the sink.
-    async fn flush_queued(&self, timeout: Duration) -> DrainStats {
-        let mut stats = DrainStats::default();
+    async fn flush_queued(&self, timeout: Duration) -> Result<DrainStats, StoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let before = self.stats();
+        let mut timed_out = false;
 
         let mut consecutive_failures: u32 = 0;
         loop {
-            let remaining = self.queues.lock().total_len();
-            if remaining == 0 {
+            // An empty queue is conclusive only under flush_lock: the previous writer may
+            // still be committing, or may put its whole batch back before releasing it.
+            if tokio::time::Instant::now() >= deadline {
+                timed_out = match self.flush_lock.try_lock() {
+                    Ok(_guard) => self.queues.lock().total_len() != 0,
+                    Err(_) => true,
+                };
                 break;
             }
 
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                stats.timed_out = true;
-                break;
-            }
-
-            match tokio::time::timeout(left, self.flush_one_batch()).await {
-                Ok((u, a, d, e)) => {
-                    stats.usage_flushed += u;
-                    stats.attempts_flushed += a;
-                    stats.debug_flushed += d;
-                    stats.errors += e;
-                    if u + a + d > 0 {
+            match tokio::time::timeout_at(deadline, self.flush_drain_batch()).await {
+                Ok(batch) => {
+                    let (flushed, errors) = batch?;
+                    if flushed > 0 {
                         consecutive_failures = 0;
-                    } else if e > 0 {
+                    } else if errors > 0 {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let after = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if after.is_zero() {
-                            stats.timed_out = true;
+                            timed_out = true;
                             break;
                         }
                         let backoff = Duration::from_millis(
@@ -2845,11 +2871,31 @@ impl GatewayLogSink {
                     }
                 }
                 Err(_) => {
-                    stats.timed_out = true;
+                    timed_out = true;
                     break;
                 }
             }
         }
+
+        // Include commits, isolated row failures and queue evictions by concurrent writers.
+        let unconfirmed = if timed_out {
+            let q = self.queues.lock();
+            q.total_len() + q.in_flight
+        } else {
+            0
+        };
+        let after = self.stats();
+        let stats = DrainStats {
+            usage_flushed: after.flushed_usage - before.flushed_usage,
+            attempts_flushed: after.flushed_attempts - before.flushed_attempts,
+            debug_flushed: after.flushed_debug - before.flushed_debug,
+            errors: (after.errors - before.errors)
+                + (after.dropped_usage - before.dropped_usage)
+                + (after.dropped_attempts - before.dropped_attempts)
+                + (after.dropped_debug - before.dropped_debug),
+            unconfirmed,
+            timed_out,
+        };
 
         // Flush any pending Redis `live:inflight` / `live:sess:conc:*` removals before exit.
         if self.cache.is_some() {
@@ -2894,901 +2940,7 @@ impl GatewayLogSink {
             }
         }
 
-        stats
-    }
-}
-
-// ============================================================================
-// PostgreSQL 18 UNNEST batch writer with SAVEPOINT debug isolation & poison-row fallback
-// ============================================================================
-
-pub(crate) async fn exec_usage_unnest_pg(
-    client: &impl deadpool_postgres::GenericClient,
-    rows: &[UsageLogRow],
-) -> Result<u64, tokio_postgres::Error> {
-    let stmt = client.prepare_cached(usage_unnest_sql()).await?;
-    let n = rows.len();
-    let mut id = Vec::with_capacity(n);
-    let mut request_id = Vec::with_capacity(n);
-    let mut created_at = Vec::with_capacity(n);
-    let mut log_mode = Vec::with_capacity(n);
-    let mut method = Vec::with_capacity(n);
-    let mut path = Vec::with_capacity(n);
-    let mut protocol = Vec::with_capacity(n);
-    let mut model = Vec::with_capacity(n);
-    let mut stream = Vec::with_capacity(n);
-    let mut status = Vec::with_capacity(n);
-    let mut duration_ms = Vec::with_capacity(n);
-    let mut api_key_kind = Vec::with_capacity(n);
-    let mut api_key_id = Vec::with_capacity(n);
-    let mut vm_id = Vec::with_capacity(n);
-    let mut account_id = Vec::with_capacity(n);
-    let mut workspace = Vec::with_capacity(n);
-    let mut input_tokens = Vec::with_capacity(n);
-    let mut output_tokens = Vec::with_capacity(n);
-    let mut error_code = Vec::with_capacity(n);
-    let mut error_message = Vec::with_capacity(n);
-    let mut user_agent = Vec::with_capacity(n);
-    let mut ip_address = Vec::with_capacity(n);
-    let mut api_key_presented = Vec::with_capacity(n);
-    let mut has_tools = Vec::with_capacity(n);
-    let mut via = Vec::with_capacity(n);
-    let mut cache_read_tokens = Vec::with_capacity(n);
-    let mut cache_creation_tokens = Vec::with_capacity(n);
-    let mut cache_creation_5m_tokens = Vec::with_capacity(n);
-    let mut cache_creation_1h_tokens = Vec::with_capacity(n);
-    let mut requested_model = Vec::with_capacity(n);
-    let mut upstream_model = Vec::with_capacity(n);
-    let mut model_mismatch = Vec::with_capacity(n);
-    let mut first_token_ms = Vec::with_capacity(n);
-    let mut first_byte_ms = Vec::with_capacity(n);
-    let mut generation_ms = Vec::with_capacity(n);
-    let mut stop_reason = Vec::with_capacity(n);
-    let mut attempt_count = Vec::with_capacity(n);
-    let mut final_state = Vec::with_capacity(n);
-    let mut final_account_id = Vec::with_capacity(n);
-    let mut usage_account_id = Vec::with_capacity(n);
-    let mut input_cost = Vec::with_capacity(n);
-    let mut output_cost = Vec::with_capacity(n);
-    let mut cache_read_cost = Vec::with_capacity(n);
-    let mut cache_creation_cost = Vec::with_capacity(n);
-    let mut web_search_requests = Vec::with_capacity(n);
-    let mut web_search_cost = Vec::with_capacity(n);
-    let mut total_cost = Vec::with_capacity(n);
-    let mut pricing_model = Vec::with_capacity(n);
-    let mut price_source = Vec::with_capacity(n);
-    let mut price_version = Vec::with_capacity(n);
-    let mut user_id = Vec::with_capacity(n);
-    let mut group_id = Vec::with_capacity(n);
-    let mut actual_cost = Vec::with_capacity(n);
-    let mut rate_multiplier = Vec::with_capacity(n);
-    let mut service_tier = Vec::with_capacity(n);
-    let mut upstream_service_tier = Vec::with_capacity(n);
-    let mut speed = Vec::with_capacity(n);
-    let mut long_context = Vec::with_capacity(n);
-    let mut session_id = Vec::with_capacity(n);
-    let mut outbound_session_id = Vec::with_capacity(n);
-    let mut scheduler_session_id = Vec::with_capacity(n);
-    let mut reasoning_effort = Vec::with_capacity(n);
-    let mut actual_reasoning_effort = Vec::with_capacity(n);
-    let mut inbound_device_id = Vec::with_capacity(n);
-    let mut upstream_status = Vec::with_capacity(n);
-    let mut upstream_400_message = Vec::with_capacity(n);
-    let mut intercept = Vec::with_capacity(n);
-    let mut jev_state = Vec::with_capacity(n);
-    let mut vm_owner_user_id = Vec::with_capacity(n);
-    let mut image_model = Vec::with_capacity(n);
-    let mut image_usage = Vec::with_capacity(n);
-    let mut image_input_tokens = Vec::with_capacity(n);
-    let mut image_output_tokens = Vec::with_capacity(n);
-    let mut image_cost = Vec::with_capacity(n);
-    let mut advisor_usage = Vec::with_capacity(n);
-    let mut advisor_cost = Vec::with_capacity(n);
-    let mut upstream_type = Vec::with_capacity(n);
-    let mut error_details = Vec::with_capacity(n);
-
-    for r in rows {
-        let row_id = if r.id.is_empty() {
-            strip_nul(&r.request_id)
-        } else {
-            strip_nul(&r.id)
-        };
-        let req_id = if r.request_id.is_empty() {
-            None
-        } else {
-            Some(strip_nul(&r.request_id))
-        };
-        let ts = if r.created_at.is_empty() {
-            now_iso()
-        } else {
-            strip_nul(&r.created_at)
-        };
-        id.push(row_id);
-        request_id.push(req_id);
-        created_at.push(ts);
-        log_mode.push(strip_nul_opt(&r.log_mode));
-        method.push(strip_nul_opt(&r.method));
-        path.push(strip_nul_opt(&r.path));
-        protocol.push(strip_nul_opt(&r.protocol));
-        model.push(strip_nul_opt(&r.model));
-        stream.push(r.stream);
-        status.push(r.status);
-        duration_ms.push(r.duration_ms);
-        api_key_kind.push(strip_nul_opt(&r.api_key_kind));
-        api_key_id.push(strip_nul_opt(&r.api_key_id));
-        vm_id.push(strip_nul_opt(&r.vm_id));
-        account_id.push(strip_nul_opt(&r.account_id));
-        workspace.push(strip_nul_opt(&r.workspace));
-        input_tokens.push(r.input_tokens);
-        output_tokens.push(r.output_tokens);
-        error_code.push(strip_nul_opt(&r.error_code));
-        error_message.push(strip_nul_opt(&r.error_message));
-        user_agent.push(strip_nul_opt(&r.user_agent));
-        ip_address.push(strip_nul_opt(&r.ip_address));
-        api_key_presented.push(strip_nul_opt(&r.api_key_presented));
-        has_tools.push(r.has_tools);
-        via.push(strip_nul_opt(&r.via));
-        cache_read_tokens.push(r.cache_read_tokens);
-        cache_creation_tokens.push(r.cache_creation_tokens);
-        cache_creation_5m_tokens.push(r.cache_creation_5m_tokens);
-        cache_creation_1h_tokens.push(r.cache_creation_1h_tokens);
-        requested_model.push(strip_nul_opt(&r.requested_model));
-        upstream_model.push(strip_nul_opt(&r.upstream_model));
-        model_mismatch.push(r.model_mismatch);
-        first_token_ms.push(r.first_token_ms);
-        first_byte_ms.push(r.first_byte_ms);
-        generation_ms.push(r.generation_ms);
-        stop_reason.push(strip_nul_opt(&r.stop_reason));
-        attempt_count.push(r.attempt_count);
-        final_state.push(strip_nul_opt(&r.final_state));
-        final_account_id.push(strip_nul_opt(&r.final_account_id));
-        usage_account_id.push(strip_nul_opt(&r.usage_account_id));
-        input_cost.push(r.input_cost);
-        output_cost.push(r.output_cost);
-        cache_read_cost.push(r.cache_read_cost);
-        cache_creation_cost.push(r.cache_creation_cost);
-        web_search_requests.push(r.web_search_requests);
-        web_search_cost.push(r.web_search_cost);
-        total_cost.push(r.total_cost);
-        pricing_model.push(strip_nul_opt(&r.pricing_model));
-        price_source.push(strip_nul_opt(&r.price_source));
-        price_version.push(strip_nul_opt(&r.price_version));
-        user_id.push(strip_nul_opt(&r.user_id));
-        group_id.push(r.group_id);
-        actual_cost.push(r.actual_cost);
-        rate_multiplier.push(r.rate_multiplier);
-        service_tier.push(strip_nul_opt(&r.service_tier));
-        upstream_service_tier.push(strip_nul_opt(&r.upstream_service_tier));
-        speed.push(strip_nul_opt(&r.speed));
-        long_context.push(r.long_context);
-        session_id.push(strip_nul_opt(&r.session_id));
-        outbound_session_id.push(strip_nul_opt(&r.outbound_session_id));
-        scheduler_session_id.push(strip_nul_opt(&r.scheduler_session_id));
-        reasoning_effort.push(strip_nul_opt(&r.reasoning_effort));
-        actual_reasoning_effort.push(strip_nul_opt(&r.actual_reasoning_effort));
-        inbound_device_id.push(strip_nul_opt(&r.inbound_device_id));
-        upstream_status.push(r.upstream_status);
-        upstream_400_message.push(strip_nul_opt(&r.upstream_400_message));
-        intercept.push(strip_nul_opt(&r.intercept));
-        jev_state.push(strip_nul_opt(&r.jev_state));
-        vm_owner_user_id.push(strip_nul_opt(&r.vm_owner_user_id));
-        image_model.push(strip_nul_opt(&r.image_model));
-        image_usage.push(strip_nul_opt(&r.image_usage));
-        image_input_tokens.push(r.image_input_tokens);
-        image_output_tokens.push(r.image_output_tokens);
-        image_cost.push(r.image_cost);
-        advisor_usage.push(strip_nul_opt(&r.advisor_usage));
-        advisor_cost.push(r.advisor_cost);
-        upstream_type.push(strip_nul_opt(&r.upstream_type));
-        error_details.push(strip_nul_opt(&r.error_details));
-    }
-
-    let snapshots: Vec<_> = rows
-        .iter()
-        .map(|r| r.image_billing_snapshot.as_ref())
-        .collect();
-    let params: [&(dyn ToSql + Sync); 79] = [
-        &id,
-        &request_id,
-        &created_at,
-        &log_mode,
-        &method,
-        &path,
-        &protocol,
-        &model,
-        &stream,
-        &status,
-        &duration_ms,
-        &api_key_kind,
-        &api_key_id,
-        &vm_id,
-        &account_id,
-        &workspace,
-        &input_tokens,
-        &output_tokens,
-        &error_code,
-        &error_message,
-        &user_agent,
-        &ip_address,
-        &api_key_presented,
-        &has_tools,
-        &via,
-        &cache_read_tokens,
-        &cache_creation_tokens,
-        &cache_creation_5m_tokens,
-        &cache_creation_1h_tokens,
-        &requested_model,
-        &upstream_model,
-        &model_mismatch,
-        &first_token_ms,
-        &first_byte_ms,
-        &generation_ms,
-        &stop_reason,
-        &attempt_count,
-        &final_state,
-        &final_account_id,
-        &usage_account_id,
-        &input_cost,
-        &output_cost,
-        &cache_read_cost,
-        &cache_creation_cost,
-        &web_search_requests,
-        &web_search_cost,
-        &total_cost,
-        &pricing_model,
-        &price_source,
-        &price_version,
-        &user_id,
-        &group_id,
-        &actual_cost,
-        &rate_multiplier,
-        &service_tier,
-        &upstream_service_tier,
-        &speed,
-        &long_context,
-        &session_id,
-        &outbound_session_id,
-        &scheduler_session_id,
-        &reasoning_effort,
-        &actual_reasoning_effort,
-        &inbound_device_id,
-        &upstream_status,
-        &upstream_400_message,
-        &intercept,
-        &jev_state,
-        &vm_owner_user_id,
-        &image_model,
-        &image_usage,
-        &image_input_tokens,
-        &image_output_tokens,
-        &image_cost,
-        &advisor_usage,
-        &advisor_cost,
-        &upstream_type,
-        &error_details,
-        &snapshots,
-    ];
-    client.execute(&stmt, &params).await
-}
-
-async fn exec_attempts_unnest_pg(
-    client: &deadpool_postgres::Client,
-    rows: &[RequestAttemptRow],
-) -> Result<(), tokio_postgres::Error> {
-    let stmt = client.prepare_cached(attempts_unnest_sql()).await?;
-    let n = rows.len();
-    let mut request_id = Vec::with_capacity(n);
-    let mut attempt_no = Vec::with_capacity(n);
-    let mut vm_id = Vec::with_capacity(n);
-    let mut account_id = Vec::with_capacity(n);
-    let mut model = Vec::with_capacity(n);
-    let mut selection_reason = Vec::with_capacity(n);
-    let mut selection_notes_json = Vec::with_capacity(n);
-    let mut started_at = Vec::with_capacity(n);
-    let mut completed_at = Vec::with_capacity(n);
-    let mut upstream_status = Vec::with_capacity(n);
-    let mut error_scope = Vec::with_capacity(n);
-    let mut action = Vec::with_capacity(n);
-    let mut cooldown_until = Vec::with_capacity(n);
-    let mut downstream_committed = Vec::with_capacity(n);
-    let mut terminal_state = Vec::with_capacity(n);
-    let mut usage_json = Vec::with_capacity(n);
-    let mut wait_ms = Vec::with_capacity(n);
-    let mut ttft_ms = Vec::with_capacity(n);
-    let mut latency_ms = Vec::with_capacity(n);
-    let mut queue_wait_ms = Vec::with_capacity(n);
-    let mut scheduling_ms = Vec::with_capacity(n);
-    let mut error_code = Vec::with_capacity(n);
-    let mut upstream_type = Vec::with_capacity(n);
-    let mut error_details_json = Vec::with_capacity(n);
-    let mut hop_request_id = Vec::with_capacity(n);
-    let mut provider_run_id = Vec::with_capacity(n);
-    let mut provider_turn_id = Vec::with_capacity(n);
-    let mut provider_attempt_id = Vec::with_capacity(n);
-    let mut provider_request_id = Vec::with_capacity(n);
-
-    for r in rows {
-        let start = r
-            .started_at
-            .clone()
-            .or_else(|| r.completed_at.clone())
-            .unwrap_or_else(now_iso);
-        request_id.push(strip_nul(&r.request_id));
-        attempt_no.push(r.attempt_no);
-        vm_id.push(strip_nul_opt(&r.vm_id));
-        account_id.push(strip_nul_opt(&r.account_id));
-        model.push(strip_nul_opt(&r.model));
-        selection_reason.push(strip_nul_opt(&r.selection_reason));
-        selection_notes_json.push(strip_nul_opt(&r.selection_notes_json));
-        started_at.push(strip_nul(&start));
-        completed_at.push(strip_nul_opt(&r.completed_at));
-        upstream_status.push(r.upstream_status);
-        error_scope.push(strip_nul_opt(&r.error_scope));
-        action.push(strip_nul_opt(&r.action));
-        cooldown_until.push(r.cooldown_until);
-        downstream_committed.push(if r.downstream_committed.unwrap_or(0) > 0 {
-            1i32
-        } else {
-            0i32
-        });
-        terminal_state.push(strip_nul_opt(&r.terminal_state));
-        usage_json.push(strip_nul_opt(&r.usage_json));
-        wait_ms.push(r.wait_ms);
-        ttft_ms.push(r.ttft_ms);
-        latency_ms.push(r.latency_ms);
-        queue_wait_ms.push(r.queue_wait_ms);
-        scheduling_ms.push(r.scheduling_ms);
-        error_code.push(strip_nul_opt(&r.error_code));
-        upstream_type.push(strip_nul_opt(&r.upstream_type));
-        error_details_json.push(strip_nul_opt(&r.error_details_json));
-        hop_request_id.push(strip_nul_opt(&r.hop_request_id));
-        provider_run_id.push(strip_nul_opt(&r.provider_run_id));
-        provider_turn_id.push(strip_nul_opt(&r.provider_turn_id));
-        provider_attempt_id.push(r.provider_attempt_id);
-        provider_request_id.push(strip_nul_opt(&r.provider_request_id));
-    }
-
-    let params: [&(dyn ToSql + Sync); 29] = [
-        &request_id,
-        &attempt_no,
-        &vm_id,
-        &account_id,
-        &model,
-        &selection_reason,
-        &selection_notes_json,
-        &started_at,
-        &completed_at,
-        &upstream_status,
-        &error_scope,
-        &action,
-        &cooldown_until,
-        &downstream_committed,
-        &terminal_state,
-        &usage_json,
-        &wait_ms,
-        &ttft_ms,
-        &latency_ms,
-        &queue_wait_ms,
-        &scheduling_ms,
-        &error_code,
-        &upstream_type,
-        &error_details_json,
-        &hop_request_id,
-        &provider_run_id,
-        &provider_turn_id,
-        &provider_attempt_id,
-        &provider_request_id,
-    ];
-    client.execute(&stmt, &params).await?;
-    Ok(())
-}
-
-async fn exec_debug_unnest_pg(
-    client: &deadpool_postgres::Client,
-    rows: &[RequestDebugRow],
-) -> Result<(), tokio_postgres::Error> {
-    let stmt = client.prepare_cached(debug_unnest_sql()).await?;
-    let n = rows.len();
-    let mut request_id = Vec::with_capacity(n);
-    let mut ts = Vec::with_capacity(n);
-    let mut record_json = Vec::with_capacity(n);
-    for r in rows {
-        request_id.push(strip_nul(&r.request_id));
-        ts.push(strip_nul(&r.ts));
-        record_json.push(strip_nul(&r.record_json));
-    }
-    let params: [&(dyn ToSql + Sync); 3] = [&request_id, &ts, &record_json];
-    client.execute(&stmt, &params).await?;
-    Ok(())
-}
-
-async fn exec_tool_continuation_merge_pg(
-    client: &deadpool_postgres::Client,
-    merge: &PendingToolContinuationMerge,
-    max_debug_bytes: usize,
-) -> Result<(), tokio_postgres::Error> {
-    let parent_id = strip_nul(&merge.parent_request_id);
-    let delta_ms = merge.duration_ms.max(0);
-    if delta_ms > 0 {
-        let upd = client
-            .prepare_cached(
-                "UPDATE usage_logs SET duration_ms = COALESCE(duration_ms, 0) + $1::bigint WHERE request_id = $2::text",
-            )
-            .await?;
-        client.execute(&upd, &[&delta_ms, &parent_id]).await?;
-    }
-    let get_dbg = client
-        .prepare_cached("SELECT ts, record_json FROM request_log_debug WHERE request_id = $1::text")
-        .await?;
-    let upsert_dbg = client
-        .prepare_cached(
-            "INSERT INTO request_log_debug (request_id, ts, record_json) VALUES ($1::text, $2::text, $3::text) \
-             ON CONFLICT (request_id) DO UPDATE SET ts = EXCLUDED.ts, record_json = EXCLUDED.record_json",
-        )
-        .await?;
-    if let Some(dbg_row) = client.query_opt(&get_dbg, &[&parent_id]).await? {
-        let existing_ts: String = dbg_row.get(0);
-        let existing_json: String = dbg_row.get(1);
-        if let Some(updated_json) = apply_tool_continuation_to_debug_json(
-            &existing_json,
-            delta_ms,
-            &merge.continuation,
-            max_debug_bytes,
-        ) {
-            let ts = if existing_ts.is_empty() {
-                now_iso()
-            } else {
-                strip_nul(&existing_ts)
-            };
-            client
-                .execute(&upsert_dbg, &[&parent_id, &ts, &strip_nul(&updated_json)])
-                .await?;
-        }
-    } else {
-        let get_usage = client
-            .prepare_cached(
-                "SELECT created_at, duration_ms FROM usage_logs WHERE request_id = $1::text",
-            )
-            .await?;
-        if let Some(parent_row) = client.query_opt(&get_usage, &[&parent_id]).await? {
-            let created_at: Option<String> = parent_row.get(0);
-            let total_dur: Option<i64> = parent_row.get(1);
-            let ts = created_at
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(strip_nul)
-                .or_else(|| {
-                    (!merge.continuation.ts.trim().is_empty())
-                        .then(|| strip_nul(merge.continuation.ts.trim()))
-                })
-                .unwrap_or_else(now_iso);
-            let dur = total_dur.unwrap_or(delta_ms);
-            let compact_json = build_compact_tool_continuation_debug_json(
-                &parent_id,
-                &ts,
-                dur,
-                &merge.continuation,
-                max_debug_bytes,
-            );
-            client
-                .execute(&upsert_dbg, &[&parent_id, &ts, &strip_nul(&compact_json)])
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-struct PgBatchFlushOutcome {
-    usage_ok: usize,
-    attempts_ok: usize,
-    debug_ok: usize,
-    merges_ok: usize,
-    errors: usize,
-    committed: bool,
-    committed_request_ids: Vec<String>,
-    committed_row_ids: Vec<String>,
-}
-
-impl PgBatchFlushOutcome {
-    fn uncommitted(errors: usize) -> Self {
-        Self {
-            usage_ok: 0,
-            attempts_ok: 0,
-            debug_ok: 0,
-            merges_ok: 0,
-            errors: errors.max(1),
-            committed: false,
-            committed_request_ids: Vec::new(),
-            committed_row_ids: Vec::new(),
-        }
-    }
-}
-
-fn push_committed_id(out: &mut Vec<String>, seen: &mut HashSet<String>, raw_id: &str) {
-    let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if seen.insert(trimmed.to_owned()) {
-        out.push(trimmed.to_owned());
-    }
-}
-
-fn record_usage_row_locator(
-    row: &UsageLogRow,
-    req_ids: &mut Vec<String>,
-    req_seen: &mut HashSet<String>,
-    row_ids: &mut Vec<String>,
-    row_seen: &mut HashSet<String>,
-) {
-    let rid = row.request_id.trim();
-    if !rid.is_empty() {
-        push_committed_id(req_ids, req_seen, rid);
-    } else {
-        push_committed_id(row_ids, row_seen, &row.id);
-    }
-}
-
-async fn flush_batch_pg(
-    pool: &deadpool_postgres::Pool,
-    usage_rows: &[UsageLogRow],
-    attempt_rows: &[RequestAttemptRow],
-    debug_rows: &[QueuedDebugRow],
-    merge_items: &[PendingToolContinuationMerge],
-    max_debug_bytes: usize,
-    synchronous_commit: bool,
-) -> PgBatchFlushOutcome {
-    let client = match pool.get().await {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(error = %err, "pg log sink pool acquire failed");
-            return PgBatchFlushOutcome::uncommitted(1);
-        }
-    };
-
-    let mut usage_ok = 0usize;
-    let mut attempts_ok = 0usize;
-    let mut debug_ok = 0usize;
-    let mut merges_ok = 0usize;
-    let mut errors = 0usize;
-    let mut committed_request_ids: Vec<String> = Vec::new();
-    let mut committed_seen: HashSet<String> = HashSet::new();
-    let mut committed_row_ids: Vec<String> = Vec::new();
-    let mut committed_row_seen: HashSet<String> = HashSet::new();
-
-    if let Err(err) = client.batch_execute("BEGIN").await {
-        tracing::warn!(error = %err, "pg log sink BEGIN failed");
-        return PgBatchFlushOutcome::uncommitted(1);
-    }
-    if !synchronous_commit {
-        if let Err(err) = client
-            .batch_execute("SET LOCAL synchronous_commit = off")
-            .await
-        {
-            let _ = client.batch_execute("ROLLBACK").await;
-            tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
-            return PgBatchFlushOutcome::uncommitted(1);
-        }
-    } else if let Err(err) = client
-        .batch_execute("SET LOCAL synchronous_commit = on")
-        .await
-    {
-        let _ = client.batch_execute("ROLLBACK").await;
-        tracing::warn!(error = %err, "pg log sink SET LOCAL failed");
-        return PgBatchFlushOutcome::uncommitted(1);
-    }
-
-    // 1. usage_logs inside SAVEPOINT so poison-row fallback preserves remaining tables.
-    if !usage_rows.is_empty() {
-        if let Err(err) = client.batch_execute("SAVEPOINT sp_usage").await {
-            let _ = client.batch_execute("ROLLBACK").await;
-            tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_usage failed");
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
-        match exec_usage_unnest_pg(&client, usage_rows).await.map(|_| ()) {
-            Ok(()) => {
-                if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_usage").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, "pg log sink RELEASE sp_usage failed");
-                    return PgBatchFlushOutcome::uncommitted(errors + 1);
-                }
-                usage_ok = usage_rows.len();
-                for row in usage_rows {
-                    record_usage_row_locator(
-                        row,
-                        &mut committed_request_ids,
-                        &mut committed_seen,
-                        &mut committed_row_ids,
-                        &mut committed_row_seen,
-                    );
-                }
-            }
-            Err(err) => {
-                errors += 1;
-                if client.is_closed()
-                    || client
-                        .batch_execute("ROLLBACK TO SAVEPOINT sp_usage; RELEASE SAVEPOINT sp_usage")
-                        .await
-                        .is_err()
-                {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, count = usage_rows.len(), "usage_logs batch aborted due to connection/tx failure; requeuing batch");
-                    return PgBatchFlushOutcome::uncommitted(errors);
-                }
-                tracing::warn!(error = %err, count = usage_rows.len(), "usage_logs batch failed, isolating poison rows");
-                for row in usage_rows {
-                    if client
-                        .batch_execute("SAVEPOINT sp_usage_row")
-                        .await
-                        .is_err()
-                    {
-                        let _ = client.batch_execute("ROLLBACK").await;
-                        return PgBatchFlushOutcome::uncommitted(errors + 1);
-                    }
-                    match exec_usage_unnest_pg(&client, std::slice::from_ref(row))
-                        .await
-                        .map(|_| ())
-                    {
-                        Ok(()) => {
-                            if client
-                                .batch_execute("RELEASE SAVEPOINT sp_usage_row")
-                                .await
-                                .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors + 1);
-                            }
-                            usage_ok += 1;
-                            record_usage_row_locator(
-                                row,
-                                &mut committed_request_ids,
-                                &mut committed_seen,
-                                &mut committed_row_ids,
-                                &mut committed_row_seen,
-                            );
-                        }
-                        Err(_) => {
-                            errors += 1;
-                            if client.is_closed()
-                                || client
-                                    .batch_execute("ROLLBACK TO SAVEPOINT sp_usage_row; RELEASE SAVEPOINT sp_usage_row")
-                                    .await
-                                    .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. request_attempts inside SAVEPOINT.
-    if !attempt_rows.is_empty() {
-        if let Err(err) = client.batch_execute("SAVEPOINT sp_attempts").await {
-            let _ = client.batch_execute("ROLLBACK").await;
-            tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_attempts failed");
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
-        match exec_attempts_unnest_pg(&client, attempt_rows).await {
-            Ok(()) => {
-                if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_attempts").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, "pg log sink RELEASE sp_attempts failed");
-                    return PgBatchFlushOutcome::uncommitted(errors + 1);
-                }
-                attempts_ok = attempt_rows.len();
-                for row in attempt_rows {
-                    push_committed_id(
-                        &mut committed_request_ids,
-                        &mut committed_seen,
-                        &row.request_id,
-                    );
-                }
-            }
-            Err(err) => {
-                errors += 1;
-                if client.is_closed()
-                    || client
-                        .batch_execute(
-                            "ROLLBACK TO SAVEPOINT sp_attempts; RELEASE SAVEPOINT sp_attempts",
-                        )
-                        .await
-                        .is_err()
-                {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, count = attempt_rows.len(), "request_attempts batch aborted due to connection/tx failure; requeuing batch");
-                    return PgBatchFlushOutcome::uncommitted(errors);
-                }
-                tracing::warn!(error = %err, count = attempt_rows.len(), "request_attempts batch failed, isolating poison rows");
-                for row in attempt_rows {
-                    if client.batch_execute("SAVEPOINT sp_att_row").await.is_err() {
-                        let _ = client.batch_execute("ROLLBACK").await;
-                        return PgBatchFlushOutcome::uncommitted(errors + 1);
-                    }
-                    match exec_attempts_unnest_pg(&client, std::slice::from_ref(row)).await {
-                        Ok(()) => {
-                            if client
-                                .batch_execute("RELEASE SAVEPOINT sp_att_row")
-                                .await
-                                .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors + 1);
-                            }
-                            attempts_ok += 1;
-                            push_committed_id(
-                                &mut committed_request_ids,
-                                &mut committed_seen,
-                                &row.request_id,
-                            );
-                        }
-                        Err(_) => {
-                            errors += 1;
-                            if client.is_closed()
-                                || client
-                                    .batch_execute("ROLLBACK TO SAVEPOINT sp_att_row; RELEASE SAVEPOINT sp_att_row")
-                                    .await
-                                    .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. request_log_debug strictly isolated inside SAVEPOINT so debug errors never abort usage/attempts.
-    if !debug_rows.is_empty() {
-        let plain_debug: Vec<RequestDebugRow> = debug_rows.iter().map(|d| d.row.clone()).collect();
-        if let Err(err) = client.batch_execute("SAVEPOINT sp_debug").await {
-            let _ = client.batch_execute("ROLLBACK").await;
-            tracing::warn!(error = %err, "pg log sink SAVEPOINT sp_debug failed");
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
-        match exec_debug_unnest_pg(&client, &plain_debug).await {
-            Ok(()) => {
-                if let Err(err) = client.batch_execute("RELEASE SAVEPOINT sp_debug").await {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, "pg log sink RELEASE sp_debug failed");
-                    return PgBatchFlushOutcome::uncommitted(errors + 1);
-                }
-                debug_ok = debug_rows.len();
-                for item in debug_rows {
-                    if item.notify_parent {
-                        push_committed_id(
-                            &mut committed_request_ids,
-                            &mut committed_seen,
-                            &item.row.request_id,
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                errors += 1;
-                if client.is_closed()
-                    || client
-                        .batch_execute("ROLLBACK TO SAVEPOINT sp_debug; RELEASE SAVEPOINT sp_debug")
-                        .await
-                        .is_err()
-                {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch aborted due to connection/tx failure; requeuing batch");
-                    return PgBatchFlushOutcome::uncommitted(errors);
-                }
-                tracing::warn!(error = %err, count = debug_rows.len(), "request_log_debug batch failed, isolating poison rows");
-                for item in debug_rows {
-                    if client.batch_execute("SAVEPOINT sp_dbg_row").await.is_err() {
-                        let _ = client.batch_execute("ROLLBACK").await;
-                        return PgBatchFlushOutcome::uncommitted(errors + 1);
-                    }
-                    match exec_debug_unnest_pg(&client, std::slice::from_ref(&item.row)).await {
-                        Ok(()) => {
-                            if client
-                                .batch_execute("RELEASE SAVEPOINT sp_dbg_row")
-                                .await
-                                .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors + 1);
-                            }
-                            debug_ok += 1;
-                            if item.notify_parent {
-                                push_committed_id(
-                                    &mut committed_request_ids,
-                                    &mut committed_seen,
-                                    &item.row.request_id,
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            errors += 1;
-                            if client.is_closed()
-                                || client
-                                    .batch_execute("ROLLBACK TO SAVEPOINT sp_dbg_row; RELEASE SAVEPOINT sp_dbg_row")
-                                    .await
-                                    .is_err()
-                            {
-                                let _ = client.batch_execute("ROLLBACK").await;
-                                return PgBatchFlushOutcome::uncommitted(errors);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. Gemini tool-continuation merges isolated inside per-item SAVEPOINTs.
-    for merge in merge_items {
-        if client
-            .batch_execute("SAVEPOINT sp_merge_row")
-            .await
-            .is_err()
-        {
-            let _ = client.batch_execute("ROLLBACK").await;
-            return PgBatchFlushOutcome::uncommitted(errors + 1);
-        }
-        match exec_tool_continuation_merge_pg(&client, merge, max_debug_bytes).await {
-            Ok(()) => {
-                if client
-                    .batch_execute("RELEASE SAVEPOINT sp_merge_row")
-                    .await
-                    .is_err()
-                {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    return PgBatchFlushOutcome::uncommitted(errors + 1);
-                }
-                merges_ok += 1;
-                push_committed_id(
-                    &mut committed_request_ids,
-                    &mut committed_seen,
-                    &merge.parent_request_id,
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    parent_request_id = %merge.parent_request_id,
-                    "tool_continuation merge failed"
-                );
-                errors += 1;
-                if client.is_closed()
-                    || client
-                        .batch_execute(
-                            "ROLLBACK TO SAVEPOINT sp_merge_row; RELEASE SAVEPOINT sp_merge_row",
-                        )
-                        .await
-                        .is_err()
-                {
-                    let _ = client.batch_execute("ROLLBACK").await;
-                    return PgBatchFlushOutcome::uncommitted(errors);
-                }
-            }
-        }
-    }
-
-    if let Err(err) = client.batch_execute("COMMIT").await {
-        let _ = client.batch_execute("ROLLBACK").await;
-        tracing::warn!(error = %err, "pg log sink COMMIT failed");
-        return PgBatchFlushOutcome::uncommitted(errors + 1);
-    }
-
-    PgBatchFlushOutcome {
-        usage_ok,
-        attempts_ok,
-        debug_ok,
-        merges_ok,
-        errors,
-        committed: true,
-        committed_request_ids,
-        committed_row_ids,
+        Ok(stats)
     }
 }
 
@@ -3863,6 +3015,200 @@ mod tests {
             request_id: id.to_string(),
             ..UsageLogRow::default()
         }
+    }
+
+    #[tokio::test]
+    async fn usage_fallback_preserves_commit_policy_and_reports_only_committed_rows() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("usage_fallback", 1).await else {
+            return;
+        };
+        let columns = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        pg.pool
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!(
+                "CREATE TABLE usage_logs ({columns}, PRIMARY KEY (id), UNIQUE (request_id),
+                 CHECK (id <> 'bad'), policy TEXT DEFAULT current_setting('synchronous_commit'))"
+            ))
+            .await
+            .unwrap();
+        for (sync, expected) in [(false, "off"), (true, "on")] {
+            let rows = [usage_row("bad"), usage_row(expected)];
+            let result = flush_batch_pg(&pg.pool, &rows, &[], &[], &[], 4096, sync).await;
+            assert!(result.committed);
+            assert_eq!(result.usage_ok, 1);
+            assert_eq!(result.committed_request_ids, [expected]);
+        }
+        let db = pg.pool.get().await.unwrap();
+        let rows = db
+            .query("SELECT id, policy FROM usage_logs", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.get::<_, &str>(0), row.get::<_, &str>(1));
+        }
+        drop(db);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_flush_finishes_once_and_releases_the_pg_transaction() {
+        let Some(pg) = crate::db::test_pg::IsolatedPgSchema::open("log_timeout", 2).await else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let mut admin = pg.pool.get().await.unwrap();
+        let columns = USAGE_LOG_COLUMNS
+            .iter()
+            .map(|(name, ty)| format!("{name} {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        admin
+            .batch_execute(&format!(
+                "CREATE TABLE usage_logs ({columns}, PRIMARY KEY (id), UNIQUE (request_id));
+                 CREATE TABLE request_log_debug (request_id TEXT PRIMARY KEY, ts TEXT, record_json TEXT);
+                 CREATE TABLE reuse_probe (id INT)"
+            ))
+            .await
+            .unwrap();
+        let sink = GatewayLogSink::new(
+            pg.db(),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        // Queue the non-idempotent duration update separately from its parent row.
+        sink.merge_tool_continuation("parent", 7, ToolContinuationRecord::default());
+        for id in ["parent", "second", "third"] {
+            sink.enqueue_usage(usage_row(id));
+        }
+        let lock = admin.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE usage_logs IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let stats = tokio::time::timeout(
+            Duration::from_secs(3),
+            sink.flush_pending(Duration::from_millis(500)),
+        )
+        .await
+        .expect("flush must return while the lock is still held")
+        .unwrap();
+        assert!(stats.timed_out);
+        assert_eq!(stats.unconfirmed, 4);
+        let blocked: bool = lock
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'usage_logs'::regclass AND NOT granted)",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(blocked, "the batch must have reached the locked table");
+        lock.commit().await.unwrap();
+
+        let recovered = sink.flush_pending(Duration::from_secs(5)).await.unwrap();
+        assert!(!recovered.timed_out);
+        assert_eq!(recovered.errors, 0);
+        // The only other pooled connection must now commit an unrelated write on its own.
+        let reused = pg.pool.get().await.unwrap();
+        let pid: i32 = reused
+            .query_one(
+                "INSERT INTO reuse_probe VALUES (1) RETURNING pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let row = admin
+            .query_one(
+                "SELECT count(*), sum(duration_ms)::bigint, (SELECT count(*) FROM reuse_probe),
+                        (SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = $1)
+                 FROM usage_logs",
+                &[&pid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(2), 1, "pooled write left uncommitted");
+        assert!(
+            row.get::<_, bool>(3),
+            "pooled connection still in transaction"
+        );
+        assert_eq!(row.get::<_, i64>(0), 3);
+        assert_eq!(row.get::<_, i64>(1), 7);
+        assert_eq!(sink.stats().flushed_usage, 3);
+        drop(reused);
+
+        // The handed-over sink still accepts writes. SIGTERM must count queued and
+        // in-flight entries even if the process cannot stay up to see their commit.
+        let lock = admin.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE usage_logs IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        for id in ["fourth", "fifth", "sixth"] {
+            sink.enqueue_usage(usage_row(id));
+        }
+        let shutdown = tokio::time::timeout(
+            Duration::from_secs(3),
+            sink.drain(Duration::from_millis(500)),
+        )
+        .await
+        .expect("shutdown must return while the lock is still held")
+        .unwrap();
+        assert!(shutdown.timed_out);
+        assert_eq!(shutdown.unconfirmed, 3);
+        lock.commit().await.unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(5), sink.flush_lock.lock())
+            .await
+            .expect("the original writer must complete after unlock");
+        assert_eq!(sink.stats().flushed_usage, 6);
+        drop(guard);
+        drop(admin);
+        pg.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_dequeued_batch_and_retries_after_requeue() {
+        let StoreDatabase::Postgres(pool) = lazy_test_pg_db();
+        // Block the writer at pool acquisition, after dequeue and before BEGIN.
+        pool.resize(0);
+        let sink = GatewayLogSink::new(
+            StoreDatabase::Postgres(pool.clone()),
+            LogSinkConfig {
+                auto_spawn_worker: false,
+                ..LogSinkConfig::default()
+            },
+        );
+        sink.enqueue_usage(usage_row("req_in_flight"));
+        let mut writer = std::pin::pin!(sink.flush_one_batch());
+        tokio::select! {
+            biased;
+            _ = &mut writer => panic!("writer should be blocked on the pool"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(sink.stats().pending_usage, 0);
+        assert!(sink.flush_lock.try_lock().is_err());
+
+        let mut drain = std::pin::pin!(sink.drain(Duration::from_millis(100)));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("drain returned before the writer: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(sink.flush_pending(Duration::ZERO).await.unwrap().timed_out);
+        pool.close();
+        assert_eq!(writer.await, (0, 0, 0, 1));
+        let stats = drain.await.unwrap();
+        assert!(stats.timed_out);
+        assert_eq!(stats.unconfirmed, 1);
+        assert!(stats.errors >= 2, "expected the writer and retry errors");
+        assert_eq!(sink.stats().pending_usage, 1);
     }
 
     // Blue/green SIGUSR1: the handed-over instance keeps finishing in-flight streams, so a flush
@@ -4818,12 +4164,7 @@ mod tests {
 
     #[tokio::test]
     async fn p2_2_pg_queued_tool_continuation_in_later_debug_batch_notifies_parent_id() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = crate::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

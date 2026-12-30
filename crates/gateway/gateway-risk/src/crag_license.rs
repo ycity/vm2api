@@ -38,8 +38,6 @@ pub const CRAG_DEFAULT_PAYLOAD_KEY_ID: &str =
 
 /// Host fingerprint domain & default mount path matching `src/lib/vm/crag-subscription.mjs`.
 pub const CRAG_HOST_FINGERPRINT_DOMAIN: &str = "crag-host-v1:";
-pub const CRAG_HOST_ID_MOUNT: &str = "/run/crag-host-machine-id";
-
 pub const MAX_CRAG_HOST_ENTITLEMENT_BYTES: usize = 1536 * 1024;
 const MAX_SUBSCRIPTION_TOKEN_BYTES: usize = 8192;
 const MAX_HOST_ROSTER_ENTRIES: usize = 10_000;
@@ -1208,6 +1206,7 @@ impl LocalCragLicenseVerifier {
         }
     }
 
+    #[cfg(test)]
     /// Pin expected issuer public key ID (e.g. `CRAG_DEFAULT_ISSUER_PUBLIC_KEY_ID`)
     /// and optional payload key ID (`CRAG_DEFAULT_PAYLOAD_KEY_ID`). Zero key rotation.
     pub fn with_pinned_identity(
@@ -1223,6 +1222,7 @@ impl LocalCragLicenseVerifier {
         }
     }
 
+    #[cfg(test)]
     /// Use a pre-validated fixed `CragAuthority` (skipping on-disk package tree hashing).
     pub fn with_fixed_authority(authority: CragAuthority) -> Self {
         Self {
@@ -1234,6 +1234,7 @@ impl LocalCragLicenseVerifier {
         }
     }
 
+    #[cfg(test)]
     /// Override host machine-id file path (defaults to `/run/crag-host-machine-id` when checking host subscriptions).
     pub fn with_host_machine_id_file(mut self, path: PathBuf) -> Self {
         self.host_machine_id_file = Some(path);

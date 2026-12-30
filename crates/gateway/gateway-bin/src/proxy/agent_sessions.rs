@@ -2,11 +2,12 @@ use super::agent_sessions_billing::{
     AgentSessionBillingCtx, AgentSessionExtraBilling, agent_stream_initial_first_chunk_ms,
     build_agent_session_body_stream,
 };
+use super::pool_busy_response;
 use super::{
-    GatewayHttpState, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    body_read_error_response, current_time_ms, extract_client_ip, extract_device_id,
-    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
-    resolve_origin_pool_id, resolve_request_id, stamp_dataplane_response,
+    GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
+    authenticate_and_check_quota, body_read_error_response, current_time_ms, extract_client_ip,
+    extract_device_id, is_model_allowed_by_key, localized_error_response,
+    rendered_to_axum_response, resolve_origin_pool_id,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
@@ -24,7 +25,8 @@ use gateway_upstream::{
     AgentSessionStreamEvent, DebugRecordInput, DebugResponseCapture, GatewayError, LeaseGuard,
     api_key_kind_for_log, build_request_debug_row, derive_scoped_kernel_session_id,
     emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
-    resolve_agent_tenant_principal, resolve_request_log, summarize_schedule_error,
+    resolve_agent_tenant_principal, resolve_request_log, sanitize_agent_session_outbound_map,
+    summarize_schedule_error,
 };
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
@@ -35,12 +37,12 @@ use tracing::warn;
 
 pub(super) async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = resolve_request_id(req.headers());
-    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
-    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_agent_sessions_http_inner(state, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::Anthropic).await
 }
 
 async fn handle_agent_sessions_http_inner(
@@ -60,14 +62,16 @@ async fn handle_agent_sessions_http_inner(
     };
 
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "anthropic");
     let body_limit =
         crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
     let (mut parts, body) = req.into_parts();
     let raw_bytes = match axum::body::to_bytes(body, body_limit).await {
         Ok(b) => b,
         Err(e) => {
-            return body_read_error_response(proto, e);
+            return body_read_error_response(proto, e, body_limit);
         }
     };
     let plain_bytes =
@@ -229,6 +233,10 @@ async fn handle_agent_sessions_http_inner(
         .map(str::to_owned);
 
     // Filter eligible CRAG v2 slots (respecting api_key.allowed_vms when set).
+    let overlay = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(&api_key, &dp.engine.config_snapshot().raw));
     let eligible_crag_nodes: Vec<NodeKey> = dp
         .fleet_store
         .list_vms()
@@ -237,7 +245,11 @@ async fn handle_agent_sessions_http_inner(
             let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
                 || vm.crag_kernel_version.is_some()
                 || vm.kernel_socket.is_some();
-            if !is_crag {
+            if !is_crag
+                || overlay
+                    .as_ref()
+                    .is_some_and(|o| !o.nodes.contains(&vm.node_key))
+            {
                 return false;
             }
             if api_key.has_pool_binding() {
@@ -272,6 +284,40 @@ async fn handle_agent_sessions_http_inner(
     };
     let lower_sched_model = sched_model.to_ascii_lowercase();
     let allowed_models = api_key.effective_scheduler_allowed_models(sched_model.as_str());
+    let scope = ApiKeyScope {
+        api_key_id: api_key.id.clone(),
+        pool_binding_mode,
+        default_pool_id,
+        allowed_pool_ids,
+        allowed_models,
+        owner_id: sched_owner_id,
+        strict_tenant_only,
+        allowed_node_keys: eligible_crag_nodes,
+        ..Default::default()
+    };
+    let (origin_pool_id, scope) = if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            parts
+                .headers
+                .get("x-vm2api-pool")
+                .and_then(|v| v.to_str().ok()),
+            Some(ModelFamily::Claude),
+            true,
+        );
+        let (origin, scope) = api_key.resource_scheduler_scope(routes, scope);
+        if origin.is_empty() {
+            return localized_error_response(
+                proto,
+                403,
+                "agent_sessions_forbidden",
+                "No authorized Claude account",
+            );
+        }
+        (origin, scope)
+    } else {
+        (origin_pool_id, scope)
+    };
     let parent_session_id = body_json
         .get("parent_session_id")
         .and_then(|v| v.as_str())
@@ -306,16 +352,40 @@ async fn handle_agent_sessions_http_inner(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut body_json = body_json;
+    let redaction =
+        match crate::native_redaction::NativeRedaction::prepare_agent(&routing.raw, &mut body_json)
+        {
+            Ok(redaction) => redaction,
+            Err(()) => {
+                return localized_error_response(
+                    proto,
+                    503,
+                    "redaction_failed_closed",
+                    "Agent Session redaction failed",
+                );
+            }
+        };
     let mut outbound_body = body_json.clone();
-    if let (Some(scoped_parent), Some(obj)) =
-        (parent_session_id.as_ref(), outbound_body.as_object_mut())
-    {
-        obj.insert(
-            "parent_session_id".to_owned(),
-            serde_json::Value::String(scoped_parent.to_string()),
-        );
+    if let Some(obj) = outbound_body.as_object_mut() {
+        sanitize_agent_session_outbound_map(obj);
+        if let Some(scoped_parent) = parent_session_id.as_ref() {
+            obj.insert(
+                "parent_session_id".to_owned(),
+                serde_json::Value::String(scoped_parent.to_string()),
+            );
+        }
     }
 
+    let deadline = tokio::time::Instant::from_std(started_at)
+        + std::time::Duration::from_millis(eff_failover_cfg.total_retry_deadline_ms.max(1));
+    let dp = match dp
+        .for_billable_dispatch(&api_key, &req_id, proto, deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => return resp,
+    };
     let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
@@ -340,18 +410,15 @@ async fn handle_agent_sessions_http_inner(
         0 => ErrorClass::Transport,
         _ => ErrorClass::Server5xx,
     };
-    let agent_capacity_503 = |retry_sec: Option<u64>| {
-        let sec = retry_sec.unwrap_or(5).max(1);
-        let mut resp = localized_error_response(
+    let agent_busy =
+        |retry_sec: Option<u64>| pool_busy_response(proto, retry_sec.unwrap_or(5).clamp(1, 60));
+    let agent_pool_unavailable_503 = || {
+        localized_error_response(
             proto,
             503,
-            "pool_capacity_exhausted",
-            "All candidate upstream capacity is currently saturated; please retry shortly.",
-        );
-        if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, hv);
-        }
-        resp
+            "pool_unavailable",
+            "Upstream account pool is temporarily unavailable; please retry shortly.",
+        )
     };
     let record_failed_agent_node =
         |node_key: &NodeKey,
@@ -379,22 +446,13 @@ async fn handle_agent_sessions_http_inner(
             min_config_version: 0,
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
-            api_key_scope: ApiKeyScope {
-                image_model_ids: None,
-                api_key_id: api_key.id.clone(),
-                pool_binding_mode,
-                default_pool_id: default_pool_id.clone(),
-                allowed_pool_ids: allowed_pool_ids.clone(),
-                allowed_models: allowed_models.clone(),
-                owner_id: sched_owner_id.clone(),
-                strict_tenant_only,
-                allowed_node_keys: eligible_crag_nodes.clone(),
-            },
+            api_key_scope: scope.clone(),
             model: sched_model.clone(),
             model_family: ModelFamily::Claude,
             protocol: CompactString::const_new("anthropic.agent_sessions"),
             machine_id: extract_device_id(&parts.headers, None),
             session_id: CompactString::from(kernel_session_id.as_str()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("agent_sessions")),
             parent_session_id: parent_session_id.clone(),
@@ -444,15 +502,13 @@ async fn handle_agent_sessions_http_inner(
                         ErrorClass::RateLimit429
                             | ErrorClass::QuotaExhausted
                             | ErrorClass::Overloaded529
-                    ) || matches!(fail_report.http_status, 429 | 529)
+                    ) || matches!(fail_report.http_status, 401 | 429 | 529)
                         || matches!(
                             sched_err,
                             scheduler_proto::ScheduleError::PoolQueueFull { .. }
                         );
                     if is_cap {
-                        return agent_capacity_503(
-                            retry_after_opt.or_else(|| sched_err.retry_after_sec()),
-                        );
+                        return agent_busy(retry_after_opt.or_else(|| sched_err.retry_after_sec()));
                     }
                     let term_status = if fail_report.http_status >= 400 {
                         fail_report.http_status
@@ -550,16 +606,22 @@ async fn handle_agent_sessions_http_inner(
                             ..UsageLogRow::default()
                         };
                         if log_cfg.is_debug() {
-                            let rendered = write_error_as(
-                                proto,
-                                &CanonicalStreamError {
+                            let client_error = if gateway_upstream::schedule_busy_retry_after(
+                                &sched_err,
+                            )
+                            .is_some()
+                            {
+                                gateway_upstream::pool_busy_canonical()
+                            } else {
+                                CanonicalStreamError {
                                     code: CompactString::from(code_str),
                                     message: sched_err.to_string(),
                                     status,
                                     retryable: matches!(status, 429 | 502 | 503 | 504),
                                     is_context_length_exceeded: false,
-                                },
-                            );
+                                }
+                            };
+                            let rendered = write_error_as(proto, &client_error);
                             let resp_cap = DebugResponseCapture::from_bytes(
                                 rendered.status.as_u16(),
                                 &rendered.headers,
@@ -584,12 +646,12 @@ async fn handle_agent_sessions_http_inner(
                         dp.log_sink.enqueue_usage(row);
                     }
 
+                    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err) {
+                        return agent_busy(Some(sec));
+                    }
                     let mut resp =
                         localized_error_response(proto, status, code_str, sched_err.to_string());
-                    let retry_after = sched_err
-                        .retry_after_sec()
-                        .or_else(|| is_queue_full.then_some(1));
-                    if let Some(sec) = retry_after {
+                    if let Some(sec) = sched_err.retry_after_sec() {
                         if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
                             resp.headers_mut().insert(header::RETRY_AFTER, val);
                         }
@@ -788,13 +850,31 @@ async fn handle_agent_sessions_http_inner(
                             Some(ttft_ms),
                         );
                     }
+                    if non_stream.status == 401 {
+                        tracing::warn!(
+                            request_id = %req_id,
+                            upstream_status = 401,
+                            "desensitizing exhausted upstream 401 to 503 pool_unavailable on agent session non-stream route"
+                        );
+                        billing_ctx
+                            .record_outcome(
+                                503,
+                                non_stream.terminal_usage.as_ref(),
+                                None,
+                                Some("pool_unavailable"),
+                                Some("Upstream account pool is temporarily unavailable; please retry shortly."),
+                                None,
+                            )
+                            .await;
+                        return agent_pool_unavailable_503();
+                    }
                     if non_stream.pre_execution_rejection
                         && non_stream.terminal_usage.is_none()
                         && matches!(non_stream.status, 429 | 529)
                     {
                         billing_ctx
                             .record_outcome(
-                                503,
+                                429,
                                 non_stream.terminal_usage.as_ref(),
                                 None,
                                 Some("pool_capacity_exhausted"),
@@ -802,7 +882,7 @@ async fn handle_agent_sessions_http_inner(
                                 None,
                             )
                             .await;
-                        return agent_capacity_503(retry_after);
+                        return agent_busy(retry_after);
                     }
                 } else {
                     let total_tok = non_stream.terminal_usage.as_ref().map(|u| {
@@ -835,6 +915,13 @@ async fn handle_agent_sessions_http_inner(
                     )
                     .await;
 
+                let body_bytes = if !is_err && redaction.has_redactions() {
+                    let mut response = non_stream.body;
+                    redaction.restore(&mut response);
+                    serde_json::to_vec(&response).unwrap_or(body_bytes)
+                } else {
+                    body_bytes
+                };
                 let mut builder = Response::builder()
                     .status(non_stream.status)
                     .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -918,10 +1005,28 @@ async fn handle_agent_sessions_http_inner(
                             None,
                         );
                     }
-                    if matches!(*err_status, 429 | 529) {
+                    if *err_status == 401 {
+                        tracing::warn!(
+                            request_id = %req_id,
+                            upstream_status = 401,
+                            "desensitizing exhausted upstream 401 stream event to 503 pool_unavailable on agent session route"
+                        );
                         billing_ctx
                             .record_outcome(
                                 503,
+                                None,
+                                None,
+                                Some("pool_unavailable"),
+                                Some(message.as_str()),
+                                None,
+                            )
+                            .await;
+                        return agent_pool_unavailable_503();
+                    }
+                    if matches!(*err_status, 429 | 529) {
+                        billing_ctx
+                            .record_outcome(
+                                429,
                                 None,
                                 None,
                                 Some("pool_capacity_exhausted"),
@@ -929,7 +1034,7 @@ async fn handle_agent_sessions_http_inner(
                                 None,
                             )
                             .await;
-                        return agent_capacity_503(None);
+                        return agent_busy(None);
                     }
                     let canonical = CanonicalStreamError {
                         code: code.clone(),
@@ -959,6 +1064,41 @@ async fn handle_agent_sessions_http_inner(
                         .await;
                     return rendered_to_axum_response(rendered);
                 }
+                if status == 401 {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: status,
+                                error_class: agent_error_class_for_status(status),
+                                error_signature: Some("agent_session_error".to_owned()),
+                                error_message: None,
+                                retry_after_sec: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                                exit_id: vm_exit_id.clone(),
+                                ..Default::default()
+                            },
+                            None,
+                        );
+                    }
+                    tracing::warn!(
+                        request_id = %req_id,
+                        upstream_status = 401,
+                        "desensitizing exhausted upstream 401 to 503 pool_unavailable on agent session stream route"
+                    );
+                    billing_ctx
+                        .record_outcome(
+                            503,
+                            None,
+                            None,
+                            Some("pool_unavailable"),
+                            Some("Upstream account pool is temporarily unavailable; please retry shortly."),
+                            None,
+                        )
+                        .await;
+                    return agent_pool_unavailable_503();
+                }
                 if matches!(status, 429 | 529) {
                     let retry_after = stream_resp
                         .headers
@@ -985,7 +1125,7 @@ async fn handle_agent_sessions_http_inner(
                     }
                     billing_ctx
                         .record_outcome(
-                            503,
+                            429,
                             None,
                             None,
                             Some("pool_capacity_exhausted"),
@@ -993,7 +1133,7 @@ async fn handle_agent_sessions_http_inner(
                             None,
                         )
                         .await;
-                    return agent_capacity_503(retry_after);
+                    return agent_busy(retry_after);
                 }
 
                 let guard = active_lease.take().expect("agent lease present");
@@ -1047,7 +1187,7 @@ async fn handle_agent_sessions_http_inner(
                     builder = builder.header("x-claude-code-session-id", hv);
                 }
                 return builder
-                    .body(stream_body)
+                    .body(redaction.stream(stream_body))
                     .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
             Err(dispatch_err) => {
@@ -1199,5 +1339,5 @@ async fn handle_agent_sessions_http_inner(
         }
     }
 
-    agent_capacity_503(None)
+    agent_busy(None)
 }

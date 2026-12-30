@@ -13,6 +13,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import {
   formatBucketTick,
@@ -73,12 +74,17 @@ export default function StatisticsAreaChart({
   seriesLabel,
   formatMetric,
 }: StatisticsAreaChartProps) {
+  const isMobile = useIsMobile()
+  const tick = {
+    fontSize: isMobile ? 12 : 10,
+    fill: 'var(--muted-foreground)',
+  }
   return (
     <div role='img' aria-label={ariaLabel}>
       <ResponsiveContainer width='100%' height={chartHeight}>
         <AreaChart
           data={rows}
-          margin={{ left: 8, right: 8, top: 8, bottom: 0 }}
+          margin={{ left: isMobile ? 0 : 8, right: 8, top: 8, bottom: 0 }}
         >
           <defs>
             {series.map((s, index) => (
@@ -117,16 +123,16 @@ export default function StatisticsAreaChart({
             tickFormatter={(value: string) =>
               formatBucketTick(value, resolution, tz)
             }
-            tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+            tick={tick}
           />
           <YAxis
             tickLine={false}
             axisLine={false}
             tickMargin={8}
-            width={56}
+            width={metric === 'actualCost' ? 'auto' : 56}
             domain={[0, 'dataMax']}
             tickFormatter={(value: number) => formatMetric(metric, value)}
-            tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
+            tick={tick}
           />
           <Tooltip
             cursor={{

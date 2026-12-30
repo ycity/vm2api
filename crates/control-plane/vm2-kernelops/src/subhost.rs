@@ -362,6 +362,9 @@ impl SubscriptionHost for SlotSubscriptionHost {
     fn is_subscription_slot(&self, vm: &Value) -> bool {
         !Self::is_codex(vm) && self.dataplane(vm) == Some("crag")
     }
+    fn is_cli_node_slot(&self, vm: &Value) -> bool {
+        !Self::is_codex(vm) && self.dataplane(vm) == Some("wrap")
+    }
     fn has_slot_enabled_probe(&self) -> bool {
         true
     }
@@ -406,6 +409,17 @@ impl SubscriptionHost for SlotSubscriptionHost {
     }
     fn hold_publications(&self) -> Box<dyn FnOnce() + Send> {
         self.kvm.hold()
+    }
+    fn forget_kvm_publications(&self) {
+        self.kvm.forget_publications();
+    }
+    fn running_since<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Option<i64>> {
+        Box::pin(async move {
+            match &self.inventory {
+                Some(inv) => inv.running_since(vm).await,
+                None => None,
+            }
+        })
     }
     fn vm_lock_busy(&self, vm_id: &str) -> bool {
         self.registry.lock_busy(vm_id)

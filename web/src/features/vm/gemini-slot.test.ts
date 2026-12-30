@@ -1,14 +1,15 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import {
   buildProxyMap,
-  geminiCapacity,
   geminiQuotaWindows,
   geminiSlot,
   geminiSlotExpiryEpoch,
   hasGeminiPendingExpiry,
 } from './gemini-slot'
-import { geminiSampleTime, geminiSharedWindows } from './vm-stats-model'
 
 const now = '2026-11-29T12:00:00Z'
 const future = '2026-11-30T12:00:00Z'
@@ -17,6 +18,10 @@ const past = '2026-11-29T11:59:00Z'
 function environment(): GeminiEnvironment {
   return {
     id: 'gemini-quota',
+    availability_state: 'available',
+    account_health: { status: 'available' },
+    schedulable: true,
+    schedule_state: 'on',
     name: 'Gemini',
     proxy_id: 'proxy-01',
     auth_state: 'authorized',
@@ -56,45 +61,6 @@ function environment(): GeminiEnvironment {
 describe('Gemini quota window freshness', () => {
   beforeEach(() => vi.useFakeTimers({ now: new Date(now) }))
   afterEach(() => vi.useRealTimers())
-
-  it('uses quota timestamps and keeps model-only, stale and missing shared periods distinct', () => {
-    const env = environment()
-    const account = env.account!
-    account.usage_probed_at = past
-    account.data_at = future
-    expect(geminiSampleTime(env)).toBe(Date.parse(past))
-    account.usage_probed_at = null
-    expect(geminiSampleTime(env)).toBe(Date.parse(now))
-    account.quotas = [
-      { model: env.models[0], remaining_fraction: 0.6, reset_at: future },
-    ]
-    const read = (stale = false) => geminiSharedWindows(env, Date.now(), stale)
-    expect(read().map(({ pct, reset }) => [pct, reset])).toEqual([
-      [null, null],
-      [null, null],
-    ])
-    account.quota_groups = [
-      {
-        name: 'Gemini',
-        windows: [
-          {
-            id: 'gemini-5h',
-            period: '5h',
-            remaining_fraction: 0.75,
-            reset_at: future,
-          },
-        ],
-      },
-    ]
-    expect(read()).toMatchObject([
-      { pct: 25, reset: future },
-      { pct: null, reset: null },
-    ])
-    expect(read(true)).toMatchObject([
-      { pct: null, reset: null, note: expect.stringContaining('待刷新') },
-      { pct: null, reset: null },
-    ])
-  })
 
   it.each([past, now])(
     'discards reset windows at or before now: %s',
@@ -343,6 +309,28 @@ describe('Gemini quota window freshness', () => {
     })
   })
 
+  it('hides stale model percentages in quick view even before reset', () => {
+    const env = environment()
+    env.quota_status!.state = 'available'
+    env.account!.quotas = [
+      { model: env.models[0], remaining_fraction: 0.35, reset_at: future },
+    ]
+    const render = () =>
+      renderToStaticMarkup(
+        createElement(GeminiRowDetailQuota, {
+          vm: geminiSlot(env),
+          now: Date.now(),
+        })
+      )
+    expect(render()).toContain('35%')
+
+    env.quota_status!.snapshot_state = 'stale'
+    const stale = render()
+    expect(stale).not.toContain('35%')
+    expect(stale).not.toContain('role="meter"')
+    expect(stale).toContain('额度快照已过期，待刷新')
+  })
+
   it('retains last valid non-expired readings for a stale snapshot', () => {
     const env = environment()
     env.quota_status!.snapshot_state = 'stale'
@@ -483,9 +471,11 @@ describe('Gemini quota window freshness', () => {
     })
     expect(weightedExhausted.weight).toBe(25)
     expect(weightedExhausted.availability_state).toBe('available')
-    expect(weightedExhausted.restricted).toBe(true)
+    expect(weightedExhausted.restricted).toBe(false)
     expect(weightedExhausted.schedule_state).toBe('on')
-    expect(weightedExhausted.restrict_reasons).toContain('quota_gate_reached')
+    expect(weightedExhausted.restrict_reasons).not.toContain(
+      'quota_gate_reached'
+    )
   })
 
   it('preserves protobuf zero-epoch reset_at as open window and keeps G-04 Gemini weekly isolated from depleted 3p-weekly', () => {
@@ -585,10 +575,6 @@ describe('Gemini quota window freshness', () => {
     expect(oauthSlot.seats_used).toBe(1)
     expect(oauthSlot.seats_max).toBe(20)
     expect(oauthSlot.inflight).toBe(1)
-    expect(geminiCapacity(oauthSlot)).toBe('1 / 20')
-    delete oauthEnv.max_concurrency
-    delete oauthEnv.effective_max_concurrency
-    expect(geminiCapacity(geminiSlot(oauthEnv))).toBe('1 / —')
 
     const apiKeyEnv = environment()
     apiKeyEnv.auth_method = 'api_key'
@@ -690,13 +676,13 @@ describe('Gemini quota window freshness', () => {
       geminiSlot(env, undefined, undefined, baseNow).restriction_until
     ).toBe(baseNow + 60_000)
 
-    // After restriction.until passes: epoch changes and restriction clears
+    // A deadline triggers a retest, only its result can clear a restriction.
     const afterRestriction = baseNow + 60_001
     const e2 = geminiSlotExpiryEpoch(env, afterRestriction)
     expect(e2).not.toBe(e0)
     expect(
       geminiSlot(env, undefined, undefined, afterRestriction).restriction_until
-    ).toBeUndefined()
+    ).toBe(baseNow + 60_000)
 
     // After quota reset_at passes: epoch changes again and expired window is cleared
     const afterReset = Date.parse('2030-01-01T00:05:01Z')

@@ -26,15 +26,17 @@ pub use auto_mode_classifier::{
 };
 pub use clone_classifier::{
     blocked_client_for, detect_clone_harness, text_matches_clone_signature,
+    text_matches_third_party_agent_system_header,
 };
 pub use system_classifier::{
     has_foreign_official_system, is_cli_naming_block, is_foreign_official_system_block,
-    is_official_environment_block, is_official_title_block,
+    is_hook_evaluator_block, is_official_environment_block, is_official_title_block,
 };
 
 use clone_classifier::detect_clone_harness_map;
 use system_classifier::{
     has_substantial_official_harness, is_anchored_official_prefix, is_direct_title_system_blocks,
+    is_hook_evaluator_system_blocks,
 };
 
 pub const FINGERPRINT_SALT: &str = "59cf53e54c78";
@@ -198,6 +200,10 @@ static DESKTOP_PROBE_MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^claude-(?:haiku|sonnet|opus)-[a-z0-9.-]+$").unwrap());
 static WEB_SEARCH_VERSIONED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^web_search_\d+$").unwrap());
+// Later WebFetch chunks prepend their position to the page marker (#5270).
+static WEB_FETCH_CHUNK_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^The content below is one part of a longer page: it starts [0-9]+ characters into the page's [0-9]+\.\n\nWeb page content:\n---\n").unwrap()
+});
 
 const CCH_VERIFY_CACHE_MAX: usize = 512;
 
@@ -540,7 +546,7 @@ fn extract_system_block_texts(system: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn is_non_zero_uuid(s: &str) -> bool {
+pub fn is_non_zero_uuid(s: &str) -> bool {
     UUID_ANY_LOWER_RE.is_match(s) && s != ALL_ZERO_UUID
 }
 
@@ -821,10 +827,6 @@ pub fn has_verified_desktop_headers_map(h: &BTreeMap<String, String>) -> bool {
         return false;
     }
     SEMVER_RE.is_match(header_str(h, "anthropic-client-version"))
-}
-
-pub fn has_verified_desktop_headers(headers: &HeaderMap) -> bool {
-    has_verified_desktop_headers_map(&normalize_headers(headers))
 }
 
 struct DirectHeaderCheck {
@@ -2296,7 +2298,8 @@ fn is_side_query_body(
         _ => return false,
     };
     if tools.is_empty() {
-        return text.starts_with("\nWeb page content:\n---\n");
+        return text.starts_with("\nWeb page content:\n---\n")
+            || WEB_FETCH_CHUNK_PREFIX.is_match(text);
     }
     tools.len() == 1
         && WEB_SEARCH_VERSIONED_RE
@@ -2351,12 +2354,9 @@ pub fn verify_official_claude_code_detailed(
     let count_tokens = opts.count_tokens;
     let detect_proxied = match opts.detect_proxied_official_cc {
         Some(v) => v,
-        None => opts.routing.is_some_and(|r| {
-            r.get("compatibility")
-                .and_then(|c| c.get("detect_proxied_official_cc"))
-                .and_then(Value::as_bool)
-                != Some(false)
-        }),
+        None => opts
+            .routing
+            .is_some_and(detect_proxied_official_cc_from_routing),
     };
 
     let blocks = extract_system_block_texts(body.get("system"));
@@ -2478,6 +2478,8 @@ pub fn verify_official_claude_code_detailed(
         && blocks.len() == 3
         && is_anchored_official_prefix(&blocks[1], false, false)
         && is_cli_naming_block(&blocks[2]);
+    let is_hook_evaluator =
+        zero_tools && billing.present && is_hook_evaluator_system_blocks(&blocks, 1);
 
     // --- Direct CC Path ---
     if ua_starts_with_claude_cli {
@@ -2563,6 +2565,7 @@ pub fn verify_official_claude_code_detailed(
             && is_anchored_official_prefix(anchor_block, true, zero_tools);
 
         if is_cli_naming
+            || is_hook_evaluator
             || (!header_check.has_code_beta
                 && (is_explicit_aux_class || (zero_tools && is_child_or_title_only)))
         {
@@ -2678,6 +2681,7 @@ pub fn verify_official_claude_code_detailed(
         .contains(&proxied_request_class.as_str())
         && is_anchored_official_prefix(proxied_anchor_block, true, zero_tools);
     let is_proxied_aux = is_cli_naming
+        || is_hook_evaluator
         || is_security_monitor
         || is_side_query_body(body, &billing, &blocks, Some(ua))
         || is_proxied_explicit_aux
@@ -2883,6 +2887,10 @@ pub fn verify_official_claude_code_detailed(
 
 // --- Routing switches & Dual-gate checks ---
 
+pub fn detect_proxied_official_cc_from_routing(routing: &Value) -> bool {
+    routing["compatibility"]["detect_proxied_official_cc"] != false
+}
+
 pub fn claude_code_only_from_routing(routing: &Value) -> bool {
     routing
         .get("compatibility")
@@ -3037,6 +3045,7 @@ pub fn is_official_auxiliary_request(
         .iter()
         .any(|p| anchor_trimmed.starts_with(p))
         || is_direct_title_system_blocks(&blocks, anchor_idx)
+        || is_hook_evaluator_system_blocks(&blocks, anchor_idx)
 }
 
 /// Clean `#3057` fixed-official mode predicate (without the 3 Node pitfalls):

@@ -24,8 +24,7 @@ use crate::identity::custom_spec::{
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{VmKind, is_crag_debian13_kernel, normalize_vm_kind, stamp_vm_kind};
 use crate::machine_spec::{
-    DEFAULT_COMPUTER_OS, MachineRandom, computer_os_of_family, normalize_computer_os,
-    normalize_vm_config, resolve_machine_spec,
+    MachineRandom, normalize_computer_os, normalize_vm_config, resolve_machine_spec,
 };
 use crate::naming::{is_local_egress_id, is_local_egress_proxy, normalize_os_kernel, os_spec};
 use crate::owner::{next_numeric_index, pad_vm};
@@ -252,7 +251,7 @@ pub fn kernel_for_index(i: u64) -> &'static str {
     pool[n]
 }
 
-const INVALID_COMPUTER_OS: &str = "computer_os 必须是 macos、linux、windows 或 auto";
+const INVALID_COMPUTER_OS: &str = "computer_os 仅支持 linux";
 const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
 
 fn spec_error(e: SpecError) -> StepError {
@@ -310,24 +309,6 @@ impl Drop for PinGuard {
     }
 }
 
-/// The concrete system of an `auto` slot: the 3-OS draw of its account-less
-/// machine profile (`fallbackSeed = id`), so the computer and the profile agree.
-pub fn auto_computer_os(id: &str) -> &'static str {
-    let profile = crate::machine_profile::derive_slot_machine_profile(
-        &crate::machine_profile::ProfileInput {
-            fallback_seed: id.to_string(),
-            three_os: true,
-            ..Default::default()
-        },
-    );
-    computer_os_of_family(
-        profile
-            .get("os_family")
-            .and_then(JsValue::as_str)
-            .unwrap_or("linux"),
-    )
-}
-
 /// `SLOT_LOCALES`.
 pub const SLOT_LOCALES: [&str; 4] = ["en_US.UTF-8", "zh_CN.UTF-8", "ja_JP.UTF-8", "C.UTF-8"];
 
@@ -346,7 +327,7 @@ fn openai_quota_defaults(routing: &JsValue) -> (f64, f64, f64) {
         _ => def,
     };
     (
-        clamp_int("max_concurrency", 2.0, 1.0, 256.0),
+        vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(routing))["openai_plus"]["max_concurrency"].as_f64().expect("validated concurrency"),
         clamp_int("max_rpm", 0.0, 0.0, 1e6),
         clamp_int("max_sessions", 0.0, 0.0, 256.0),
     )
@@ -502,19 +483,21 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
-        // `computer_os` (`macos` / `linux` / `windows` / `auto`): the system the slot's
-        // computer is built as. Claude slots only; Codex slots keep the Linux computer.
-        let computer_os_choice = match body.get("computer_os") {
-            None | Some(JsValue::Null) => None,
-            Some(JsValue::String(s)) if js_trim(s).is_empty() => None,
-            Some(JsValue::String(s)) => Some(
-                normalize_computer_os(Some(s))
-                    .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?,
-            ),
-            Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
-        };
+        // `computer_os`: 3-OS emulation is retired; only `linux` (or omitted) is accepted
+        // on Claude slots (Codex slots ignore `computer_os`).
+        if !codex_create {
+            match body.get("computer_os") {
+                None | Some(JsValue::Null) => {}
+                Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
+                Some(JsValue::String(s)) => {
+                    normalize_computer_os(Some(s))
+                        .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?;
+                }
+                Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
+            }
+        }
         // `computer_source`: builtin (default, unchanged behaviour) or a user spec / database the
-        // caller may see. Resolved before the system so a spec's own `os` decides it.
+        // caller may see.
         let source_req = parse_source_request(body)?;
         let custom = source_req.source != ComputerSource::Builtin;
         let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
@@ -536,36 +519,21 @@ impl BodyFactory<'_> {
             let doc = store.resolve(&source_req).map_err(spec_error)?;
             source_doc = Some((store, doc));
         }
-        let spec_os: Option<&'static str> = source_doc
-            .as_ref()
-            .filter(|_| source_req.source == ComputerSource::CustomSpec)
-            .and_then(|(_, d)| {
+        if source_req.source == ComputerSource::CustomSpec {
+            let spec_os = source_doc.as_ref().and_then(|(_, d)| {
                 normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
             });
-        if let (Some(chosen), Some(spec)) = (computer_os_choice, spec_os) {
-            if chosen != "auto" && chosen != spec {
+            if spec_os != Some("linux") {
                 return Err(bad(
                     400,
-                    "computer_os_mismatch",
-                    "模拟计算机系统与所选自定义规格的系统不一致",
+                    "invalid_computer_os",
+                    "仅支持 Linux 自定义规格，已停止支持 macOS / Windows 模拟计算机",
                 ));
             }
         }
-        let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
-            if let Some(os) = spec_os {
-                return (os, os);
-            }
-            let mode = computer_os_choice
-                .or_else(|| normalize_computer_os(Some(&vm_cfg.default_computer_os)))
-                .unwrap_or(DEFAULT_COMPUTER_OS);
-            let target = if mode == "auto" {
-                auto_computer_os(id)
-            } else {
-                mode
-            };
-            (mode, target)
-        });
-        // `user_db` needs templates for the system; `merged_prefer_user` falls back to the
+        let computer_os: Option<(&'static str, &'static str)> =
+            (!codex_create).then_some(("linux", "linux"));
+        // `user_db` needs templates for Linux; `merged_prefer_user` falls back to the
         // bundled pool and records that (`computer_spec_snapshot.entries = 0`).
         if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
             if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
@@ -965,19 +933,7 @@ impl BodyFactory<'_> {
         vm.set("policy", policy);
         vm.set("claude", JsObject::new());
         if !codex_create {
-            let explicit_3os = body
-                .get("machine_profile_mode")
-                .and_then(JsValue::as_str)
-                .is_some_and(|m| js_trim(m).eq_ignore_ascii_case("3os"))
-                || body.get("enable_3os") == Some(&JsValue::Bool(true))
-                || body.get("enable3Os") == Some(&JsValue::Bool(true))
-                || body.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
-            if explicit_3os {
-                vm.set("machine_profile_opt_in", true);
-                vm.set("machine_profile_mode", "3os");
-            } else {
-                vm.set("machine_profile_mode", "linux");
-            }
+            vm.set("machine_profile_mode", "linux");
         }
         if let Some(ref g) = generated {
             vm.set(
@@ -988,6 +944,7 @@ impl BodyFactory<'_> {
         vm.set("stats", JsObject::new());
         vm.set("created_at", now_iso.as_str());
         vm.set("updated_at", now_iso.as_str());
+        vm.set("slot_generation", super::remove::fresh_slot_generation());
         vm.set("schedulable", false);
         vm.set("schedule_disabled_reason", "no_credential");
         let mut u = JsObject::new();
@@ -1118,13 +1075,12 @@ impl BodyFactory<'_> {
                 p.set("sessionsOverride", sess_override);
             }
         } else {
-            let conc_default = crate::engine::js_number(
-                self.routing
-                    .get("concurrency")
-                    .and_then(|c| c.get("default_max_per_account"))
-                    .filter(|v| !v.is_null())
-                    .or(Some(&JsValue::Number(2.0))),
-            );
+            let conc_default = vm2_core::routing::capacity::table(&crate::json_bridge::to_serde(
+                &self.routing,
+            ))["anthropic_pro"]["max_concurrency"]
+                .as_f64()
+                .expect("validated concurrency");
+            let has_conc = has_conc && !matches!(raw_conc, Some(JsValue::Null));
             let rpm_default = crate::engine::js_number(
                 self.routing
                     .get("concurrency")
@@ -1713,18 +1669,25 @@ impl SlotLifecycle {
                 .await;
             start_error = Some(msg);
         }
+        let mut active_pointer_error: Option<String> = None;
         if start_error.is_none() && spec.activate {
             // `setActiveVm` (vms/active.json, mirrored to settings.active_vm) + the panel's reload.
+            // P1-5 (N1) + P2-2 (N3): Serialize through the shared `active.json` pointer lock and
+            // record any activation failure SEPARATELY from `start_error` so the requested slot
+            // boot is NEVER skipped and saved `status` accurately reflects boot outcome!
             let mut a = JsObject::new();
             a.set("active_vm", id);
             a.set("updated_at", self.iso_now());
             let file =
                 crate::jscompat_local::path::join(&[&self.deps.store.vms_dir(), "active.json"]);
-            let _ = self
-                .deps
-                .store
-                .atomic_write_json(&file, &JsValue::Object(a), None);
-            self.deps.panel.activate(id);
+            if let Err(err) = crate::vm_file::write_active_pointer_locked(
+                &file,
+                &self.deps.store,
+                &JsValue::Object(a),
+                || self.deps.panel.activate(id),
+            ) {
+                active_pointer_error = Some(err);
+            }
         }
         let vm = self.read(id).unwrap_or(vm);
         if start_error.is_none() && spec.start_now && has_exit(&vm) {
@@ -1803,6 +1766,9 @@ impl SlotLifecycle {
         }
         if let Some(e) = start_error {
             extra.set("start_error", e);
+        }
+        if let Some(e) = active_pointer_error {
+            extra.set("active_pointer_error", e);
         }
         extra.set("id", id);
         Ok(Done {
@@ -2069,6 +2035,9 @@ pub(crate) mod codex_lifecycle_tests {
         ) -> Result<Option<ExitAudit>, ControlError> {
             Ok(None)
         }
+        fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
+        }
         fn create_exit(
             &self,
             vm_id: &str,
@@ -2302,22 +2271,38 @@ pub(crate) mod codex_lifecycle_tests {
         let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
         let no_routing = JsValue::Object(JsObject::new());
 
-        // Default (`routing.vm.default_computer_os` unset) is macOS.
+        let zone = JsObject::new().with("zone", "eu");
+        let built = build(zone.clone(), no_routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("eu"));
+        let built = build(zone.with("region", "us"), no_routing.clone())
+            .await
+            .unwrap();
+        assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
+
+        // Default (`routing.vm.default_computer_os` unset) is Linux.
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("macos")
+            Some("linux")
+        );
+        assert_eq!(
+            s(&built.record, "machine_profile_mode").as_deref(),
+            Some("linux")
         );
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("linux"));
 
-        // The routing default applies when the body names none; the body wins over it.
+        // Legacy persisted routing defaults (`win32`, `macos`, `auto`) coerce transparently to Linux.
         let routing = JsValue::Object(
             JsObject::new().with("vm", JsObject::new().with("default_computer_os", "win32")),
         );
         let built = build(JsObject::new(), routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("windows"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("linux")
+        );
         let body = JsObject::new().with("computer_os", "Linux");
         let built = build(body, routing).await.unwrap();
         assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
@@ -2326,17 +2311,14 @@ pub(crate) mod codex_lifecycle_tests {
             Some("linux")
         );
 
-        // `auto` keeps the choice and pins the 3-OS draw of this slot id.
-        let body = JsObject::new().with("computer_os", "auto");
-        let built = build(body, no_routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("auto"));
-        let target = s(&built.record, "target_computer_os").unwrap();
-        assert_eq!(target, auto_computer_os("vm-a-07"));
-        assert!(["macos", "linux", "windows"].contains(&target.as_str()));
-        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(s(&probe, "target_computer_os"), Some(target));
-
-        for bad in [JsValue::from("solaris"), JsValue::Number(1.0)] {
+        // Non-linux explicit computer_os values are rejected on new VM creation.
+        for bad in [
+            JsValue::from("macos"),
+            JsValue::from("windows"),
+            JsValue::from("auto"),
+            JsValue::from("solaris"),
+            JsValue::Number(1.0),
+        ] {
             let body = JsObject::new().with("computer_os", bad);
             let err = build(body, no_routing.clone()).await.unwrap_err();
             assert_eq!(
@@ -2355,6 +2337,34 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(built.record.get("target_computer_os").is_none());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert!(probe.get("target_computer_os").is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_policy_runs_inside_slot_queue() {
+        use crate::lifecycle::{LifecyclePolicy, SlotCmd};
+        struct Deny;
+        impl LifecyclePolicy for Deny {
+            fn check(&self, _: &JsObject, _: &SlotCmd) -> Result<(), StepError> {
+                Err(StepError::new(409, "locked", "locked"))
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("vm2-slot-hook-{}", super::super::power::uuid_v4()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let (lc, _, _) = make_lifecycle(&root);
+        lc.write(
+            "vm-a-01",
+            &JsObject::new()
+                .with("id", "vm-a-01")
+                .with("status", "stopped"),
+        )
+        .await
+        .unwrap();
+        assert!(lc.policy.get().is_none());
+        assert!(lc.policy.set(Arc::new(Deny)).is_ok());
+        let err = lc.execute("vm-a-01", SlotCmd::Reload).await.unwrap_err();
+        assert_eq!(err.code, "locked");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -2514,6 +2524,27 @@ pub(crate) mod codex_lifecycle_tests {
         // Write a codex-credentials.json and verify keep reset preserves it while traits clears it.
         let cred_path = tmp.join("vms").join(&id).join("codex-credentials.json");
         std::fs::write(&cred_path, r#"{"accounts":[{"access_token":"at-keep"}]}"#).unwrap();
+        // A ChatGPT sign-in follows the same rule, file and metadata together.
+        let siwc_path = tmp.join("vms").join(&id).join(crate::siwc::CREDENTIAL_FILE);
+        std::fs::write(&siwc_path, r#"{"refresh_token":"rt-keep"}"#).unwrap();
+        lc.deps
+            .store
+            .patch(&id, |r| {
+                let mut codex = r
+                    .get("codex")
+                    .and_then(JsValue::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                codex.set("siwc", JsObject::new().with("subject", "user-keep"));
+                r.set("codex", codex);
+                Patch::Mutated
+            })
+            .unwrap();
+        let siwc_subject = || {
+            let vm = lc.deps.store.read(&id).unwrap().unwrap();
+            let subject = vm.get("codex")?.get("siwc")?.get("subject")?.as_str()?;
+            Some(subject.to_owned())
+        };
         let _ = lc
             .execute(
                 &id,
@@ -2527,6 +2558,18 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(
             cred_path.exists(),
             "keep reset must preserve codex-credentials.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&siwc_path).unwrap(),
+            r#"{"refresh_token":"rt-keep"}"#
+        );
+        assert_eq!(siwc_subject().as_deref(), Some("user-keep"));
+        let kept = lc.deps.store.read(&id).unwrap().unwrap();
+        assert_eq!(
+            kept.get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .and_then(JsValue::as_str),
+            Some("no_credential")
         );
 
         let _ = lc
@@ -2543,6 +2586,8 @@ pub(crate) mod codex_lifecycle_tests {
             !cred_path.exists(),
             "traits reset must wipe codex-credentials.json"
         );
+        assert!(!siwc_path.exists());
+        assert_eq!(siwc_subject(), None);
         assert!(
             sched
                 .sticky_deleted
@@ -3008,13 +3053,11 @@ pub(crate) mod codex_lifecycle_tests {
         let now = "2026-01-01T00:00:00.000Z";
         let pc: &str =
             include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
-        let mac: &str =
-            include_str!("../../tests/fixtures/computer-corpus/macos_machine_profiles.sample.json");
-        // User A fills in a spec; nothing is in the shared database yet.
+        // User A fills in a Linux spec; nothing is in the shared database yet.
         let (spec, _) = store
             .create_spec(
                 Some("u-a"),
-                &serde_json::json!({ "name": "Dell", "os": "windows", "hardware": {
+                &serde_json::json!({ "name": "Dell", "os": "linux", "hardware": {
                     "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
                     "cpu_model": "i5-13500", "ram_gb": 16 } }),
                 now,
@@ -3077,15 +3120,12 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(0.0));
         assert!(snap.get("file").is_some_and(JsValue::is_null));
 
-        // A imports PC templates and B (another account) imports Mac templates: one database.
+        // A imports PC templates into the shared database.
         store
             .import_database(Some("u-a"), &serde_json::json!({ "content": pc }), now)
             .unwrap();
-        store
-            .import_database(Some("u-b"), &serde_json::json!({ "content": mac }), now)
-            .unwrap();
 
-        // custom_spec: B builds from A's spec; the spec's own system wins over the default.
+        // custom_spec: B builds from A's Linux spec.
         let built = build_as(
             &env,
             "user",
@@ -3103,7 +3143,7 @@ pub(crate) mod codex_lifecycle_tests {
         assert_eq!(s(&built.record, "computer_spec_id"), Some(id(&spec)));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("windows")
+            Some("linux")
         );
         let snap = built.record.get("computer_spec_snapshot").unwrap();
         assert_eq!(
@@ -3113,7 +3153,7 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(root.join("slots/vm-a-07/spec.json").exists());
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
         assert_eq!(s(&probe, "computer_source").as_deref(), Some("custom_spec"));
-        // A conflicting explicit system is refused.
+        // A non-linux explicit system is refused.
         let e = build_as(
             &env,
             "user",
@@ -3125,7 +3165,7 @@ pub(crate) mod codex_lifecycle_tests {
         )
         .await
         .unwrap_err();
-        assert_eq!((e.status, e.code.as_str()), (400, "computer_os_mismatch"));
+        assert_eq!((e.status, e.code.as_str()), (400, "invalid_computer_os"));
 
         // user_db (and its shared_db alias) / merged_prefer_user against the shared database,
         // with or without `computer_db_id: "shared"`.
@@ -3135,7 +3175,7 @@ pub(crate) mod codex_lifecycle_tests {
             Some("u-a"),
             JsObject::new()
                 .with("computer_source", "shared_db")
-                .with("computer_os", "macos"),
+                .with("computer_os", "linux"),
         )
         .await
         .unwrap();
@@ -3154,7 +3194,7 @@ pub(crate) mod codex_lifecycle_tests {
         );
         assert_eq!(
             snap.get("file").and_then(JsValue::as_str),
-            Some("macos-corpus.json")
+            Some("pc-corpus.json")
         );
         assert!(
             !root.join("slots/vm-a-07/spec.json").exists(),
@@ -3261,6 +3301,138 @@ pub(crate) mod codex_lifecycle_tests {
         store.clear_database(Some("u-a"), "all", now).unwrap();
         assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn p1_5_create_activate_lock_failure_still_boots_and_records_accurate_status() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-p15-create-activate-{}",
+            super::super::power::uuid_v4()
+        ));
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+        // Force `.active.json.lock` open failure by placing a directory at the lockfile path.
+        std::fs::create_dir_all(vms.join(".active.json.lock")).unwrap();
+
+        let (lc, rt, _sched) = make_lifecycle(&tmp);
+        let env = TestCreateEnv::new();
+
+        // Case 1: `activate=true` fails on pointer lock, `start=true` on non-CRAG slot MUST still
+        // boot (`start_ready`), record `status="running"`, leave `start_error` absent, and expose
+        // `active_pointer_error` separately.
+        let mut body1 = JsObject::new();
+        body1.set("name", "p15-boot-ok");
+        body1.set("activate", true);
+        body1.set("start", true);
+        let f1 = BodyFactory {
+            body: body1,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done1 = lc
+            .create(
+                CreateSpec {
+                    requested_id: Some("vm-p15-ok".into()),
+                    ..CreateSpec::default()
+                },
+                &f1,
+            )
+            .await
+            .expect("create must succeed even when active pointer lock fails");
+        let ops1 = rt.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops1.iter().filter(|op| *op == "start:vm-p15-ok").count(),
+            1,
+            "P1-5: start_ready must still execute once despite activate failure; ops={ops1:?}"
+        );
+        assert_eq!(
+            done1
+                .vm
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(JsValue::as_str),
+            Some("running"),
+            "P1-5: returned vm record must reflect actual running status"
+        );
+        let disk1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vms.join("vm-p15-ok.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk1["status"],
+            serde_json::json!("running"),
+            "P1-5: persisted vm record must reflect actual running status"
+        );
+        assert!(
+            done1.extra.get("start_error").is_none(),
+            "P1-5: start_error must be absent when boot succeeded"
+        );
+        let ptr_err1 = done1
+            .extra
+            .get("active_pointer_error")
+            .and_then(JsValue::as_str)
+            .expect("P1-5: active_pointer_error must be reported");
+        assert!(
+            ptr_err1.starts_with("active_pointer_lock_open_failed"),
+            "unexpected active_pointer_error: {ptr_err1}"
+        );
+
+        // Case 2: Both `activate=true` AND `start_ready` fail -> saved `status="error"`, BOTH
+        // `start_error` and `active_pointer_error` are accurately reported.
+        rt.fail_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut body2 = JsObject::new();
+        body2.set("name", "p15-boot-fail");
+        body2.set("activate", true);
+        body2.set("start", true);
+        let f2 = BodyFactory {
+            body: body2,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done2 = lc
+            .create(
+                CreateSpec {
+                    requested_id: Some("vm-p15-fail".into()),
+                    ..CreateSpec::default()
+                },
+                &f2,
+            )
+            .await
+            .expect("create returns 200 with start_error when boot fails");
+        let ops2 = rt.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops2.iter().filter(|op| *op == "start:vm-p15-fail").count(),
+            1,
+            "P1-5: start_ready must execute for failing boot too; ops={ops2:?}"
+        );
+        let disk2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(vms.join("vm-p15-fail.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk2["status"], serde_json::json!("error"));
+        assert_eq!(
+            done2.extra.get("start_error").and_then(JsValue::as_str),
+            Some("boom")
+        );
+        let ptr_err2 = done2
+            .extra
+            .get("active_pointer_error")
+            .and_then(JsValue::as_str)
+            .expect("P1-5: active_pointer_error must also be reported");
+        assert!(ptr_err2.starts_with("active_pointer_lock_open_failed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -3495,6 +3667,53 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(vm_c3.get("unschedulable").is_none());
         assert_eq!(vm_c3.get("schedule_disabled_reason"), Some(&JsValue::Null));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_skips_historic_deleted_slot_id_gap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-historic-gap-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, _, _) = make_lifecycle(&tmp);
+        let env = TestCreateEnv::new();
+        lc.deps
+            .store
+            .write(
+                "vm-02",
+                &JsObject::new()
+                    .with("id", "vm-02")
+                    .with("status", "stopped"),
+            )
+            .unwrap();
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("proxy_id", "px-ok");
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done = lc
+            .create(
+                CreateSpec {
+                    historic_ids: vec!["vm-01".into()],
+                    ..CreateSpec::default()
+                },
+                &f,
+            )
+            .await
+            .expect("create slot skipping historic gap");
+        let vm = done.vm.expect("vm record");
+        assert_eq!(vm.get("id").and_then(JsValue::as_str), Some("vm-03"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

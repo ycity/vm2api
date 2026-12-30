@@ -67,6 +67,7 @@ import {
   PromptMaskBadge,
   PromptModeBadge,
   ProviderScopeBadge,
+  ThinkingSignatureReplaceBadge,
 } from './pool-badges'
 import { PoolFormDialog } from './pool-form-dialog'
 import {
@@ -315,7 +316,7 @@ export function PoolsListPage() {
         {/* 概览 KPI 条 */}
         <section
           aria-label='分组池总览'
-          className='mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4'
+          className='mb-4 grid gap-3 max-md:grid-cols-2 sm:grid-cols-2 lg:grid-cols-4'
         >
           <div className='rounded-xl border bg-card px-4 py-3'>
             <div className='text-xs text-muted-foreground'>
@@ -587,7 +588,7 @@ export function PoolsListPage() {
                           <Link
                             to='/pools/$poolId'
                             params={{ poolId: pool.id }}
-                            className='truncate hover:text-primary hover:underline'
+                            className='truncate hover:text-primary hover:underline max-md:relative max-md:z-1 max-md:-my-2.5 max-md:min-h-11 max-md:min-w-11 max-md:content-center'
                           >
                             {pool.name}
                           </Link>
@@ -631,6 +632,10 @@ export function PoolsListPage() {
                         mode={pool.system_prompt_mode}
                       />
                       <PromptMaskBadge mode={pool.prompt_mask_mode} />
+                      <ThinkingSignatureReplaceBadge
+                        promptMode={pool.system_prompt_mode}
+                        mode={pool.thinking_signature_replace_mode}
+                      />
                       <PoolModelsBadge
                         allowedModels={pool.allowed_models}
                         hideWhenAll

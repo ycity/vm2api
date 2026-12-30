@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct PanelInner {
+    pub extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     pub config: PanelConfig,
     pub cors: CorsPolicy,
     pub sessions: SessionService,
@@ -79,6 +80,9 @@ pub struct PanelInner {
     pub slots: Option<Arc<crate::handlers::slots::SlotsService>>,
     /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
     pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
+    /// Account remediation recovery hook (`POST /api/panel/remediation/recover`).
+    pub remediation_recovery:
+        Option<Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// Cheap-to-clone handle (`axum::extract::State`).
@@ -100,6 +104,7 @@ impl PanelState {
 
 /// Builder with conservative defaults for every service port.
 pub struct PanelStateBuilder {
+    extension: Option<Arc<dyn crate::ext::PanelExtension>>,
     config: PanelConfig,
     settings: Arc<dyn SettingsStore>,
     users: Arc<dyn UserStore>,
@@ -129,6 +134,7 @@ pub struct PanelStateBuilder {
     p10: Option<Arc<crate::p10::P10Deps>>,
     slots: Option<Arc<crate::handlers::slots::SlotsService>>,
     plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
+    remediation_recovery: Option<Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 impl PanelStateBuilder {
@@ -166,8 +172,10 @@ impl PanelStateBuilder {
             p5: None,
             p7: None,
             p10: None,
+            extension: None,
             slots: None,
             plugins: None,
+            remediation_recovery: None,
         }
     }
 
@@ -309,16 +317,36 @@ impl PanelStateBuilder {
         self
     }
 
+    pub fn extension(mut self, ext: Arc<dyn crate::ext::PanelExtension>) -> Self {
+        self.extension = Some(ext);
+        self
+    }
+
+    pub fn remediation_recovery(
+        mut self,
+        hook: Arc<dyn crate::handlers::remediation::RemediationRecoveryHook>,
+    ) -> Self {
+        self.remediation_recovery = Some(hook);
+        self
+    }
+
     pub fn build(self) -> PanelState {
         let cfg = self.config;
         let db_secret = db_secret_from_env(&cfg.env);
+        let prefixes = self
+            .extension
+            .as_ref()
+            .map(|ext| ext.session_token_prefixes())
+            .unwrap_or_default();
         PanelState(Arc::new(PanelInner {
+            extension: self.extension,
             cors: CorsPolicy::from_env(&cfg.env),
             sessions: SessionService::new(
                 self.sessions,
                 self.users.clone(),
                 cfg.admin.username.clone(),
-            ),
+            )
+            .with_prefixes(prefixes),
             two_factor: TwoFactorService::new(self.settings, db_secret),
             users: self.users,
             login_guard: LoginGuard::new(),
@@ -354,6 +382,7 @@ impl PanelStateBuilder {
             p10: self.p10,
             slots: self.slots,
             plugins: self.plugins,
+            remediation_recovery: self.remediation_recovery,
             config: cfg,
         }))
     }

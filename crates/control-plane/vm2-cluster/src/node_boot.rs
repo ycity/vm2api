@@ -71,7 +71,8 @@ pub trait NodeBootEnv: Send + Sync {
     fn routing(&self) -> JsValue;
     /// `writeWorkerFiles(vm, projectRoot, { transparent: true, routing })`: write run/
     /// (kernel.json, worker.json, internal.token) for a baked-kernel node host; `Err` = Node's throw.
-    fn write_worker_files(&self, vm: &JsValue) -> Result<(), String>;
+    /// `ipv6` is the pool switch this boot read ([`Self::ipv6_enabled`]).
+    fn write_worker_files(&self, vm: &JsValue, ipv6: bool) -> Result<(), String>;
     /// `ensureGuestMachineIdFile(projectRoot, vm)`: `vms/<id>/machine-id` = the record's
     /// `fingerprint.guest_machine_id` (32 hex), rewritten only when it differs.
     fn ensure_machine_id(&self, vm: &JsValue) {
@@ -135,15 +136,14 @@ pub trait NodeBootEnv: Send + Sync {
     /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
     /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
-    /// `resolveEgressBin(...).engine === 'go'` and `proxy_pool_config` (egress config input).
-    fn egress_engine_go(&self) -> bool {
-        false
-    }
+    /// `proxy_pool_config` (egress config input).
     fn pool_config(&self) -> Option<vm2_slot::jscompat_local::json::JsObject> {
         None
     }
-    fn ipv6_enabled(&self) -> bool {
-        false
+    /// `proxy_pool_config.ipv6_enabled` as the pool holds it now. A boot reads it once, waiting
+    /// for the pool as long as it takes: a guessed "off" would mark the slot as failed to start.
+    fn ipv6_enabled(&self) -> crate::ssh::session::BoxFut<'_, bool> {
+        Box::pin(async { false })
     }
     /// `readCragClusterSubscription(projectRoot, vm)`.
     fn subscription_files(&self, vm: &JsValue) -> Option<SubscriptionFiles> {
@@ -497,6 +497,12 @@ pub struct Egress {
     pub ip: String,
 }
 
+/// The pool's IPv6 switch for one boot; only a slot bound to an IPv6 proxy depends on it.
+async fn boot_ipv6(env: &dyn NodeBootEnv, vm: &JsValue) -> bool {
+    vm2_slot::socks::proxy_blocked_reason(vm.get("proxy"), false).is_some()
+        && env.ipv6_enabled().await
+}
+
 /// `ensureRemoteEgress` (per-VM SOCKS exit or the node's local masquerading bridge). The
 /// shared-helper mode (`runtime.egress_mode === 'shared'`) is not supported on nodes here
 /// (S10-15): it is refused instead of falling back to a per-VM bridge.
@@ -506,9 +512,10 @@ pub async fn ensure_remote_egress(
     vm: &JsValue,
     image_ref: &str,
     binary_digest: &str,
+    ipv6: bool,
 ) -> Result<Egress, BootResult> {
     let proxy = vm.get("proxy");
-    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(proxy, env.ipv6_enabled()) {
+    if let Some(b) = vm2_slot::socks::proxy_blocked_reason(proxy, ipv6) {
         return Err(BootResult::fail(b, b));
     }
     if vm2_slot::naming::is_shared_mode_vm(vm) && !is_local_egress_proxy(proxy) {
@@ -547,7 +554,7 @@ pub async fn ensure_remote_egress(
         .and_then(|p| p.get("id"))
         .filter(|v| v.truthy())
         .map(JsValue::to_js_string);
-    let proxy_url = vm2_slot::socks::bound_proxy_url(proxy, env.ipv6_enabled()).unwrap_or_default();
+    let proxy_url = vm2_slot::socks::bound_proxy_url(proxy, ipv6).unwrap_or_default();
     let (Some(proxy_id), false) = (proxy_id, proxy_url.is_empty()) else {
         return Err(BootResult::fail(
             "proxy_required",
@@ -602,7 +609,6 @@ pub async fn ensure_remote_egress(
             routes: Vec::new(),
             pool_config: pool.as_ref(),
             proxy,
-            engine_go: env.egress_engine_go(),
             internal_probe_env: false,
         });
     let body = vm2_slot::egress::config::egress_config_body(&cfg);
@@ -712,6 +718,62 @@ pub async fn ensure_remote_egress(
     })
 }
 
+pub fn vm_slot_generation(vm: &JsValue) -> Option<String> {
+    let g = js_s(vm, "slot_generation");
+    if !g.trim().is_empty() {
+        return Some(g.trim().to_owned());
+    }
+    let c = js_s(vm, "created_at");
+    if !c.trim().is_empty() {
+        return Some(c.trim().to_owned());
+    }
+    None
+}
+
+// A cold connection can also encounter an empty directory left by an older
+// deployment, before remote retirement fences existed.
+fn current_slot_generation(
+    root: &std::path::Path,
+    id: &str,
+    vm: &JsValue,
+) -> ClusterResult<Option<String>> {
+    let store = vm2_slot::vm_file::VmStore::new(
+        root.to_string_lossy(),
+        Arc::new(vm2_slot::util::SystemClock),
+    );
+    let expected = vm_slot_generation(vm);
+    let live = store
+        .read(id)
+        .map_err(|_| ClusterError::new(502, "slot_record_read_failed", "无法校验槽位记录"))?;
+    if live.is_none_or(|record| vm_slot_generation(&JsValue::Object(record)) != expected) {
+        return Err(ClusterError::new(
+            409,
+            "remote_dir_generation_mismatch",
+            "槽位已删除或重建，拒绝使用过期记录初始化远端目录",
+        ));
+    }
+    Ok(expected)
+}
+
+/// Node slots are linux/amd64 (`preflight::AMD64`), but a control plane on arm64 has aarch64
+/// programs next to it, which a node could not run.
+fn require_amd64_binaries(binaries: &[(String, Option<Vec<u8>>)]) -> ClusterResult<()> {
+    for (name, data) in binaries {
+        let Some(data) = data else { continue };
+        // ELF, 64-bit, little-endian, `e_machine` 62 (x86-64).
+        let amd64 =
+            data.len() >= 64 && data.starts_with(b"\x7fELF\x02\x01") && data[18..20] == [62, 0];
+        if !amd64 {
+            return Err(ClusterError::new(
+                500,
+                "slot_payload_invalid",
+                format!("{name} 不是 linux amd64 ELF，未推送到节点"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `pushSlotBinaries(vm, projectRoot, session)` → binary digest.
 pub async fn push_slot_binaries(
     bs: &BootSession<'_>,
@@ -719,13 +781,19 @@ pub async fn push_slot_binaries(
     env: &dyn NodeBootEnv,
     vm: &JsValue,
 ) -> ClusterResult<String> {
+    // Before anything is written on the node.
+    let binaries = env.slot_binaries();
+    require_amd64_binaries(&binaries)?;
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let remote = format!("{dir}/slot-bin");
     let mut digest = <sha2::Sha256 as sha2::Digest>::new();
-    for (name, data) in env.slot_binaries() {
+    for (name, data) in binaries {
         let Some(data) = data else { continue };
         let target = format!("{remote}/{name}");
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
@@ -764,6 +832,72 @@ pub async fn push_slot_binaries(
     Ok(hex::encode(sha2::Digest::finalize(digest)))
 }
 
+/// What the auth CLI push of a remote slot came to (failures are a [`ClusterError`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthCragPush {
+    Pushed,
+    /// The control plane has no CRAG package for this architecture.
+    PackageMissing {
+        arch: &'static str,
+    },
+    /// The slot serves inference from the same tree, so a login must not replace it.
+    ActiveCrag,
+    /// Not a slot this push applies to (Codex, or no node runtime).
+    Unsupported,
+}
+
+/// The payload of an auth CLI push, or why nothing may be pushed. Reads the control plane only.
+pub fn auth_crag_payload(
+    env: &dyn NodeBootEnv,
+    vm: &JsValue,
+) -> ClusterResult<Result<(Vec<BinFile>, String), AuthCragPush>> {
+    if is_codex_vm(vm) {
+        return Ok(Err(AuthCragPush::Unsupported));
+    }
+    if vm2_slot::engine::is_active_crag_slot(vm, &env.routing()) {
+        return Ok(Err(AuthCragPush::ActiveCrag));
+    }
+    Ok(env
+        .crag_payload_for(vm, false)?
+        .ok_or_else(|| AuthCragPush::PackageMissing {
+            arch: vm2_slot::kernel_config::slot_crag_arch(vm, env.env(), "amd64"),
+        }))
+}
+
+/// Zero-restart push of the verified CRAG v2 tree ([`auth_crag_payload`]) onto a running remote
+/// slot's `slot-bin` mount (`/opt/kin-live/crag-v2`) so Claude Code auth login can self-heal when
+/// the bundled native Claude binary is missing or stale.
+pub async fn push_auth_crag_slot(
+    bs: &BootSession<'_>,
+    st: &BootState,
+    env: &dyn NodeBootEnv,
+    vm: &JsValue,
+    payload: (Vec<BinFile>, String),
+) -> ClusterResult<()> {
+    let id = js_s(vm, "id");
+    if id.is_empty() {
+        return Err(ClusterError::new(400, "vm_required", "vm id missing"));
+    }
+    let dir = crate::manager::remote_slot_dir(bs.host(), &id);
+    let owner = owner_for(bs.host(), vm, env.env());
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
+    push_crag_slot(
+        bs.s(),
+        bs.rng,
+        &st.sha,
+        &dir,
+        &bs.host().root,
+        owner,
+        Some(payload),
+        vm2_slot::spec::SeccompProfile::CragV2.text().as_bytes(),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// `pushSlotFiles(vm, slotDir, sets, session)` → pushed rels.
 pub async fn push_slot_files(
     bs: &BootSession<'_>,
@@ -775,7 +909,10 @@ pub async fn push_slot_files(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let mut pushed = Vec::new();
     for rel in sets.iter().flat_map(|s| slot_file_set(s)) {
@@ -872,7 +1009,10 @@ pub async fn reconcile_slot_credentials(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let local = env.project_root().join("vms").join(&id);
     let (pushed, emailed) =
         push_slot_credentials(bs.s(), bs.rng, &local, &dir, owner, is_codex_vm(vm)).await?;
@@ -963,8 +1103,23 @@ pub async fn start_remote_slot(
     vm: &mut JsValue,
     args: &StartArgs,
 ) -> BootResult {
+    start_with_ipv6(bs, st, env, images, relays, vm, args, None).await
+}
+
+/// [`start_remote_slot`]; `ipv6` is the switch when a reload has already read it.
+#[allow(clippy::too_many_arguments)]
+async fn start_with_ipv6(
+    bs: &BootSession<'_>,
+    st: &BootState,
+    env: &dyn NodeBootEnv,
+    images: &dyn ImageSource,
+    relays: &dyn RelayPort,
+    vm: &mut JsValue,
+    args: &StartArgs,
+    ipv6: Option<bool>,
+) -> BootResult {
     let mut backup: Option<Backup> = None;
-    let r = start_inner(bs, st, env, images, relays, vm, args, &mut backup).await;
+    let r = start_inner(bs, st, env, images, relays, vm, args, ipv6, &mut backup).await;
     match r {
         Ok(b) => b,
         Err(e) => {
@@ -1002,6 +1157,7 @@ async fn start_inner(
     relays: &dyn RelayPort,
     vm: &mut JsValue,
     args: &StartArgs,
+    ipv6: Option<bool>,
     backup: &mut Option<Backup>,
 ) -> Result<BootResult, BootResult> {
     let fail = |e: ClusterError| BootResult::from_err(&e);
@@ -1081,7 +1237,11 @@ async fn start_inner(
         }
     }
     let digest = push_slot_binaries(bs, st, env, vm).await.map_err(fail)?;
-    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest).await {
+    let ipv6 = match ipv6 {
+        Some(v) => v,
+        None => boot_ipv6(env, vm).await,
+    };
+    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest, ipv6).await {
         Ok(e) => e,
         Err(r) => return Ok(r),
     };
@@ -1195,7 +1355,7 @@ async fn start_inner(
         }
         existing = None;
     }
-    env.write_worker_files(vm)
+    env.write_worker_files(vm, ipv6)
         .map_err(|e| BootResult::fail("remote_slot_failed", e))?;
     env.ensure_machine_id(vm);
     push_slot_files(bs, st, env, vm, &["run", "seed"])
@@ -1624,7 +1784,8 @@ async fn reload_inner(
         && resolve_kernel_dataplane(vm, &routing) == Some("crag")
         && env.subscription_files(vm).is_some();
     let digest = push_slot_binaries(bs, st, env, vm).await.map_err(fail)?;
-    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest).await {
+    let ipv6 = boot_ipv6(env, vm).await;
+    let eg = match ensure_remote_egress(bs, env, vm, &egress_image, &digest, ipv6).await {
         Ok(e) => e,
         Err(r) => return Ok(r),
     };
@@ -1658,14 +1819,14 @@ async fn reload_inner(
             recreate: existing.is_some(),
             pinned_image_id: None,
         };
-        return Ok(start_remote_slot(bs, st, env, images, relays, vm, &args).await);
+        return Ok(start_with_ipv6(bs, st, env, images, relays, vm, &args, Some(ipv6)).await);
     }
     let ex = existing.unwrap();
     update_restart_policy(bs.docker(), &ex, remote_slot_restart_policy(vm, &routing))
         .await
         .map_err(fail)?;
     let relay = relays.ensure(bs.node_id(), &id).await.map_err(fail)?;
-    env.write_worker_files(vm)
+    env.write_worker_files(vm, ipv6)
         .map_err(|e| BootResult::fail("remote_slot_failed", e))?;
     push_slot_files(bs, st, env, vm, &["run", "seed"])
         .await
@@ -1821,7 +1982,10 @@ pub async fn push_kernel_selection(
     let id = js_s(vm, "id");
     let dir = crate::manager::remote_slot_dir(bs.host(), &id);
     let owner = owner_for(bs.host(), vm, env.env());
-    st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+    let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+    st.prepared
+        .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+        .await?;
     let wrap = push_live_wrap(
         bs.s(),
         bs.rng,
@@ -1922,7 +2086,10 @@ pub async fn refresh_docker_slot_payload(
     let pushed = async {
         let payload = env.crag_payload_for(vm, crag_required)?;
         if payload.is_some() {
-            st.prepared.ensure(bs.s(), &dir, &id, owner).await?;
+            let slot_gen = current_slot_generation(&env.project_root(), &id, vm)?;
+            st.prepared
+                .ensure(bs.s(), &dir, &id, owner, slot_gen.as_deref())
+                .await?;
         }
         push_crag_slot(
             bs.s(),
@@ -2035,4 +2202,115 @@ pub async fn refresh_docker_slot_payload(
     };
     json!({ "id": id, "node_id": node_id, "ok": true, "image": image, "kernel_changed": true,
         "restarted": true, "kernel": { "ok": true, "action": action } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control plane with the given global routing and no CRAG package.
+    struct NoPackageEnv {
+        env: SlotEnv,
+        routing: JsValue,
+    }
+
+    impl NodeBootEnv for NoPackageEnv {
+        fn env(&self) -> &SlotEnv {
+            &self.env
+        }
+        fn project_root(&self) -> PathBuf {
+            PathBuf::new()
+        }
+        fn routing(&self) -> JsValue {
+            self.routing.clone()
+        }
+        fn write_worker_files(&self, _: &JsValue, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn live_wrap_files(&self, _: bool) -> Result<Option<Vec<BinFile>>, (String, String)> {
+            Ok(None)
+        }
+        fn crag_payload(&self, _: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
+            Ok(None)
+        }
+        fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)> {
+            Vec::new()
+        }
+        fn now_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    #[test]
+    fn auth_push_protects_active_crag_slots_and_names_the_missing_arch() {
+        let wrap = json!({ "inference": { "dataplane": "wrap" } });
+        let crag = json!({ "inference": { "dataplane": "crag" } });
+        let unset = json!({});
+        let missing = |arch| AuthCragPush::PackageMissing { arch };
+        for (vm, routing, want) in [
+            (
+                json!({ "dataplane": "official-cc" }),
+                &wrap,
+                AuthCragPush::ActiveCrag,
+            ),
+            // Nothing on the record: the slot runs CRAG through the global routing.
+            (json!({}), &crag, AuthCragPush::ActiveCrag),
+            // No dataplane anywhere: the last kernel install decides.
+            (
+                json!({ "kernel_installation": { "kernel": "crag" } }),
+                &unset,
+                AuthCragPush::ActiveCrag,
+            ),
+            // CRAG once installed, then switched back to `wrap`, by the slot or globally.
+            (
+                json!({ "dataplane": "wrap", "kernel_installation": { "kernel": "crag" } }),
+                &crag,
+                missing("amd64"),
+            ),
+            (
+                json!({ "dataplane": "cli-node", "runtime": { "runtime_variant": "crag-v2" } }),
+                &wrap,
+                missing("amd64"),
+            ),
+            (
+                json!({ "kernel_installation": { "kernel": "crag" } }),
+                &wrap,
+                missing("amd64"),
+            ),
+            (json!({ "dataplane": "wrap" }), &crag, missing("amd64")),
+            (
+                json!({ "runtime": { "arch": "arm64" } }),
+                &wrap,
+                missing("arm64"),
+            ),
+        ] {
+            let mut vm = vm;
+            vm["id"] = json!("vm-1");
+            vm["node_id"] = json!("node-1");
+            let env = NoPackageEnv {
+                env: SlotEnv::empty(),
+                routing: to_js(routing),
+            };
+            let got = auth_crag_payload(&env, &to_js(&vm)).unwrap();
+            assert_eq!(got.err(), Some(want), "{vm}");
+        }
+    }
+
+    fn elf(machine: u8) -> Vec<u8> {
+        let mut bytes = vec![0; 64];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[18] = machine;
+        bytes
+    }
+
+    #[test]
+    fn only_amd64_programs_are_pushed_to_a_node() {
+        let one = |data| [("kin-egress".to_owned(), data)];
+        assert!(require_amd64_binaries(&one(Some(elf(62)))).is_ok());
+        assert!(require_amd64_binaries(&one(None)).is_ok());
+        for bad in [elf(183), b"#!/bin/sh\n".to_vec(), Vec::new()] {
+            let error = require_amd64_binaries(&one(Some(bad))).unwrap_err();
+            assert_eq!(error.code, "slot_payload_invalid");
+        }
+    }
 }

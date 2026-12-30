@@ -1,18 +1,32 @@
 import { createElement } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { execFileSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AboutPane } from './about-pane'
+import {
+  geminiHostUpgradeHint,
+  maintenanceQueryOptions,
+  type MaintenanceStatus,
+} from './gemini-maintenance'
 import {
   changelogQueryOptions,
   versionQueryOptions,
   type ReleaseStatus,
 } from './queries'
 
-function renderStatus(overrides: Partial<ReleaseStatus>) {
+function renderStatus(
+  overrides: Partial<ReleaseStatus>,
+  host?: MaintenanceStatus
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  if (host) client.setQueryData(maintenanceQueryOptions.queryKey, host)
   client.setQueryData(versionQueryOptions().queryKey, {
     current: '1.3.179',
     current_tag: 'v1.3.179',
@@ -73,10 +87,22 @@ describe('release check display', () => {
     ).toContain('有更新')
   })
 
-  it('describes cluster slot refresh with kin-worker / kin-egress instead of obsolete Go telemetry', () => {
+  it('describes cluster slot refresh with kin-egress instead of obsolete Go telemetry', () => {
     const html = renderStatus({})
-    expect(html).toContain('kin-worker / kin-egress')
+    expect(html).toContain('cli-node 与 kin-egress')
+    expect(html).not.toContain('kin-worker')
     expect(html).not.toContain('Go 遥测')
+  })
+
+  it('keeps the slot rebuild dialogs free of the retired Go telemetry wording', () => {
+    for (const file of [
+      '../fleet/fleet-dialogs.tsx',
+      '../vm/detail-page.tsx',
+      '../vm/vm-slot-dialogs.tsx',
+    ]) {
+      const source = readFileSync(new URL(file, import.meta.url), 'utf8')
+      expect(source, file).not.toMatch(/Go\s+遥测/)
+    }
   })
 
   it('uses kernel sync copy instead of legacy wrap-cli wording while noting the compatible API route', () => {
@@ -123,29 +149,6 @@ describe('release check display', () => {
     } finally {
       client.clear()
     }
-  })
-
-  it('shows PG18 migration/keep-SQLite commands and disables in-panel upgrade when pg_migration_required is true', () => {
-    const html = renderStatus({
-      update_available: true,
-      latest: '2.0.0',
-      latest_tag: 'v2.0.0',
-      db_engine: 'sqlite',
-      pg_migration_required: true,
-      pg_only_min_version: '2.0.0',
-      sqlite_last_tag: 'v1.5.160',
-      migrate_pg_command:
-        'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version v2.0.0',
-      keep_sqlite_command:
-        'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite',
-    })
-    expect(html).toContain('需要先迁移至 PostgreSQL 18 + Redis 8')
-    expect(html).toContain('--migrate-pg --version v2.0.0')
-    expect(html).toContain('--keep-sqlite')
-    expect(html).toContain('v1.5.160')
-    expect(html).toMatch(
-      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*从面板发起/
-    )
   })
 
   it('shows common failure causes and log command when an in-panel upgrade failed', () => {
@@ -250,4 +253,178 @@ describe('release check display', () => {
     expect(html).toContain('镜像安装的面板升级不会更新')
     expect(html).not.toContain('（面板升级不会更新')
   })
+})
+
+const hostBundle = (code: string | null) => ({
+  checks: [
+    {
+      id: 'host_bundle',
+      state: code === 'gemini_host_bundle_outdated' ? 'warning' : 'pass',
+      code,
+    },
+  ],
+})
+const outdated = hostBundle('gemini_host_bundle_outdated')
+
+function hostSnapshot(
+  host: string | null,
+  extra: Record<string, unknown> = {}
+): MaintenanceStatus {
+  return {
+    available: true,
+    install_dir: '/srv/vm2api',
+    service: { installed: true, active: true },
+    payload: {
+      state: 'installed',
+      version: '0.6.52',
+      cli_version: '1.6.0',
+      activation_required: false,
+      issue: null,
+    },
+    releases: [],
+    rollback: { available: false, version: null },
+    checks: [],
+    job: null,
+    host_bundle_version: host,
+    control_plane_version: '2.0.262',
+    ...extra,
+  } as MaintenanceStatus
+}
+
+const unreachable = (host_installed?: boolean | null): MaintenanceStatus => ({
+  available: false,
+  bootstrap_required: true,
+  code: 'gemini_maintenance_unavailable',
+  ...(host_installed === undefined ? {} : { host_installed }),
+})
+
+const upgraded = (state: 'running' | 'succeeded' | 'failed' = 'succeeded') => ({
+  upgrade: {
+    state,
+    target: 'v2.0.262',
+    exit_code: state === 'succeeded' ? 0 : null,
+    log_command: 'docker logs vm2api-upgrade-vm2api',
+  },
+})
+
+describe('Google host notice in the panel upgrade result', () => {
+  it('says the host is behind and gives the command for the real directory', () => {
+    for (const state of ['succeeded', 'failed'] as const) {
+      const html = renderStatus(
+        upgraded(state),
+        hostSnapshot('2.0.261', outdated)
+      )
+      expect(html).toContain('Google 宿主还没更新')
+      expect(html).toContain('v2.0.261')
+      expect(html).toContain('cd /srv/vm2api')
+      expect(html).toContain('prepare-gemini --dir /srv/vm2api')
+      expect(html).not.toContain('/opt/vm2api')
+    }
+  })
+
+  it('says an update that blocks nothing can wait', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', hostBundle('gemini_host_bundle_update_available'))
+    )
+    expect(html).toContain('Google 宿主脚本有更新')
+    expect(html).toContain('不影响使用')
+    expect(html).not.toContain('还没更新')
+    expect(html).not.toContain('不能安装')
+  })
+
+  it('asks for nothing while the control plane syncs the host by itself', () => {
+    const synced = (host_sync: Record<string, unknown>) =>
+      renderStatus(
+        upgraded(),
+        hostSnapshot('2.0.261', { ...outdated, host_sync })
+      )
+    const syncing = synced({ state: 'syncing' })
+    expect(syncing).toContain('正在同步宿主组件')
+    expect(syncing).not.toContain('prepare-gemini')
+    const failed = synced({
+      state: 'failed',
+      reason: 'gemini_maintenance_sync_apply_failed',
+    })
+    expect(failed).toContain('已恢复旧版本')
+    expect(failed).toContain('prepare-gemini --dir /srv/vm2api')
+  })
+
+  it('stays quiet when current, not installed, still upgrading or never upgraded', () => {
+    for (const html of [
+      // An older version number alone means nothing: the control plane decides.
+      renderStatus(upgraded(), hostSnapshot('2.0.261', hostBundle(null))),
+      renderStatus(upgraded(), unreachable(false)),
+      renderStatus(upgraded('running'), hostSnapshot('2.0.261', outdated)),
+      renderStatus({}, hostSnapshot('2.0.261', outdated)),
+    ]) {
+      expect(html).not.toContain('Google 宿主')
+    }
+  })
+
+  it('says it cannot tell, never that a command is needed', () => {
+    for (const host of [
+      unreachable(true),
+      unreachable(null),
+      hostSnapshot('2.0.261'),
+    ]) {
+      const html = renderStatus(upgraded(), host)
+      expect(html).toContain('无法确认')
+      expect(html).not.toContain('还没更新')
+      expect(html).not.toContain('prepare-gemini')
+    }
+    expect(renderStatus(upgraded(), unreachable(true))).toContain(
+      'systemctl status vm2api-gemini-maintenance.service'
+    )
+    expect(geminiHostUpgradeHint(undefined, true)?.kind).toBe('unknown')
+  })
+
+  it('ignores an answer without the new field (older control plane)', () => {
+    expect(renderStatus(upgraded(), unreachable())).not.toContain('Google 宿主')
+    expect(geminiHostUpgradeHint(undefined, false)).toBeNull()
+  })
+
+  it('does not guess the directory when the host does not report it', () => {
+    const html = renderStatus(
+      upgraded(),
+      hostSnapshot('2.0.261', { ...outdated, install_dir: null })
+    )
+    expect(html).toContain('Google 宿主还没更新')
+    expect(html).not.toContain('prepare-gemini')
+    expect(html).not.toContain('/opt/vm2api')
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'never runs an installer that the upgrade failed to replace',
+    () => {
+      const dir = fs.mkdtempSync(join(tmpdir(), 'gemini-hint-'))
+      try {
+        fs.mkdirSync(join(dir, 'deploy'))
+        fs.writeFileSync(join(dir, 'deploy/install.sh'), 'echo "old $*"\n')
+        fs.writeFileSync(
+          join(dir, 'curl'),
+          '#!/bin/sh\necho \'echo "downloaded $*"\' > "$4"\n',
+          { mode: 0o755 }
+        )
+        const hint = geminiHostUpgradeHint(
+          hostSnapshot('2.0.261', { ...outdated, install_dir: dir }),
+          false
+        )
+        if (hint?.kind !== 'outdated' || !hint.command) {
+          throw new Error('expected a command')
+        }
+        const output = execFileSync(
+          'bash',
+          ['-c', `sudo() { "$@"; }\n${hint.command}`],
+          {
+            encoding: 'utf8',
+            env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+          }
+        )
+        expect(output).toBe(`downloaded prepare-gemini --dir ${dir}\n`)
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  )
 })

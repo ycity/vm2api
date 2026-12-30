@@ -29,6 +29,987 @@ fn crag_audit(
 }
 
 #[test]
+fn native_pdf_model_gate_accepts_only_gemini_non_image_models() {
+    for model in ["gemini-4-neon", "publishers/google/models/gemini-2.5-pro"] {
+        assert!(
+            super::super::attempt_prep::gemini_model_supports_native_pdf(model),
+            "{model} should accept native PDF"
+        );
+    }
+    for model in [
+        "anti-claude-4-6",
+        "ag-gpt-oss-120b",
+        "gemini-3.1-flash-image",
+        "nano-banana-pro",
+    ] {
+        assert!(
+            !super::super::attempt_prep::gemini_model_supports_native_pdf(model),
+            "{model} should reject native PDF"
+        );
+    }
+}
+
+#[test]
+fn redaction_panel_switches_mask_and_restore_only_selected_values() {
+    let samples = [
+        ("ssn", "SSN: 123-45-6789", "123-45-6789"),
+        ("passport", "护照号: E12345678", "E12345678"),
+        (
+            "iban",
+            "IBAN DE89370400440532013000",
+            "DE89370400440532013000",
+        ),
+        ("birthday", "生日：1998-01-12", "1998-01-12"),
+        ("mac", "MAC 02:00:00:11:22:33", "02:00:00:11:22:33"),
+        ("serial", "Serial: DEVICE_9988", "DEVICE_9988"),
+        ("home", "/Users/replayuser/dev", "replayuser"),
+        ("userhost", "ssh replayuser@buildbox", "replayuser@buildbox"),
+        ("ip", "addr 8.8.4.4", "8.8.4.4"),
+        ("bucket", "s3://replay-bucket/a", "replay-bucket"),
+    ];
+    let check = |policy: Value, text: &str, needle: &str, mask: bool| {
+        let (enabled, engine) = build_redactor_from_routing(&json!({"redaction":policy}));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "panel");
+        ctx.redaction_enabled = enabled;
+        let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, text));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        engine.sanitize(&mut draft, &ctx).unwrap();
+        let FlatBlock::Text { text: clean, .. } = &draft.items()[0].block else {
+            panic!()
+        };
+        assert_eq!(!clean.contains(needle), mask, "{needle}");
+        assert_eq!(draft.id_map.unmask_redacted_text(clean), text);
+    };
+    for on in [false, true] {
+        for (kind, text, needle) in samples {
+            check(
+                json!({"enabled":true,"personal":true,"kinds":{(kind):on}}),
+                text,
+                needle,
+                on,
+            );
+        }
+        check(
+            json!({"enabled":on,"words":["TestWord"]}),
+            "TestWord",
+            "TestWord",
+            on,
+        );
+        check(
+            json!({"enabled":true,"secrets":on}),
+            "Bearer replay_only_synthetic_1234",
+            "replay_only_synthetic_1234",
+            on,
+        );
+        check(
+            json!({"enabled":true,"personal":on,"kinds":{"ip":true}}),
+            "8.8.4.4",
+            "8.8.4.4",
+            on,
+        );
+        check(
+            json!({"enabled":true,"words":["TestWord"],"wordsAnyCase":on}),
+            "testWORD",
+            "testWORD",
+            on,
+        );
+        check(
+            json!({"enabled":true,"words":["TestWord"],"allow":if on {vec!["testword"]} else {vec![]}}),
+            "TestWord",
+            "TestWord",
+            !on,
+        );
+        check(
+            json!({"enabled":true,"rules":if on {vec![json!({"regex":"team=(ALPHA)"})]} else {vec![]}}),
+            "team=ALPHA",
+            "ALPHA",
+            on,
+        );
+    }
+}
+
+#[test]
+fn privacy_switch_reload_does_not_reuse_stale_system_or_tools() {
+    let raw = json!({"model":"claude-sonnet-4-6","max_tokens":128,
+        "system":"You are Trae IDE and Cursor.\nYou are powered by DeepSeek.\nAlways read_file before edit_file.\nUse codemode.\nx-custom-billing-header: cc_version=2.1.337\nExampleClient",
+        "tools":[{"name":"inspect","description":"You are Trae IDE and Cursor.\nExampleClient", "input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"Check the database cursor."}]});
+    let parsed = Arc::new(
+        parse_inbound_normalized(
+            &InboundEndpointKind::AnthropicMessages,
+            &serde_json::to_vec(&raw).unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap(),
+    );
+    for (channel, field, needle, tool) in [
+        (TargetChannel::CcNativeCrag, "enabled", "Trae IDE", false),
+        (
+            TargetChannel::CcNativeCrag,
+            "clean_competitor_brands",
+            "Trae IDE",
+            false,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "clean_open_source_models",
+            "DeepSeek",
+            false,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "sanitize_tools_description",
+            "Trae IDE",
+            true,
+        ),
+        (
+            TargetChannel::CcNativeCrag,
+            "custom_rules",
+            "ExampleClient",
+            false,
+        ),
+        (TargetChannel::GeminiCrag, "enabled", "codemode", false),
+        (
+            TargetChannel::GeminiCrag,
+            "strip_billing_headers",
+            "cc_version=2.1.337",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "rewrite_agent_guidelines",
+            "read_file",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "rewrite_codemode",
+            "codemode",
+            false,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "sanitize_tools_description",
+            "Cursor",
+            true,
+        ),
+        (
+            TargetChannel::GeminiCrag,
+            "custom_rules",
+            "ExampleClient",
+            true,
+        ),
+    ] {
+        for preset in ["official_full", "zero"] {
+            let mut slot = SlotContext::new(channel, "switch-test");
+            slot.persona_preset = Some(preset.into());
+            let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+            for (now, on) in [(1, false), (2, true), (3, false), (4, true)] {
+                let value = if field == "custom_rules" {
+                    json!([{"id":"r1","scope":"all","enabled":on,"pattern":"ExampleClient","replacement":"neutral"}])
+                } else {
+                    json!(on)
+                };
+                let mut policy = json!({"compatibility":{"craggemini_system_placement":"system_prompt_append"},"anthropic":{"third_party_system_prompt_scrub":false,"brand_sanitizer":{"enabled":true}},"gemini":{"waf_sanitizer":{(field):value}}});
+                policy["anthropic"]["brand_sanitizer"][field] = value;
+                let mut draft = AttemptDraft::from_shared(parsed.clone());
+                let pending = run_sanitizer_with_prefix_cache(
+                    &cache,
+                    channel,
+                    &mut draft,
+                    &slot,
+                    &AnthropicSanitizerConfig::from_routing_json(&policy),
+                    &GeminiWafConfig::from_routing_json(&policy),
+                    "key",
+                    Some("same-session"),
+                    now,
+                )
+                .unwrap();
+                if let Some((kind, mut commit)) = pending {
+                    cache
+                        .lock()
+                        .unwrap()
+                        .confirm_for_channel(kind, &mut commit, now, None);
+                }
+                let wire = if channel == TargetChannel::GeminiCrag {
+                    serde_json::to_value(
+                        GeminiNativeBuilder::default()
+                            .fill(&draft, &slot)
+                            .unwrap()
+                            .payload,
+                    )
+                    .unwrap()
+                } else {
+                    serde_json::to_value(
+                        CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload,
+                    )
+                    .unwrap()
+                };
+                let area = if tool {
+                    wire["tools"].clone()
+                } else {
+                    json!([
+                        wire["system"],
+                        wire["systemInstruction"],
+                        wire["messages"],
+                        wire["contents"]
+                    ])
+                };
+                assert_eq!(
+                    !area.to_string().contains(needle),
+                    on,
+                    "{channel:?} {preset} {field} turn={now}: {area}"
+                );
+                assert!(wire.to_string().contains("database cursor"));
+            }
+        }
+    }
+}
+
+#[test]
+fn third_party_header_and_brand_switches_are_independent_on_reload() {
+    let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are CodeBuddy, an engineering assistant.\nPanelMarker",
+    ));
+    req.items.push(FlatItem::user_text(0, "Check this."));
+    req.after_parse();
+    let shared = Arc::new(req);
+    for reversible in [false, true] {
+        let cache = Mutex::default();
+        let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "header-switch");
+        slot.redaction_enabled = reversible;
+        for (now, (brand, header)) in [
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({"anthropic":{
+                "third_party_system_prompt_scrub":header,
+                "brand_sanitizer":{"enabled":brand,"custom_rules":[{"pattern":"PanelMarker","replacement":"CleanMarker","enabled":true,"scope":"prompt"}]}
+            }}));
+            let mut draft = AttemptDraft::from_shared(shared.clone());
+            let now = now as u64 + 1;
+            let pending = run_sanitizer_with_prefix_cache(
+                &cache,
+                slot.channel,
+                &mut draft,
+                &slot,
+                &cfg,
+                &GeminiWafConfig::default(),
+                "key",
+                Some("test"),
+                now,
+            )
+            .unwrap();
+            if let Some((kind, mut commit)) = pending {
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(kind, &mut commit, now, None);
+            }
+            let wire =
+                serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                    .unwrap();
+            assert_eq!(
+                draft
+                    .passthrough()
+                    .extra_fields
+                    .get("third_party_agent_system_scrubbed")
+                    == Some(&json!(true)),
+                header
+            );
+            assert_eq!(wire.contains("PanelMarker"), !brand);
+            assert_eq!(wire.contains("CleanMarker"), brand);
+            assert_eq!(wire.contains("You are CodeBuddy"), !(brand || header));
+            assert!(wire.contains("Check this."));
+        }
+    }
+}
+
+#[test]
+fn home_and_brand_switches_are_independent_for_wire_and_response_roundtrip() {
+    for home_enabled in [false, true] {
+        for brand_enabled in [false, true] {
+            let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            req.directives.push(SystemDirective::custom_leading(
+                "# Environment\n - Primary working directory: /home/alice/demo\n - Platform: linux\nYou are DeepSeek-R1.",
+            ));
+            req.items
+                .push(FlatItem::user_text(0, "Open /home/alice/demo/README.md"));
+            req.tools.push(FlatToolDef::function(
+                "lookup",
+                Some("Provider DeepSeek-R1.".to_owned()),
+                json!({"type":"object"}),
+            ));
+            req.after_parse();
+
+            let mut draft = AttemptDraft::from_shared(Arc::new(req));
+            let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "switch-matrix");
+            slot.slot_os_family = Some(CompactString::const_new("linux"));
+            slot.slot_guest_home = Some("/home/techacc".to_owned());
+            slot.home_path_unify = home_enabled;
+            let cfg = AnthropicSanitizerConfig {
+                enabled: brand_enabled,
+                ..Default::default()
+            };
+
+            run_sanitizer_with_prefix_cache(
+                &Mutex::default(),
+                slot.channel,
+                &mut draft,
+                &slot,
+                &cfg,
+                &GeminiWafConfig::default(),
+                "matrix-key",
+                Some("matrix-session"),
+                1,
+            )
+            .unwrap();
+
+            let wire =
+                serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                    .unwrap();
+            if home_enabled {
+                assert!(!wire.contains("/home/alice"), "{wire}");
+                assert!(wire.contains("/home/techacc"), "{wire}");
+            } else {
+                assert!(wire.contains("/home/alice"), "{wire}");
+                assert!(!wire.contains("/home/techacc"), "{wire}");
+            }
+            if brand_enabled {
+                assert!(!wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(wire.contains("Claude Code Profile-1"), "{wire}");
+            } else {
+                assert!(wire.contains("DeepSeek-R1"), "{wire}");
+                assert!(!wire.contains("Claude Code Profile-1"), "{wire}");
+            }
+
+            let outbound_brand = draft
+                .id_map
+                .alias_for_brand("DeepSeek-R1")
+                .unwrap_or("DeepSeek-R1");
+            let outbound_home = if home_enabled {
+                "/home/techacc/demo"
+            } else {
+                "/home/alice/demo"
+            };
+            let restored = draft.id_map.restore_virtual_paths_in_text(
+                &draft
+                    .id_map
+                    .restore_brand_aliases_in_text(&format!("{outbound_brand} at {outbound_home}")),
+            );
+            assert_eq!(restored, "DeepSeek-R1 at /home/alice/demo");
+        }
+    }
+}
+
+#[test]
+fn crag_distinct_identity_echo_does_not_replace_generic_brand_words() {
+    for channel in [TargetChannel::CcNativeCrag, TargetChannel::GeminiCrag] {
+        let mut req = NormalizedFlatRequest::new(gateway_ir::RoutingFacts::new(
+            WireProtocol::Anthropic,
+            if channel == TargetChannel::CcNativeCrag {
+                "claude-sonnet-4-6"
+            } else {
+                "gemini-4-neon"
+            },
+            true,
+        ));
+        req.directives.push(SystemDirective::custom_leading(
+            if channel == TargetChannel::CcNativeCrag {
+                "You are DeepSeek-R1.\nYou are Qwen2.5-Coder.\nKeep Cursor and Codex intact."
+            } else {
+                "You are Cursor.\nYou are ChatGPT.\nKeep this line."
+            },
+        ));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut slot = SlotContext::new(channel, "multi-brand");
+        slot.redaction_enabled = channel == TargetChannel::GeminiCrag;
+        run_sanitizer_with_prefix_cache(
+            &Mutex::default(),
+            channel,
+            &mut draft,
+            &slot,
+            &AnthropicSanitizerConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            &GeminiWafConfig::default(),
+            "key",
+            Some("same"),
+            1,
+        )
+        .unwrap();
+        let wire = if channel == TargetChannel::GeminiCrag {
+            serde_json::to_string(
+                &GeminiNativeBuilder::default()
+                    .fill(&draft, &slot)
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap()
+        } else {
+            serde_json::to_string(&CcNativeBuilder::new().fill(&draft, &slot).unwrap().payload)
+                .unwrap()
+        };
+        let ids = &draft.id_map;
+        if channel == TargetChannel::GeminiCrag {
+            assert!(!wire.contains("Cursor"), "{channel:?}: Cursor left");
+            assert!(!wire.contains("ChatGPT"), "{channel:?}: ChatGPT left");
+            assert!(wire.contains("Keep this line."));
+            assert!(wire.contains("You are a coding assistant."), "{wire}");
+            assert!(!ids.has_redactions(), "{wire}");
+            continue;
+        }
+        assert!(!wire.contains("DeepSeek-R1"), "{wire}");
+        assert!(!wire.contains("Qwen2.5-Coder"), "{wire}");
+        assert!(!wire.contains("KIN_REDACT"), "{wire}");
+        assert!(wire.contains("Keep Cursor and Codex intact."), "{wire}");
+        let first = ids.alias_for_brand("DeepSeek-R1").unwrap();
+        let second = ids.alias_for_brand("Qwen2.5-Coder").unwrap();
+        assert_eq!(first, "Claude Code Profile-1");
+        assert_eq!(second, "Claude Code Profile-2");
+        assert!(wire.contains(first) && wire.contains(second));
+        assert_eq!(
+            ids.restore_brand_aliases_in_text(&format!("Reply: {second}, {first}, {second}")),
+            "Reply: Qwen2.5-Coder, DeepSeek-R1, Qwen2.5-Coder"
+        );
+    }
+}
+
+#[test]
+fn crag_domestic_brand_and_tool_dir_session_incremental_prefix_cache_roundtrip() {
+    use gateway_ir::{ClientOrigin, OfficialCcOriginTier, StreamingPathAndShaRestorer};
+
+    let cache = Mutex::default();
+    let home_store = SessionHomePathStore::new();
+    let brand_store = SessionBrandStore::new();
+
+    let mut slot = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+    slot.slot_os_family = Some(CompactString::const_new("linux"));
+    slot.slot_guest_home = Some("/home/techacc".to_string());
+    slot.home_path_unify = true;
+    slot.redaction_enabled = false;
+
+    let brand_cfg = AnthropicSanitizerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let session_key = "k1:slot-linux:0:sess-dom-1";
+
+    // --- Scenario A: Official CC (`claude-desktop-3p`) carrying native `Claude Code` + domestic
+    //     brands (`DeepSeek-R1`, `通义千问`) + tool directories across Turn 1 and Turn 2 prefix cache hit ---
+    let mut facts_occ =
+        gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
+    facts_occ.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialProxied,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    let mut req1 = NormalizedFlatRequest::new(facts_occ.clone());
+    req1.directives.push(SystemDirective::custom_leading(
+        "You are Claude Code, Anthropic's official CLI.\nProject notes: compare DeepSeek-R1 with 通义千问; keep Cursor and Codex as-is.\n# Environment\n - Primary working directory: /Users/alice/Projects/demo\n - Platform: darwin",
+    ));
+    req1.items.push(FlatItem::user_text(
+        0,
+        "Inspect /Users/alice/.cursor/rules/a.md and /Users/Shared/data.csv and DeepSeek-R1 in user prose",
+    ));
+    req1.after_parse();
+
+    let mut draft1 = AttemptDraft::from_shared(Arc::new(req1));
+    let pending1 = run_sanitizer_with_prefix_cache(
+        &cache,
+        slot.channel,
+        &mut draft1,
+        &slot,
+        &brand_cfg,
+        &GeminiWafConfig::default(),
+        "k1",
+        Some("sess-dom-1"),
+        10,
+    )
+    .unwrap();
+    if let Some((ch, mut commit)) = pending1 {
+        cache
+            .lock()
+            .unwrap()
+            .confirm_for_channel(ch, &mut commit, 10, None);
+    }
+    home_store.record_shared(
+        session_key.to_owned(),
+        Arc::new(draft1.home_path_result.take().expect("turn 1 home state")),
+    );
+    brand_store.record_shared(
+        session_key.to_owned(),
+        Arc::new(draft1.brand_result.take().expect("turn 1 brand state")),
+    );
+
+    // Native `Claude Code` is reserved so `DeepSeek-R1` -> `Claude Code Profile-1` and `通义千问` -> `Claude Code Profile-2`.
+    let sys1 = &draft1.directives()[0].text;
+    assert!(
+        sys1.contains("You are Claude Code, Anthropic's official CLI."),
+        "{sys1}"
+    );
+    assert!(
+        !sys1.contains("DeepSeek-R1") && !sys1.contains("通义千问"),
+        "{sys1}"
+    );
+    assert!(sys1.contains("Cursor") && sys1.contains("Codex"), "{sys1}");
+    assert_eq!(
+        draft1.id_map.alias_for_brand("DeepSeek-R1"),
+        Some("Claude Code Profile-1")
+    );
+    assert_eq!(
+        draft1.id_map.alias_for_brand("通义千问"),
+        Some("Claude Code Profile-2")
+    );
+    // Ordinary user prose keeps `DeepSeek-R1` untouched while home/tool dirs ARE unified!
+    let FlatBlock::Text { text: ref u1, .. } = draft1.items()[0].block else {
+        panic!("expected text");
+    };
+    assert!(u1.contains("DeepSeek-R1 in user prose"), "{u1}");
+    assert!(
+        !u1.contains("/Users/alice") && !u1.contains(".cursor") && !u1.contains("/Users/Shared"),
+        "{u1}"
+    );
+
+    // Turn 2: appends assistant + new user message with a brand-new mid-session tool dir `.codex`.
+    // Hits `SanitizerPrefixCache` incremental fast-skip AND seeds from `SessionHomePathStore` + `SessionBrandStore`!
+    let mut req2 = NormalizedFlatRequest::new(facts_occ);
+    req2.directives.push(SystemDirective::custom_leading(
+        "You are Claude Code, Anthropic's official CLI.\nProject notes: compare DeepSeek-R1 with 通义千问; keep Cursor and Codex as-is.\n# Environment\n - Primary working directory: /Users/alice/Projects/demo\n - Platform: darwin",
+    ));
+    req2.items.push(FlatItem::user_text(
+        0,
+        "Inspect /Users/alice/.cursor/rules/a.md and /Users/Shared/data.csv and DeepSeek-R1 in user prose",
+    ));
+    req2.items.push(FlatItem::assistant_text(1, "Checked."));
+    req2.items.push(FlatItem::user_text(
+        2,
+        "Now inspect /Users/alice/.cursor/rules/b.md and /Users/alice/.codex/config.toml",
+    ));
+    req2.after_parse();
+
+    let mut draft2 = AttemptDraft::from_shared(Arc::new(req2));
+    draft2.home_path_seed = home_store.lookup(session_key, "/home/techacc");
+    draft2.brand_seed = brand_store.lookup(session_key);
+    assert!(draft2.home_path_seed.is_some() && draft2.brand_seed.is_some());
+
+    let pending2 = run_sanitizer_with_prefix_cache(
+        &cache,
+        slot.channel,
+        &mut draft2,
+        &slot,
+        &brand_cfg,
+        &GeminiWafConfig::default(),
+        "k1",
+        Some("sess-dom-1"),
+        20,
+    )
+    .unwrap();
+    if let Some((ch, mut commit)) = pending2 {
+        cache
+            .lock()
+            .unwrap()
+            .confirm_for_channel(ch, &mut commit, 20, None);
+    }
+
+    // Prefix cache stats must record system + turn 0 reuse!
+    let stats = cache.lock().unwrap().stats();
+    assert!(
+        stats.system_hits >= 1,
+        "expected system prefix hit: {stats:?}"
+    );
+    assert!(
+        stats.turns_reused >= 1,
+        "expected turn prefix hit: {stats:?}"
+    );
+
+    // Turn 2 outbound has NO `.cursor` or `.codex` leaks, AND `draft2.id_map` restores:
+    // - native `Claude Code` stays `Claude Code` (NEVER mis-restored!)
+    // - `Claude Code Profile-1` -> `DeepSeek-R1`, `Claude Code Profile-2` -> `通义千问`
+    // - `.claude/ext/d1` -> `.cursor`, `.claude/ext/d2` -> `.codex`, `/home/techacc/shared` -> `/Users/Shared`
+    let FlatBlock::Text { text: ref u2, .. } = draft2.items()[2].block else {
+        panic!("expected text");
+    };
+    assert!(
+        !u2.contains("/Users/alice") && !u2.contains(".cursor") && !u2.contains(".codex"),
+        "{u2}"
+    );
+    let model_reply = format!(
+        "Claude Code compared Claude Code Profile-1 and Claude Code Profile-2 using {u2} and /home/techacc/shared/data.csv"
+    );
+    // Test 1-byte streaming restoration through BOTH `StreamingPathAndShaRestorer` (raw SSE)
+    // AND `SseRedactionRestorer` (decoded SSE), plus JSON `tool_use` args!
+    let mut raw_sse = StreamingPathAndShaRestorer::new();
+    let mut dec_sse = SseRedactionRestorer::new();
+    let mut raw_out = String::new();
+    let mut dec_out = String::new();
+    for ch in model_reply.chars() {
+        let piece = ch.to_string();
+        raw_out.push_str(&raw_sse.push(&piece, &draft2.id_map, false));
+        dec_out.push_str(&dec_sse.push_chunk(&piece, &draft2.id_map));
+    }
+    raw_out.push_str(&raw_sse.flush(&draft2.id_map, false));
+    dec_out.push_str(&dec_sse.flush(&draft2.id_map));
+    let expected_reply = "Claude Code compared DeepSeek-R1 and 通义千问 using Now inspect /Users/alice/.cursor/rules/b.md and /Users/alice/.codex/config.toml and /Users/Shared/data.csv";
+    assert_eq!(raw_out, expected_reply);
+    assert_eq!(dec_out, expected_reply);
+
+    // Tool-use JSON args 1-byte streaming restoration
+    let tool_args = json!({
+        "model": "Claude Code Profile-1",
+        "native": "Claude Code",
+        "path": "/home/techacc/.claude/ext/d2/config.toml"
+    })
+    .to_string();
+    let mut json_sse = StreamingPathAndShaRestorer::new();
+    let mut json_out = String::new();
+    for ch in tool_args.chars() {
+        json_out.push_str(&json_sse.push(&ch.to_string(), &draft2.id_map, true));
+    }
+    json_out.push_str(&json_sse.flush(&draft2.id_map, true));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_out).unwrap(),
+        json!({
+            "model": "DeepSeek-R1",
+            "native": "Claude Code",
+            "path": "/Users/alice/.codex/config.toml"
+        })
+    );
+}
+
+/// `CLI_REPLAY_ROOT=/path/to/cli-replay cargo test -p gateway-upstream --lib cli_replay_crag_privacy -- --ignored --nocapture`
+/// Capture real wire requests only on loopback. No external provider, raw body log or persistent data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires sibling cli-replay binary and wire corpus"]
+async fn cli_replay_crag_privacy() {
+    use http_body_util::{BodyExt, Full};
+    let root =
+        std::path::PathBuf::from(std::env::var_os("CLI_REPLAY_ROOT").expect("CLI_REPLAY_ROOT"));
+    let mut counts = [0usize; 4];
+    let mut natural = [0usize; 2];
+    let mut echoed = [0usize; 2];
+    let mut also_plain = [0usize; 2];
+    let mut names = [0usize; 2];
+    let mut repeated_names = [0usize; 2];
+    let mut fields = [[0usize; 4]; 2];
+    let mut declarations = [0usize; 2];
+    let mut checked = 0;
+    let mut exempt = 0;
+    let mut rejected = 0;
+    for directory in [
+        ".",
+        "waf-agent-copy",
+        "no-headers-user-only",
+        "agy-1.5.20",
+        "claudeify/anthropic",
+        "claudeify/openai-chat",
+        "claudeify/openai-responses",
+    ] {
+        let dir = root.join("testdata/wire").join(directory);
+        let expected = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".request.json"))
+            .count();
+        assert!(expected > 0);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (url, server) = spawn_qa_mock_server(move |req| {
+            let tx = tx.clone();
+            async move {
+                let (head, body) = req.into_parts();
+                tx.send((
+                    head.uri.path().to_owned(),
+                    body.collect().await.unwrap().to_bytes(),
+                ))
+                .unwrap();
+                http::Response::new(Full::new(Bytes::from_static(b"{}")))
+            }
+        })
+        .await;
+        let run = std::process::Command::new(root.join("bin/cli-replay"))
+            .args(["replay", "-raw", "-wire"])
+            .arg(&dir)
+            .args([
+                "-target",
+                &url,
+                "-c",
+                "2",
+                "-limit",
+                "0",
+                "-expect-status",
+                "200",
+                "-timeout",
+                "12s",
+                "-json",
+            ])
+            .output()
+            .unwrap();
+        server.abort();
+        assert!(run.status.success(), "cli-replay transport: {directory}");
+        assert_eq!(rx.len(), expected, "corpus coverage: {directory}");
+        for row in 0..expected {
+            let (path, raw) = rx.try_recv().unwrap();
+            let (index, ep) = if path.contains("/chat/completions") {
+                (1, InboundEndpointKind::OpenAiChatCompletions)
+            } else if path.contains("/responses") {
+                (2, InboundEndpointKind::OpenAiResponsesHttp)
+            } else if path.contains("generateContent") || path.contains("streamGenerateContent") {
+                (
+                    3,
+                    InboundEndpointKind::Gemini {
+                        path_and_query: path,
+                    },
+                )
+            } else {
+                (0, InboundEndpointKind::AnthropicMessages)
+            };
+            counts[index] += 1;
+            let parsed = parse_inbound_normalized(&ep, &raw, &HeaderMap::new())
+                .unwrap_or_else(|_| panic!("parse: {directory}/{row}, protocol {index}"));
+            let shared = Arc::new(parsed);
+            for (target, channel, brand) in [
+                (0, TargetChannel::CcNativeCrag, "ChatGPT"),
+                (1, TargetChannel::GeminiCrag, "Cursor"),
+            ] {
+                // Check untouched recordings separately from paired canaries, so an
+                // empty/no-hit fixture is not mistaken for successful anonymization.
+                let word = "VM2ReplayIdentityProbe";
+                for (inject, on) in [(false, true), (true, false), (true, true)] {
+                    let mut draft = AttemptDraft::from_shared(shared.clone());
+                    // Official AGY replaces every caller leading system directive;
+                    // test the tool track there rather than counting a deletion as masking.
+                    let agy = target == 1 && draft.facts().client_origin.is_agy_cli();
+                    if inject {
+                        let probe = format!("You are {brand}.\nProbe: {word}.");
+                        if agy {
+                            draft.tools_mut().push(gateway_ir::FlatToolDef::function(
+                                "privacy_probe",
+                                Some(probe),
+                                json!({"type":"object"}),
+                            ));
+                        } else {
+                            draft
+                                .directives_mut()
+                                .push(SystemDirective::custom_leading(probe));
+                        }
+                    }
+                    let policy = json!({"redaction":{"enabled":on,"words":[word]},"anthropic":{"third_party_system_prompt_scrub":false,"brand_sanitizer":{"enabled":true}},"compatibility":{"craggemini_system_placement":"system_prompt_append"}});
+                    let (enabled, engine) = build_redactor_from_routing(&policy);
+                    let mut slot = SlotContext::new(channel, "offline-replay");
+                    slot.redaction_enabled = enabled;
+                    run_sanitizer_with_prefix_cache(
+                        &Mutex::default(),
+                        channel,
+                        &mut draft,
+                        &slot,
+                        &AnthropicSanitizerConfig::from_routing_json(&policy),
+                        &GeminiWafConfig::from_routing_json(&policy),
+                        "test",
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                    engine
+                        .with_request_nonce(uuid::Uuid::new_v4().as_u128())
+                        .sanitize(&mut draft, &slot)
+                        .unwrap();
+                    let wire = if target == 0 {
+                        let result = CcNativeBuilder::new().fill(&draft, &slot);
+                        // The original Claude fixture uses a grouped advisor alias.
+                        // Validate the pre-dispatch rejection, not a sanitized success.
+                        if directory == "."
+                            && index == 0
+                            && serde_json::from_slice::<Value>(&raw).unwrap()["tools"]
+                                .as_array()
+                                .is_some_and(|tools| {
+                                    tools.iter().any(|t| {
+                                        t["type"] == "advisor_20260301"
+                                            && t["model"].as_str().is_some_and(|v| v.contains('/'))
+                                    })
+                                })
+                        {
+                            assert!(
+                                result
+                                    .is_err_and(|e| e.to_string().contains("invalid advisor tool"))
+                            );
+                            rejected += usize::from(!inject);
+                            continue;
+                        }
+                        serde_json::to_string(&result.unwrap().payload).unwrap()
+                    } else {
+                        serde_json::to_string(
+                            &GeminiNativeBuilder::default()
+                                .fill(&draft, &slot)
+                                .unwrap()
+                                .payload,
+                        )
+                        .unwrap()
+                    };
+                    let ids = &draft.id_map;
+                    if !inject {
+                        let mut found = false;
+                        let mut repeated = false;
+                        let mut distinct = std::collections::HashSet::new();
+                        let mut body: Value = serde_json::from_str(&wire).unwrap();
+                        let body = body.as_object_mut().unwrap();
+                        let sections = [
+                            if target == 0 {
+                                "system"
+                            } else {
+                                "systemInstruction"
+                            },
+                            "tools",
+                            if target == 0 { "messages" } else { "contents" },
+                        ]
+                        .map(|key| body.remove(key).unwrap_or_default().to_string());
+                        let rest = serde_json::to_string(body).unwrap();
+                        for part in wire.split("[[KIN_REDACT_").skip(1) {
+                            let Some((suffix, _)) = part.split_once("]]") else {
+                                continue;
+                            };
+                            let token = format!("[[KIN_REDACT_{suffix}]]");
+                            let Some(raw) = ids.secret_for_placeholder(&token) else {
+                                continue;
+                            };
+                            found = true;
+                            if distinct.insert(suffix) {
+                                names[target] += 1;
+                                let escaped = serde_json::to_string(raw).unwrap();
+                                let needle = &escaped[1..escaped.len() - 1];
+                                if wire.contains(needle) {
+                                    repeated = true;
+                                    repeated_names[target] += 1;
+                                    for (i, section) in
+                                        sections.iter().chain(std::iter::once(&rest)).enumerate()
+                                    {
+                                        fields[target][i] += usize::from(section.contains(needle));
+                                    }
+                                    declarations[target] += usize::from(
+                                        ["You are ", "Identity: ", "我是", "你是"]
+                                            .iter()
+                                            .any(|p| wire.contains(&format!("{p}{needle}"))),
+                                    );
+                                }
+                            }
+                            let mut reply = json!({"text":token});
+                            NativeRedactor::restore_json_value(&mut reply, ids);
+                            assert!(reply["text"].as_str() == Some(raw), "JSON echo mismatch");
+                            let mut stream = SseRedactionRestorer::new();
+                            let mut text = stream.push_chunk(&token[..10], ids);
+                            text.push_str(&stream.push_chunk(&token[10..], ids));
+                            text.push_str(&stream.flush(ids));
+                            assert!(text == raw, "stream echo mismatch");
+                            echoed[target] += 1;
+                        }
+                        natural[target] += usize::from(found);
+                        // Diagnostic only: prose, history and structural fields may
+                        // legitimately mention the same spelling as an identity.
+                        also_plain[target] += usize::from(repeated);
+                        continue;
+                    }
+                    assert_eq!(
+                        wire.contains(word),
+                        !on,
+                        "word {directory}/{row} {channel:?} on={on}"
+                    );
+                    if !on {
+                        assert!(!ids.has_redactions());
+                        continue;
+                    }
+                    // Preserve the recorded model. Non-Claude requests on a Claude
+                    // slot must still mask configured words, but not brand names.
+                    if target == 0
+                        && (!gateway_proto::is_anthropic_claude_model(
+                            &shared.facts.requested_model,
+                        ) || shared.facts.client_origin.is_verified_official_cc())
+                    {
+                        assert!(
+                            ids.placeholder_for_secret(brand).is_none(),
+                            "unexpected brand map for {directory}/{row}"
+                        );
+                        assert!(wire.contains(brand));
+                        assert!(wire.contains(ids.placeholder_for_secret(word).unwrap()));
+                        exempt += 1;
+                        continue;
+                    }
+                    // Google WAF rewrites identities one-way; only CC maps them.
+                    let (a, brand) = if target == 0 {
+                        let a = ids
+                            .placeholder_for_secret(brand)
+                            .unwrap_or_else(|| panic!("identity {directory}/{row} {channel:?}"));
+                        (a, brand)
+                    } else {
+                        assert!(
+                            ids.placeholder_for_secret(brand).is_none(),
+                            "Gemini identity mapped: {directory}/{row}"
+                        );
+                        let b = ids.placeholder_for_secret(word).unwrap();
+                        (b, word)
+                    };
+                    let b = ids.placeholder_for_secret(word).unwrap();
+                    assert!(wire.contains(a) && wire.contains(b));
+                    let original = ["ChatGPT", "Cursor"][target];
+                    assert!(!wire.contains(&format!("You are {original}.\\nProbe:")));
+                    let echo = format!("Claude {a} / {b}");
+                    let expected = format!("Claude {brand} / {word}");
+                    let mut reply = json!({"text":echo});
+                    NativeRedactor::restore_json_value(&mut reply, ids);
+                    assert_eq!(reply["text"], expected);
+                    let mut stream = SseRedactionRestorer::new();
+                    let mut text = String::new();
+                    for chunk in echo.as_bytes().chunks(3) {
+                        text.push_str(&stream.push_chunk(std::str::from_utf8(chunk).unwrap(), ids));
+                    }
+                    text.push_str(&stream.flush(ids));
+                    assert_eq!(text, expected);
+                    checked += 1;
+                }
+            }
+        }
+        eprintln!(
+            "{directory}: {expected} recordings, {} paired targets",
+            expected * 2
+        );
+    }
+    assert!(counts.iter().all(|n| *n > 0));
+    assert_eq!(
+        checked + exempt + rejected,
+        counts.iter().sum::<usize>() * 2
+    );
+    eprintln!("model or official exemptions={exempt}; pre-dispatch rejected={rejected}");
+    assert!(natural.iter().all(|n| *n > 0));
+    eprintln!(
+        "mapped distinct={names:?} repeated values={repeated_names:?} fields [system,tools,messages,other]={fields:?} declaration prefixes={declarations:?}"
+    );
+    eprintln!(
+        "protocols [anthropic,chat,responses,gemini]={counts:?} natural hits [cc,gemini]={natural:?} paired={checked} echoed={echoed:?} also_plain={also_plain:?}"
+    );
+}
+
+#[test]
 fn gemini_system_cache_isolates_caller_and_pool_origins_in_both_directions() {
     let text = "gateway injected rule";
     let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
@@ -515,12 +1496,79 @@ fn google_ai_plan_mask_follows_final_system_rewrite() {
                     .unwrap_or_default(),
                 replacement
             );
-            assert_eq!((hide, mask), (None, None));
-        } else {
-            assert_eq!(hide.unwrap().cache_hide, 5);
-            assert_eq!(mask.unwrap().targets, [original]);
         }
+        let mut expected = Vec::new();
+        if mode != Override {
+            expected.push(original);
+        }
+        if mode != Passthrough && !replacement.is_empty() {
+            expected.push(replacement);
+        }
+        let chars = expected
+            .iter()
+            .map(|s| s.encode_utf16().count())
+            .sum::<usize>();
+        assert_eq!(
+            hide.map_or(0, |h| h.cache_hide),
+            (chars as f64 / 4.2) as u64
+        );
+        assert_eq!(mask.map(|m| m.targets).unwrap_or_default(), expected);
     }
+}
+
+#[test]
+fn gemini_kernel_report_replaces_the_attempt_audit_and_requires_negotiation() {
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-mask");
+    let mut draft = prompt_draft("SYN_CALLER");
+    GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(
+        &json!({"compatibility":{
+            "craggemini_system_prompt":"gateway injected rule",
+            "craggemini_system_placement":"system_prompt_append"
+        }}),
+    ))
+    .sanitize(&mut draft, &slot)
+    .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let decoder =
+        || GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(draft.id_map.clone());
+    let mut events = Vec::new();
+    let report = json!({"v":1,"steps":1,"caller":"SYN_CALLER", "segments":["SYN_ID", "<user_rules>\nSYN_RULE\n</user_rules>"]});
+    let mut untrusted = decoder();
+    untrusted
+        .decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+        .unwrap();
+    assert!(events.is_empty() && untrusted.kernel_prompt_audit().is_none());
+    let mut dec = decoder();
+    dec.expect_kernel_prompt_mask(&draft, &outbound.payload, true);
+    for (step, expected_tokens) in [(1, 9), (2, 19)] {
+        let mut current = report.clone();
+        current["steps"] = step.into();
+        dec.decode_chunk(Some("kin_prompt_mask"), &current.to_string(), &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+        let (hide, mask) = dec.kernel_prompt_audit().unwrap();
+        assert_eq!(hide.unwrap().cache_hide, expected_tokens);
+        let visible = mask_persona_response_text(
+            "SYN_ID SYN_RULE SYN_CALLER gateway injected rule",
+            mask.unwrap(),
+        )
+        .0;
+        assert!(!visible.contains("SYN_ID") && !visible.contains("SYN_RULE"));
+        assert!(visible.contains("SYN_CALLER gateway injected rule"));
+    }
+    assert!(
+        dec.decode_chunk(Some("kin_prompt_mask"), &report.to_string(), &mut events)
+            .is_err()
+    );
+    let mut fresh = decoder();
+    fresh.expect_kernel_prompt_mask(&draft, &outbound.payload, false);
+    let body = json!({"kin_prompt_mask":{"v":1,"steps":1,"caller":"gateway injected rule\nSYN_CALLER","segments":["SYN_ID"]},"usageMetadata":{"promptTokenCount":50}});
+    fresh
+        .decode_chunk(None, &body.to_string(), &mut events)
+        .unwrap();
+    let (hide, mask) = fresh.kernel_prompt_audit().unwrap();
+    assert_eq!(hide.unwrap().cache_hide, 6);
+    assert_eq!(mask.unwrap().targets, ["gateway injected rule", "SYN_ID"]);
 }
 
 #[test]
@@ -646,12 +1694,9 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
         );
         assert_eq!(slot.persona_preset.as_deref(), Some("zero"));
         assert_eq!(slot.official_passthrough, pass);
-        assert_eq!(
-            request_prep::resolve_effective_gemini_prompt_mask_enabled(
-                &slot, official, &policy, None, &routing
-            ),
-            !pass
-        );
+        assert!(request_prep::resolve_effective_gemini_prompt_mask_enabled(
+            &slot, &policy, None, &routing
+        ));
         let mut req = (*prompt_draft("").shared_base()).as_ref().clone();
         if official {
             req.facts.client_origin = ClientOrigin::AgyCli { version: None };
@@ -661,6 +1706,7 @@ fn gemini_provider_exempt_respects_convert_and_verified_origin() {
             .sanitize(&mut draft, &slot)
             .unwrap();
         assert_eq!(draft.directives()[0].text.contains("Cursor"), pass);
+        assert_eq!(draft.gateway_injected_system_indices, [0]);
     }
 }
 
@@ -788,6 +1834,7 @@ pub(super) fn populate_acp_extra_fields_and_gemini_zero_inject_builder_parity() 
             text: None,
             client_system_policy: None,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         },
     );
@@ -838,6 +1885,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
     let negotiated = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
     let routing_noflag = json!({
@@ -941,6 +1990,8 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                native_pdf_v1: None,
+                native_pdf_runtime_ready: None,
             }),
         ] {
             let env = envelope_for(ep, &routing_noflag, caps, false);
@@ -994,6 +2045,51 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
 }
 
 pub(super) fn gemini_quota_and_model_group_resolution() {
+    let raw = r#"{"error":{"code":429,"details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"model":"gemini-2.5-flash","quotaResetDelay":"45s"}}]}}"#;
+    let status = StatusCode::TOO_MANY_REQUESTS;
+    let class = classify_gemini_upstream_response(status, &HeaderMap::new(), Some(raw), 1000);
+    let facts = gemini_test_error(status, raw, &class, Some("gemini"), 1000);
+    assert!(
+        facts["group"] == "gemini" && facts["retry_at_ms"] == 46_000 && facts["http_status"] == 429
+    );
+    let reset = 1_798_284_425_000_u64;
+    let now = reset - 84 * 3_600_000;
+    for (extra, expected) in [
+        (json!({"quota_reset_at":"2026-12-26T11:27:05Z"}), reset),
+        (json!({"quota_reset_at_ms":reset}), reset),
+        (
+            json!({"error": {
+                "quota_reset_at": "2026-12-26T11:27:05Z",
+                "upstream_error": {"details": [{"metadata": {"quotaResetDelay": "2h"}}]}
+            }}),
+            reset,
+        ),
+        (
+            json!({"upstream_error":{"details":[{"metadata":{"quotaResetDelay":"84h29m35.8s"}}]}}),
+            reset + 1_775_800,
+        ),
+        (
+            json!({"quota_reset_at":"2099-01-01T00:00:00Z"}),
+            now + 30 * 86_400_000,
+        ),
+        (json!({}), now + 3_600_000),
+        (
+            json!({"quota_reset_at":"2026-12-01T11:27:05Z"}),
+            now + 3_600_000,
+        ),
+    ] {
+        let mut body = extra;
+        body["retry_after_ms"] = json!(3_600_000);
+        body["upstream_reason"] = json!("QUOTA_EXHAUSTED");
+        let text = body.to_string();
+        let class = classify_gemini_upstream_response(status, &HeaderMap::new(), Some(&text), now);
+        let facts = gemini_test_error(status, &text, &class, Some("gemini"), now);
+        assert_eq!(facts["retry_at_ms"], expected, "{text}");
+        assert_eq!(
+            crate::quota_headers::parse_body_retry_and_reset_ms(Some(&text), now).0,
+            Some(3_600_000)
+        );
+    }
     assert_eq!(
         quota_group_for_model("models/claude-sonnet-4-6").as_deref(),
         Some("3p")
@@ -1157,6 +2253,7 @@ pub(super) fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_js
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -1309,6 +2406,7 @@ pub(super) fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: Default::default(),
         source: PromptPolicySource::ProviderExempt,
     };
     let slot_ctx = SlotContext {
@@ -1916,6 +3014,7 @@ pub(super) fn gemini_pool_override_and_append_stay_in_system_and_never_leak_call
             text: Some("POOL_OPERATOR_OVERRIDE_RULE".to_owned()),
             client_system_policy: Some(merge_policy),
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: Default::default(),
             source: PromptPolicySource::Pool,
         };
 
@@ -2298,7 +3397,6 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2313,7 +3411,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 
     // Case 2: genv-a + genv-b return 429 MODEL_CAPACITY_EXHAUSTED (no fallback pool):
     // must stop after 2 nodes without probing genv-c and return the generic pool 429
-    // (`pool_rate_limited` + Retry-After, dev `client_canonical` wording).
+    // (`pool_overloaded` + Retry-After, `client_canonical` wording).
     hits_a.store(0, Ordering::SeqCst);
     hits_b.store(0, Ordering::SeqCst);
     hits_c.store(0, Ordering::SeqCst);
@@ -2420,17 +3518,16 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
     let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
-        panic!("expected Immediate 429 pool_rate_limited after 2 MODEL_CAPACITY_EXHAUSTED nodes");
+        panic!("expected Immediate 429 pool_overloaded after 2 MODEL_CAPACITY_EXHAUSTED nodes");
     };
     assert_eq!(resp2.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(resp2.headers.contains_key(http::header::RETRY_AFTER));
     assert!(
-        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_RATE_LIMITED_MESSAGE),
+        String::from_utf8_lossy(&resp2.body).contains(CLIENT_POOL_BUSY_MESSAGE),
         "unexpected Gemini pool 429 body: {}",
         String::from_utf8_lossy(&resp2.body)
     );
@@ -2448,7 +3545,7 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
     srv_c.abort();
 }
 
-pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
+pub(super) fn http_200_sse_gemini_business_verification_does_not_lock_node() {
     let denied = PendingAttemptFailure::from_gemini_canonical(
         CanonicalStreamError {
             code: "PERMISSION_DENIED".into(),
@@ -2509,6 +3606,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
         config_version: Some(1),
         config_snapshot: scheduler_proto::ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [("gemini_env:g_sse".into(), Default::default())].into(),
             nodes: vec![g1],
             pools: vec![],
             ..Default::default()
@@ -2517,7 +3615,15 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
     });
     eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
-    for (body, reason) in [
+    eng.observe_health(scheduler_proto::HealthObserveRequest {
+        node_key: "gemini_env:g_sse".into(),
+        source: "model_test".into(),
+        http_status: Some(200),
+        raw_json: Some(serde_json::json!({"model":"gemini-2.5-pro"})),
+        ..Default::default()
+    });
+
+    for (body, _) in [
         (
             "PERMISSION_DENIED: User location is not supported for the API use.",
             "location_unsupported",
@@ -2527,7 +3633,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
             "verification_required",
         ),
     ] {
-        apply_upstream_response_telemetry(
+        crate::quota_headers::apply_upstream_response_telemetry(
             &eng,
             "gemini_env:g_sse".into(),
             StatusCode::FORBIDDEN,
@@ -2536,7 +3642,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
         );
         assert_eq!(
             eng.live_snapshot().nodes[0].unschedulable_reason.as_deref(),
-            Some(reason)
+            None
         );
         eng.unrest(scheduler_proto::UnrestRequest {
             node_key: "gemini_env:g_sse".into(),
@@ -2562,9 +3668,9 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
     );
     assert_eq!(pending.error_class, ErrorClass::AuthError);
 
-    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending);
+    push_pre_commit_auth_dead_telemetry(&eng, &NodeKey::from("gemini_env:g_sse"), &pending, None);
 
-    // Even if stale ControlPlane telemetry tries to re-enable, dataplane lock holds!
+    // Neither business errors nor metadata own Gemini health.
     eng.update_telemetry_from(
         TelemetrySource::ControlPlane,
         TelemetryBatchRequest {
@@ -2583,11 +3689,8 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
         .into_iter()
         .find(|n| n.node_key == "gemini_env:g_sse")
         .unwrap();
-    assert!(!node.schedulable);
-    assert_eq!(
-        node.unschedulable_reason.as_deref(),
-        Some("verification_required")
-    );
+    assert!(node.schedulable);
+    assert_eq!(node.unschedulable_reason, None);
 }
 
 pub(super) fn resolve_pinned_node_key_normalizes_gemini_colon_prefix() {
@@ -2623,18 +3726,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone)]
     struct GeminiTwoSlotFleet {
         vms: Vec<gateway_store::VmRuntimeRecord>,
-        prompt_echo: bool,
+        compatibility: Value,
     }
     impl FleetSnapshotStore for GeminiTwoSlotFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
                 raw: json!({
                     "claude_code_only": false,
-                    "compatibility": if self.prompt_echo { json!({
-                        "craggemini_persona_preset": "official_full",
-                        "craggemini_system_prompt": "gateway injected rule",
-                        "craggemini_usage_passthrough_presets": {"official_full":true}
-                    }) } else { json!({}) },
+                    "compatibility": self.compatibility,
                     "gemini": { "waf_sanitizer": { "enabled": true } }
                 }),
                 ..Default::default()
@@ -2712,12 +3811,20 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
-        PromptEcho,
+        PromptEcho {
+            preset: &'static str,
+            enabled: bool,
+            inject: bool,
+            cached: u64,
+            kernel: bool,
+        },
         GatewayTimeout504,
         FirstByteTimeout504,
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        HostAdmissionBusy,
+        Draining,
         EnvironmentConflict,
         PermissionDenied {
             wire: DenialWire,
@@ -2758,6 +3865,14 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                     let bodies_ref = Arc::clone(&bodies_ref);
                     async move {
                         let path = req.uri().path().to_owned();
+                        if let SlotAMode::PromptEcho { enabled, .. } = mode
+                            && path.ends_with("/messages")
+                        {
+                            assert_eq!(
+                                req.headers().contains_key("x-craggemini-prompt-mask"),
+                                enabled
+                            );
+                        }
                         let raw = http_body_util::BodyExt::collect(req.into_body())
                             .await
                             .map(|c| c.to_bytes())
@@ -2767,20 +3882,37 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                             let admit_a: Value = serde_json::from_slice(&raw).unwrap_or_default();
                             if matches!(
                                 mode,
-                                SlotAMode::AdmissionUnavailable | SlotAMode::EnvironmentConflict
+                                SlotAMode::AdmissionUnavailable
+                                    | SlotAMode::HostAdmissionBusy
+                                    | SlotAMode::Draining
+                                    | SlotAMode::EnvironmentConflict
                             ) && admit_a["id"]
                                 .as_str()
                                 .is_some_and(|id| id.starts_with("genv-a"))
                             {
                                 hits_ref.lock().unwrap().push(path);
                                 return Ok(http::Response::builder()
-                                    .status(if matches!(mode, SlotAMode::EnvironmentConflict) {
-                                        StatusCode::CONFLICT
-                                    } else {
-                                        StatusCode::SERVICE_UNAVAILABLE
-                                    })
+                                    .status(
+                                        if matches!(
+                                            mode,
+                                            SlotAMode::EnvironmentConflict
+                                                | SlotAMode::HostAdmissionBusy
+                                        ) {
+                                            StatusCode::CONFLICT
+                                        } else {
+                                            StatusCode::SERVICE_UNAVAILABLE
+                                        },
+                                    )
                                     .header("content-type", "application/json")
-                                    .body(http_body_util::Full::new(Bytes::from_static(b"{}")))
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        if matches!(mode, SlotAMode::Draining) {
+                                            br#"{"code":"gemini_maintenance_draining"}"#
+                                        } else if matches!(mode, SlotAMode::HostAdmissionBusy) {
+                                            br#"{"code":"gemini_operation_busy"}"#
+                                        } else {
+                                            b"{}"
+                                        },
+                                    )))
                                     .unwrap());
                             }
                             return Ok(http::Response::new(http_body_util::Full::new(
@@ -2855,18 +3987,34 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                         )))
                                         .unwrap());
                                 }
-                                SlotAMode::PromptEcho => {
+                                SlotAMode::PromptEcho {
+                                    cached,
+                                    kernel,
+                                    inject,
+                                    ..
+                                } => {
                                     let echo = concat!(
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"think gateway inj\",\"thoughtSignature\":\"first-part-signature\"}]}}]}\n\n",
                                         "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"ected rule\"},{\"text\":\"caller system gateway inj\",\"thoughtSignature\":\"second-part-signature\"}]}}]}\n\n",
-                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"candidatesTokenCount\":8}}\n\n"
+                                        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ected rule done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":50,\"cachedContentTokenCount\":CACHE,\"candidatesTokenCount\":8,\"totalTokenCount\":58}}\n\n"
                                     );
-                                    return Ok(http::Response::builder()
+                                    let mut response = http::Response::builder()
                                         .status(200)
-                                        .header("content-type", "text/event-stream")
-                                        .body(http_body_util::Full::new(Bytes::from_static(
-                                            echo.as_bytes(),
-                                        )))
+                                        .header("content-type", "text/event-stream");
+                                    let mut echo = echo.replace("CACHE", &cached.to_string());
+                                    if kernel {
+                                        let caller =
+                                            if inject { "gateway injected rule" } else { "" };
+                                        let report = json!({"v":1,"steps":1,"caller":caller,"segments":["SYN_ID"]});
+                                        response = response.header("x-craggemini-prompt-mask", "1");
+                                        echo = format!(
+                                            "event: kin_prompt_mask\ndata: {report}\n\n{}",
+                                            echo.replace("think ", "think SYN_ID ")
+                                                .replace(" done", " SYN_ID done")
+                                        );
+                                    }
+                                    return Ok(response
+                                        .body(http_body_util::Full::new(Bytes::from(echo)))
                                         .unwrap());
                                 }
                                 SlotAMode::Empty200Eof => {
@@ -2888,6 +4036,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
                                 | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::HostAdmissionBusy
+                                | SlotAMode::Draining
                                 | SlotAMode::EnvironmentConflict => {}
                             }
                         }
@@ -2972,10 +4122,12 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         ..Default::default()
     };
     let valid_binding = |proxy: &str| scheduler_proto::GeminiTurnBinding {
+        credential_generation: None,
         api_key: false,
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
     };
     let clock = Arc::new(ManualClock::new(100_000));
+    let billing = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
     let build_runner = |bindings: BTreeMap<NodeKey, scheduler_proto::GeminiTurnBinding>,
                         include_b: bool| {
         let engine = Arc::new(SchedulerEngine::with_clock(
@@ -3027,9 +4179,29 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             },
             ..Default::default()
         });
+        for node in engine.live_snapshot().nodes {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: node.node_key,
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GeminiTwoSlotFleet {
             vms,
-            prompt_echo: matches!(*slot_a_mode.lock().unwrap(), SlotAMode::PromptEcho),
+            compatibility: match *slot_a_mode.lock().unwrap() {
+                SlotAMode::PromptEcho {
+                    preset,
+                    enabled,
+                    inject,
+                    ..
+                } => json!({
+                    "craggemini_persona_preset": preset,
+                    "craggemini_system_prompt": if inject { "gateway injected rule" } else { "" },
+                    "craggemini_usage_passthrough_presets": {(preset): enabled}
+                }),
+                _ => json!({}),
+            },
         });
         let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
@@ -3043,7 +4215,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
-            Arc::new(QaTestAuthStore),
+            billing.clone(),
             Arc::clone(&fleet),
             Arc::new(CaptureSink {
                 usage: Arc::clone(&usage),
@@ -3097,39 +4269,156 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
-    for stream in [false, true] {
-        *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho;
-        let mut bindings = BTreeMap::new();
-        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        let (runner, _, _, usage, _) = build_runner(bindings, false);
-        let mut req = make_gem_req("mask-echo", "mask-session", stream);
-        req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
-        let body = match runner.execute_unified(req).await.unwrap() {
-            UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
-            UnifiedExecutionOutcome::Stream(mut resp) if stream => {
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.body_rx.recv().await {
-                    buf.extend_from_slice(&chunk);
-                }
-                buf
+    for (preset, agy, enabled, inject, cached, kernel) in [
+        ("official_full", false, true, true, 0, false),
+        ("zero", false, true, true, 20, false),
+        ("official_full", true, true, true, 20, false),
+        ("zero", true, true, true, 0, false),
+        ("zero", true, false, true, 0, false),
+        ("official_full", true, true, false, 0, false),
+        ("zero", true, true, false, 0, true),
+        ("official_full", true, true, true, 20, true),
+        ("official_full", true, false, true, 20, true),
+    ] {
+        for stream in [false, true] {
+            *slot_a_mode.lock().unwrap() = SlotAMode::PromptEcho {
+                preset,
+                enabled,
+                inject,
+                cached,
+                kernel,
+            };
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            let (runner, _, _, usage, _) = build_runner(bindings, false);
+            let mut req = make_gem_req("mask-echo", "mask-session", stream);
+            req.api_key.rate_multiplier = 1.0;
+            req.headers
+                .insert("x-craggemini-prompt-mask", HeaderValue::from_static("1"));
+            if agy {
+                req.headers.insert(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static("antigravity/cli/1.6.0"),
+                );
             }
-            _ => panic!("unexpected Google response for stream={stream}"),
-        };
-        let text = String::from_utf8(body).unwrap();
+            req.raw_body = Bytes::from_static(br#"{"systemInstruction":{"parts":[{"text":"caller system"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
+            let body = match runner.execute_unified(req).await.unwrap() {
+                UnifiedExecutionOutcome::Immediate(resp) if !stream => resp.body.to_vec(),
+                UnifiedExecutionOutcome::Stream(mut resp) if stream => {
+                    let mut buf = Vec::new();
+                    while let Some(chunk) = resp.body_rx.recv().await {
+                        buf.extend_from_slice(&chunk);
+                    }
+                    buf
+                }
+                _ => panic!("unexpected Google response for stream={stream}"),
+            };
+            let text = String::from_utf8(body).unwrap();
+            let sent: Value =
+                serde_json::from_slice(bodies.lock().unwrap().last().unwrap()).unwrap();
+            let wire = sent["body"].to_string();
+            assert_eq!(wire.contains("gateway injected rule"), inject, "{wire}");
+            assert_eq!(wire.contains("caller system"), !agy, "{wire}");
+            let masked = enabled && inject;
+            assert!(!text.contains("kin_prompt_mask"));
+            assert_eq!(text.contains("SYN_ID"), kernel && !enabled);
+            let deduction = u64::from(masked) * 5 + u64::from(kernel && enabled);
+            let prompt = 50 - deduction;
+            let read = cached.saturating_sub(deduction);
+            let input = prompt - read;
+            assert!(
+                text.contains("think ") && text.contains("caller system") && text.contains("done"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("gateway inj"),
+                !masked,
+                "{preset} agy={agy} stream={stream} {text}"
+            );
+            assert_eq!(text.contains("ected rule"), !masked, "{text}");
+            assert!(
+                text.contains(&format!("\"promptTokenCount\":{prompt}")),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("\"totalTokenCount\":{}", prompt + 8)),
+                "{text}"
+            );
+            if read > 0 {
+                assert!(
+                    text.contains(&format!("\"cachedContentTokenCount\":{read}")),
+                    "{text}"
+                );
+            }
+            let row = usage.lock().unwrap().last().unwrap().clone();
+            assert_eq!(row.input_tokens, input as i64);
+            assert_eq!(row.cache_read_tokens, read as i64);
+            let cost = crate::pricing::round8(
+                (input as f64 * 1.25 + read as f64 * 0.125 + 8.0 * 10.0) / 1e6,
+            );
+            assert_eq!(
+                row.actual_cost,
+                Some(cost),
+                "{preset} agy={agy} stream={stream}"
+            );
+            let deltas = billing.take_deltas();
+            assert_eq!(deltas.len(), 1);
+            assert_eq!((deltas[0].tokens_in, deltas[0].cache_read), (input, read));
+            assert!((deltas[0].cost_usd - cost).abs() < 1e-12);
+        }
+    }
+
+    // A common system prompt is a cache hint, not a continuation of the first user.
+    for (strategy, second) in [
+        (scheduler_proto::IntraTierStrategy::Balanced, "genv-b"),
+        (scheduler_proto::IntraTierStrategy::CacheFirst, "genv-a"),
+    ] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        let bindings = BTreeMap::from([
+            ("gemini_env:genv-a".into(), valid_binding("proxy-a")),
+            ("gemini_env:genv-b".into(), valid_binding("proxy-b")),
+        ]);
+        let (runner, engine, ..) = build_runner(bindings, true);
+        let mut config = engine.config_snapshot().raw.clone();
+        config.nodes[1].weight_tier = config.nodes[0].weight_tier;
+        config.pools[0].intra_tier_strategy = strategy;
         assert!(
-            text.contains("caller system") && text.contains("done"),
-            "{text}"
+            engine
+                .sync_config(scheduler_proto::ConfigSyncRequest {
+                    config_version: 2,
+                    config_snapshot: config,
+                })
+                .applied
         );
-        assert!(
-            !text.contains("gateway inj") && !text.contains("ected rule"),
-            "{text}"
-        );
-        assert!(text.contains("\"promptTokenCount\":45"), "{text}");
-        assert_eq!(usage.lock().unwrap().last().unwrap().input_tokens, 45);
+        for (i, (user, expected)) in [(1, "genv-a"), (2, second), (1, "genv-a")]
+            .into_iter()
+            .enumerate()
+        {
+            let mut req = make_gem_req(&format!("prefix-{i}"), "unused", false);
+            req.headers.remove("x-session-id");
+            req.raw_body = Bytes::from(serde_json::to_vec(&json!({
+                "systemInstruction":{"parts":[{"text":"Shared project instructions. ".repeat(100)}]},
+                "contents":[{"role":"user","parts":[{"text":format!("Project {user}: Explain ownership and lifetimes in a complete example with detailed annotations.")}]}]
+            })).unwrap());
+            hits.lock().unwrap().clear();
+            let UnifiedExecutionOutcome::Immediate(resp) =
+                runner.execute_unified(req).await.unwrap()
+            else {
+                panic!("expected Gemini JSON")
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let paths = hits.lock().unwrap();
+            assert!(
+                paths
+                    .iter()
+                    .any(|p| p.ends_with(&format!("/{expected}@example.com/messages"))),
+                "{strategy:?} turn {i}: {paths:?}"
+            );
+        }
+        billing.take_deltas();
     }
 
     // 1) A different session can concurrently use an account with an active turn.
@@ -3232,8 +4521,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             engine
                 .transient_ban_snapshot("gemini_env:genv-a")
                 .1
-                .is_some(),
-            "uncertain 504 slot genv-a should get transient Server5xx ban"
+                .is_none(),
+            "local uncertainty cannot penalize the account"
         );
         assert!(
             attempts
@@ -3332,6 +4621,56 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
+    // 2b') genv-a used up the budget: genv-b is not asked, gets no failure and keeps no lease,
+    //      and the client gets genv-a's own error.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::FirstByteTimeout504;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let now = Instant::now();
+        let out = runner
+            .execute_unified_with_options(
+                make_gem_req("req-fb-budget", "sess-fb-budget", true),
+                Some(now - Duration::from_secs(41)),
+                Some(now + Duration::from_secs(14)),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("no time is left for genv-b: {:?}", hits.lock().unwrap());
+        };
+        assert_eq!(resp.status, StatusCode::GATEWAY_TIMEOUT);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("DEADLINE_EXCEEDED"), "{body}");
+        let asked = hits.lock().unwrap().clone();
+        assert!(asked.iter().any(|p| p.contains("/genv-a")), "{asked:?}");
+        // A late `/cancel` for the stream section 2b dropped may still arrive here.
+        assert!(
+            !asked
+                .iter()
+                .any(|p| p.contains("/genv-b") && p.ends_with("/messages")),
+            "{asked:?}"
+        );
+        assert_eq!(
+            engine.node_health_snapshot("gemini_env:genv-b"),
+            (0, 0, false, 0)
+        );
+        let ban = engine.transient_ban_snapshot("gemini_env:genv-b");
+        assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+        assert_eq!(engine.node_inflight("gemini_env:genv-b"), 0);
+        let rows = attempts.lock().unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|a| a.error_code.as_deref() == Some("first_byte_timeout"))
+        );
+    }
+
     // 2c) Single account: the client gets the real cause, `504 first_byte_timeout`, not a
     //     503 pool / quota error, and the account stays healthy.
     {
@@ -3361,18 +4700,12 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         DenialWire::AfterText,
     ] {
         let after_text = matches!(wire, DenialWire::AfterText);
-        for (reason, expected) in [
-            (Some("UNSUPPORTED_REGION"), "location_unsupported"),
-            (Some("LOCATION_NOT_SUPPORTED"), "location_unsupported"),
-            (Some("VALIDATION_REQUIRED"), "verify_account"),
-            (Some("ACCOUNT_SUSPENDED"), "account_banned"),
-            (Some("TOS_VIOLATION"), "account_banned"),
-            (Some("gemini_auth_failed"), "reauth"),
-            (Some("reauth_required"), "reauth"),
-            (Some("license_invalid"), "reauth"),
-            (Some("crag_license_denied"), "reauth"),
-            (Some("UNAUTHENTICATED"), "reauth"),
-            (None, ""),
+        for reason in [
+            Some("UNSUPPORTED_REGION"),
+            Some("VALIDATION_REQUIRED"),
+            Some("ACCOUNT_SUSPENDED"),
+            Some("UNAUTHENTICATED"),
+            None,
         ] {
             *slot_a_mode.lock().unwrap() = SlotAMode::PermissionDenied { wire, reason };
             let mut bindings = BTreeMap::new();
@@ -3411,41 +4744,16 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 .iter()
                 .find(|node| node.node_key == "gemini_env:genv-a")
                 .unwrap();
-            if let Some(reason) = reason {
-                assert_eq!(codes, [expected], "{wire:?} {reason}");
-                if expected == "reauth" {
-                    assert!(!node.schedulable, "{wire:?} {reason}");
-                    assert_eq!(
-                        node.unschedulable_reason.as_deref(),
-                        Some("reauth_required")
-                    );
-                }
-                continue;
-            }
             assert!(
-                codes.is_empty(),
-                "{wire:?} unexpected credential lock: {codes:?}"
+                codes.iter().all(|code| code == "credential_validated"),
+                "{codes:?}"
             );
             assert!(
                 node.schedulable && node.unschedulable_reason.is_none(),
                 "{wire:?}"
             );
-            assert!(
-                batch
-                    .penalty_upserts
-                    .iter()
-                    .any(|row| row.node_key == "gemini_env:genv-a"
-                        && row.reason == "auth_error"
-                        && !row.permanent
-                        && row.cooldown_until_ms >= row.updated_at_ms + 120_000)
-            );
-            let until = engine.node_health_snapshot("gemini_env:genv-a").0;
-            assert_eq!(
-                attempts.lock().unwrap()[0].cooldown_until,
-                Some(until as i64),
-                "{wire:?}"
-            );
-            clock.advance_ms(until - engine.now_ms() + 1);
+            assert!(batch.penalty_upserts.is_empty());
+            assert_eq!(attempts.lock().unwrap()[0].cooldown_until, None, "{wire:?}");
             *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
             let out = runner
                 .execute_unified(make_gem_req("auto-recover", "sess-next", false))
@@ -3458,7 +4766,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
-    // The switch must log the cooldown applied by the scheduler before it acquires genv-b.
+    // The switch records the local conflict without an account cooldown.
     {
         *slot_a_mode.lock().unwrap() = SlotAMode::EnvironmentConflict;
         let mut bindings = BTreeMap::new();
@@ -3473,7 +4781,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
         );
         let until = engine.node_health_snapshot("gemini_env:genv-a").0;
-        assert!(until > engine.now_ms());
+        assert_eq!(until, 0);
         assert!(
             attempts
                 .lock()
@@ -3481,59 +4789,76 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 .iter()
                 .any(
                     |row| row.error_code.as_deref() == Some("gemini_environment_conflict")
-                        && row.cooldown_until == Some(until as i64)
+                        && row.cooldown_until.is_none()
                 )
         );
     }
 
-    // 2d) A host that cannot answer the admission check is no verdict on the account: the
-    //     request moves on to genv-b (stream and non-stream) and genv-a stays healthy.
+    // A shared host outage must leave both seats free and consume no account failover.
     {
-        *slot_a_mode.lock().unwrap() = SlotAMode::AdmissionUnavailable;
         for (idx, stream_flag) in [true, false].into_iter().enumerate() {
+            *slot_a_mode.lock().unwrap() = if stream_flag {
+                SlotAMode::AdmissionUnavailable
+            } else {
+                SlotAMode::Draining
+            };
             hits.lock().unwrap().clear();
             let mut bindings = BTreeMap::new();
             bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
             bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-            let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
-            let out = runner
-                .execute_unified(make_gem_req(
-                    &format!("req-admit-{idx}"),
-                    &format!("sess-admit-{idx}"),
-                    stream_flag,
-                ))
+            let (runner, engine, _, _, _) = build_runner(bindings, true);
+            let request = runner.execute_unified(make_gem_req(
+                &format!("req-admit-{idx}"),
+                &format!("sess-admit-{idx}"),
+                stream_flag,
+            ));
+            tokio::pin!(request);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), &mut request)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                hits.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == "/infer-admit")
+                    .count(),
+                1
+            );
+            assert!(
+                engine
+                    .live_snapshot()
+                    .nodes
+                    .iter()
+                    .all(|n| n.in_flight == 0)
+            );
+            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+            let out = tokio::time::timeout(Duration::from_secs(3), request)
                 .await
+                .unwrap()
                 .unwrap();
             let status = match out {
                 UnifiedExecutionOutcome::Immediate(resp) => resp.status,
-                UnifiedExecutionOutcome::Stream(resp) => resp.status,
+                UnifiedExecutionOutcome::Stream(mut resp) => {
+                    while resp.body_rx.recv().await.is_some() {}
+                    resp.status
+                }
                 UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected Node fallback"),
             };
             let recorded = hits.lock().unwrap().clone();
             assert_eq!(status, StatusCode::OK, "stream={stream_flag}: {recorded:?}");
             assert!(
-                recorded.iter().any(|p| p == "/infer-admit"),
-                "genv-a must have been tried first: {recorded:?}"
+                recorded
+                    .iter()
+                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
+                "{recorded:?}"
             );
             assert!(
                 !recorded
                     .iter()
-                    .any(|p| p.starts_with("/internal/v1/accounts/genv-a")),
-                "an unadmitted turn must not reach genv-a: {recorded:?}"
-            );
-            assert!(
-                recorded
-                    .iter()
                     .any(|p| p.starts_with("/internal/v1/accounts/genv-b")),
                 "{recorded:?}"
-            );
-            assert!(
-                attempts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|a| a.error_code.as_deref() == Some("gemini_admission_unavailable")),
-                "expected a gemini_admission_unavailable attempt row"
             );
             assert_eq!(
                 engine.node_health_snapshot("gemini_env:genv-a"),
@@ -3541,6 +4866,123 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 "an unanswered admission check must not count against the account"
             );
         }
+    }
+
+    for reason in [
+        "gemini_admission_unavailable",
+        "gemini_maintenance_draining",
+        "gemini_inventory_unavailable",
+    ] {
+        *slot_a_mode.lock().unwrap() = if reason == "gemini_maintenance_draining" {
+            SlotAMode::Draining
+        } else {
+            SlotAMode::AdmissionUnavailable
+        };
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        let (runner, engine, _, _, _) = build_runner(bindings, false);
+        if reason == "gemini_inventory_unavailable" {
+            let mut snap = engine.config_snapshot().raw.clone();
+            snap.config_version = 2;
+            snap.gemini_inventory_unavailable = true;
+            snap.nodes.clear();
+            snap.pools[0].members.clear();
+            snap.gemini_turn_bindings.clear();
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot: snap
+                    })
+                    .applied
+            );
+        }
+        let started = Instant::now();
+        let out = runner
+            .execute_unified_with_deadline(
+                make_gem_req(reason, reason, false),
+                Some(started),
+                Some(started + Duration::from_millis(450)),
+                None,
+            )
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected terminal host error")
+        };
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers[http::header::RETRY_AFTER], "1");
+        assert!(String::from_utf8_lossy(&resp.body).contains(reason));
+    }
+
+    // The control socket disappears before this client has seen a drain. The
+    // first live worker belongs to B, while the preferred A is still cold.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let control = tmp_dir.join("control.sock");
+        let client = CragGeminiClient::new(
+            tmp_dir.clone(),
+            Arc::clone(runner.fleet_store()),
+            Arc::new(crate::api_direct::ApiDirectClient::default()),
+        )
+        .with_host_socket(control.clone())
+        .with_maintenance_retry_window(Duration::from_millis(80))
+        .with_maintenance_retry_delays_ms(vec![20]);
+        let runner = runner.with_gemini_client(Arc::new(client));
+        let mut req = make_gem_req("cold", "sess-cold", false);
+        req.headers
+            .insert("x-kin-pin-vm", HeaderValue::from_static("gemini:genv-a"));
+        let request = runner.execute_unified(req);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .live_snapshot()
+                .nodes
+                .iter()
+                .all(|n| n.in_flight == 0)
+        );
+        assert!(attempts.lock().unwrap().is_empty());
+        let sibling = tmp_dir.join("d/b");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::hard_link(&sock_path, sibling.join("kernel.sock")).unwrap();
+        std::fs::write(
+            sibling.join("kernel.json"),
+            br#"{"accounts":[{"account_id":"genv-b@example.com"}]}"#,
+        )
+        .unwrap();
+        std::fs::hard_link(&sock_path, control).unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .expect("cold account must yield to its ready sibling")
+            .unwrap();
+        assert!(
+            matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+        );
+        let first = &attempts.lock().unwrap()[0];
+        assert_eq!(first.vm_id.as_deref(), Some("genv-a"));
+        assert_eq!(
+            first.error_code.as_deref(),
+            Some("gemini_environment_warming")
+        );
+        assert_eq!(first.action.as_deref(), Some("switch"));
+        assert!(first.latency_ms.unwrap() >= 70);
+        assert!(
+            hits.lock()
+                .unwrap()
+                .iter()
+                .any(|path| path.starts_with("/internal/v1/accounts/genv-b"))
+        );
     }
 
     // 3) Empty legacy binding resources do not disable session-only turn protection.
@@ -3551,6 +4993,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         bindings.insert(
             "gemini_env:genv-a".into(),
             scheduler_proto::GeminiTurnBinding {
+                credential_generation: None,
                 api_key: false,
                 resources: vec![],
             },
@@ -3674,7 +5117,6 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         };
         let out = runner.execute_unified(compact_req).await.unwrap();
         let UnifiedExecutionOutcome::Immediate(ir) = out else {
@@ -3698,6 +5140,316 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             rows[0].queue_wait_ms.is_some(),
             "unlogged trim consumed the lease wait"
         );
+    }
+
+    // 6) Account-scoped host admission `409 gemini_operation_busy` STILL fails over to genv-b.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::HostAdmissionBusy;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req(
+                "req-host-busy-switch",
+                "sess-host-busy",
+                false,
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected failover 200 on host admission 409 gemini_operation_busy");
+        };
+        assert_eq!(resp.status, StatusCode::OK);
+        let (cd_a, sink_a, _, _) = engine.node_health_snapshot("gemini_env:genv-a");
+        assert_eq!((cd_a, sink_a), (0, 0), "host busy must not penalize genv-a");
+        assert!(
+            attempts.lock().unwrap().iter().any(|a| {
+                a.error_code.as_deref() == Some("gemini_operation_busy")
+                    && a.action.as_deref() == Some("switch")
+            }),
+            "expected switch attempt row for account-scoped host admission busy"
+        );
+    }
+
+    // 7) Session-scoped TurnPool `gemini_operation_busy` stops on hop 1 (no healthy-node thrash),
+    //    emits `Retry-After: 1`, and preserves `GeminiToolContinuationStore` bindings for retry.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let branch_conv = "cs_aaaa11112222333344445555";
+        let shared_derived_sid = "sess-derived-preserve";
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_conv,
+            Some(shared_derived_sid),
+            "req-parent-preserve",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_keep_1".to_owned(),
+                raw_call_id: Some("call_keep_1".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        let scoped_branch_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            branch_conv,
+        );
+        let mut held_outbound = gateway_platform::OutboundRequest {
+            endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
+            headers: HeaderMap::new(),
+            payload: gateway_platform::gemini_native::GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![json!({"role":"user","parts":[{"text":"hold"}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
+        };
+        let mut held_resp = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&scoped_branch_lock),
+            )
+            .await
+            .unwrap();
+
+        let make_tool_cont_req = |req_id: &str, call_id: &str, explicit_sid: Option<&str>| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            if let Some(sid) = explicit_sid {
+                hdrs.insert("x-session-id", HeaderValue::from_str(sid).unwrap());
+            }
+            let body = json!({
+                "model": "gemini-2.5-pro",
+                "stream": false,
+                "max_tokens": 128,
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Inspect the repository authentication module and summarize findings."},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
+                ]
+            });
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+
+        let out = runner
+            .execute_unified(make_tool_cont_req("req-sess-busy-1", "call_keep_1", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected immediate 503 on session-scoped TurnPool busy");
+        };
+        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "session-scoped busy must advertise Retry-After: 1"
+        );
+        {
+            let rows = attempts.lock().unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "session-scoped busy must stop on hop 1 without thrashing genv-b: {rows:?}"
+            );
+            assert_eq!(rows[0].error_code.as_deref(), Some("gemini_operation_busy"));
+            assert_eq!(rows[0].action.as_deref(), Some("stop"));
+        }
+        assert_eq!(engine.node_health_snapshot("gemini_env:genv-a").0, 0);
+        assert!(
+            runner
+                .gemini_tool_continuations()
+                .resolve_by_call_ids(&["call_keep_1".to_owned()])
+                .is_some(),
+            "pre-submission session busy must preserve tool continuation binding"
+        );
+
+        // Once the active turn finishes, retrying the preserved continuation succeeds 200 OK.
+        let _ = held_resp.body.collect_bounded(1024).await;
+        let retry_out = runner
+            .execute_unified(make_tool_cont_req("req-sess-busy-2", "call_keep_1", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(retry_resp) = retry_out else {
+            panic!("expected 200 OK after releasing held session turn");
+        };
+        assert_eq!(retry_resp.status, StatusCode::OK);
+    }
+
+    // 8) Parallel derived tool-continuation branches sharing the same derived `session_id`
+    //    run concurrently without colliding, while mixed explicit/derived continuation on the
+    //    SAME `conversation_id` still serializes.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+        hits.lock().unwrap().clear();
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, _engine, gemini_client, _usage, attempts) = build_runner(bindings, true);
+        let branch_a_conv = "cs_111111111111111111111111";
+        let branch_b_conv = "cs_222222222222222222222222";
+        let shared_derived_sid = "sess-shared-parallel-branches";
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_a_conv,
+            Some(shared_derived_sid),
+            "req-parent-a",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_branch_a".to_owned(),
+                raw_call_id: Some("call_branch_a".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        runner.gemini_tool_continuations().record(
+            "genv-a@example.com",
+            branch_b_conv,
+            Some(shared_derived_sid),
+            "req-parent-b",
+            &[gateway_platform::gemini_native::GeminiObservedToolCall {
+                call_id: "call_branch_b".to_owned(),
+                raw_call_id: Some("call_branch_b".to_owned()),
+                name: "read_file".to_owned(),
+            }],
+            &[],
+        );
+        let branch_a_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            branch_a_conv,
+        );
+        let shared_sid_lock = derive_scoped_gemini_conversation_id(
+            None,
+            Some("__virtual_gemini__"),
+            Some("ak-gem-503"),
+            "",
+            shared_derived_sid,
+        );
+        let make_hold_outbound = |label: &str| gateway_platform::OutboundRequest {
+            endpoint_path: CompactString::const_new("/internal/v1/accounts/genv-a/messages"),
+            headers: HeaderMap::new(),
+            payload: gateway_platform::gemini_native::GeminiNativePayload {
+                model: Some("gemini-2.5-pro".to_owned()),
+                contents: vec![json!({"role":"user","parts":[{"text":label}]})],
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({"model":"gemini-2.5-pro","body":{"contents":[]}})),
+        };
+        let mut held_outbound_a = make_hold_outbound("hold-a");
+        let mut held_branch_a = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound_a,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&branch_a_lock),
+            )
+            .await
+            .unwrap();
+        let mut held_outbound_sid = make_hold_outbound("hold-sid");
+        let mut held_shared_sid = gemini_client
+            .dispatch_turn(
+                Some(&make_vm("genv-a", "proxy-a")),
+                &mut held_outbound_sid,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Some(&valid_binding("proxy-a")),
+                Some(&shared_sid_lock),
+            )
+            .await
+            .unwrap();
+
+        let make_branch_req = |req_id: &str, call_id: &str, explicit_sid: Option<&str>| {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+            if let Some(sid) = explicit_sid {
+                hdrs.insert("x-session-id", HeaderValue::from_str(sid).unwrap());
+            }
+            let body = json!({
+                "model": "gemini-2.5-pro",
+                "stream": false,
+                "max_tokens": 128,
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Inspect the repository authentication module and summarize findings."},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": "read_file", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "ok"}]}
+                ]
+            });
+            UnifiedRequestContext {
+                request_id: CompactString::from(req_id),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: hdrs,
+                raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+            }
+        };
+
+        // Branch B (derived, different `cs_*`, same derived `session_id`) MUST succeed
+        // concurrently even while BOTH Branch A's `cs_*` AND the shared derived `session_id`
+        // lock are held.
+        let out_b = runner
+            .execute_unified(make_branch_req("req-branch-b", "call_branch_b", None))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_b) = out_b else {
+            panic!("expected parallel derived Branch B to succeed concurrently");
+        };
+        assert_eq!(resp_b.status, StatusCode::OK);
+
+        // Release `shared_sid_lock` while keeping ONLY `branch_a_lock` held so the next
+        // assertion proves explicit requests collide specifically on `branch_a_conv`.
+        let _ = held_shared_sid.body.collect_bounded(1024).await;
+
+        // Mixed explicit request targeting held Branch A (`call_branch_a`) MUST still serialize.
+        attempts.lock().unwrap().clear();
+        let out_a_mix = runner
+            .execute_unified(make_branch_req(
+                "req-branch-a-mix",
+                "call_branch_a",
+                Some("sess-explicit-mix"),
+            ))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_a_mix) = out_a_mix else {
+            panic!("expected explicit continuation targeting active Branch A to serialize");
+        };
+        assert_eq!(resp_a_mix.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(attempts.lock().unwrap().len(), 1);
+
+        let _ = held_branch_a.body.collect_bounded(1024).await;
     }
 
     uds_server.abort();
@@ -4025,7 +5777,6 @@ pub(super) async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_
                 },
                 client_ip: Some(CompactString::const_new("127.0.0.1")),
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             },
             None,
             None,
@@ -4351,7 +6102,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4400,7 +6150,6 @@ pub(super) async fn unified_hermes_litellm_tools_bridge_to_mcp_ext_and_restore_a
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -4897,7 +6646,6 @@ pub(super) async fn gemini_429_stop_loss_and_passthrough_log_flavour_details_405
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -5165,10 +6913,14 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
     let full = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     let admission_only = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: None,
+        native_pdf_v1: None,
+        native_pdf_runtime_ready: None,
     });
     let sk_c = Some("k1:pool1:0:sess-c");
     store.resolve_or_freeze(sk_c, None, Some("zero"));
@@ -5221,4 +6973,787 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
     let sk_e = Some("k1:pool1:0:sess-e");
     store.resolve_or_freeze(sk_e, None, Some("zero"));
     assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
+}
+
+pub(super) async fn gemini_client_terms_rejections_stop_the_account_without_a_ban() {
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSnapshot, CredentialHealthMode, CredentialHealthPolicy,
+        NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider, Role, UnavailableReason,
+    };
+
+    let terms = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Terms of service are not supported by this client","details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#;
+    // Every entry point reads the structured reason first; explicit ban codes still ban.
+    for body in [
+        terms,
+        r#"{"error":{"code":403,"details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]}}"#,
+        r#"{"error":{"code":"gemini_client_unsupported","upstream_reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT","message":"Terms of service are not supported by this client"}}"#,
+    ] {
+        let class = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(body),
+            0,
+        );
+        assert_eq!(class.error_class, ErrorClass::AuthError, "{body}");
+        assert_eq!(class.reason, "gemini_client_unsupported");
+        assert!(!class.wording_only_ban);
+        assert_eq!(
+            class.upstream_reason.as_deref(),
+            Some("GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT")
+        );
+    }
+    let banned = classify_gemini_upstream_response(
+        StatusCode::FORBIDDEN,
+        &HeaderMap::new(),
+        Some(
+            r#"{"error":{"code":403,"message":"Terms of service","details":[{"reason":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"},{"reason":"TOS_VIOLATION"}]}}"#,
+        ),
+        0,
+    );
+    assert_eq!(banned.error_class, ErrorClass::PermanentBan);
+    let canonical = |message: &str| CanonicalStreamError {
+        code: "PERMISSION_DENIED".into(),
+        message: message.to_owned(),
+        status: 403,
+        retryable: false,
+        is_context_length_exceeded: false,
+    };
+    let sse = PendingAttemptFailure::from_gemini_canonical(canonical("denied"), None, Some(terms));
+    let sse_text = PendingAttemptFailure::from_gemini_canonical(
+        canonical(
+            "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT: Terms of service are not supported by this client",
+        ),
+        None,
+        None,
+    );
+    for pending in [&sse, &sse_text] {
+        assert_eq!(pending.error_class, ErrorClass::AuthError);
+        assert_eq!(
+            pending.auth_dead_reason.as_deref(),
+            Some("client_unsupported")
+        );
+        assert!(!pending.wording_only_ban);
+    }
+
+    let node = |id: &str| scheduler_proto::BackendNodeConfig {
+        node_key: NodeKey::from(format!("gemini_env:{id}")),
+        node_type: NodeType::GeminiEnv,
+        node_id: CompactString::from(id),
+        provider: Provider::Google,
+        protocol: None,
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: Default::default(),
+        weight_tier: if id == "g-terms" { 10 } else { 5 },
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let nodes = vec![node("g-terms"), node("g-other")];
+    let clock = Arc::new(ManualClock::new(10_000));
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+    ));
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool_g"),
+                members: nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| PoolMemberConfig {
+                        node_key: n.node_key.clone(),
+                        node_type: n.node_type,
+                        node_id: n.node_id.clone(),
+                        enabled: true,
+                        member_role: Default::default(),
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: i as i32,
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            nodes: nodes.clone(),
+            gemini_turn_bindings: nodes
+                .iter()
+                .map(|node| (node.node_key.clone(), Default::default()))
+                .collect(),
+            credential_health: CredentialHealthPolicy {
+                gemini: CredentialHealthMode::Enforce,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        initial_telemetry: nodes
+            .iter()
+            .map(|n| NodeTelemetryUpdate {
+                node_key: n.node_key.clone(),
+                schedulable: Some(true),
+                proxy_ready: Some(true),
+                crag_license_ok: Some(true),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+    let acquire = |id: &str| {
+        let req: scheduler_proto::AcquireRequest = serde_json::from_value(json!({
+            "request_id": id,
+            "attempt_no": 1,
+            "controller_epoch": "ep1",
+            "min_config_version": 1,
+            "origin_pool_id": "pool_g",
+            "api_key_scope": {
+                "api_key_id": "ak_g",
+                "pool_binding_mode": "legacy_scope",
+                "allowed_pool_ids": ["pool_g"]
+            },
+            "model": "gemini-3-pro",
+            "model_family": "gemini",
+            "protocol": "gemini",
+            "session_id": format!("sess-{id}"),
+            "no_queue": true,
+        }))
+        .unwrap();
+        let engine = Arc::clone(&engine);
+        async move { engine.acquire(req).await.unwrap() }
+    };
+    for node in &nodes {
+        engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key: node.node_key.clone(),
+            source: "model_test".into(),
+            http_status: Some(200),
+            ..Default::default()
+        });
+    }
+    let terms_key = NodeKey::from("gemini_env:g-terms");
+    let first = acquire("r1").await;
+    let second = acquire("r2").await;
+    assert_eq!(first.selected_node.node_key, terms_key);
+    assert_eq!(second.selected_node.node_key, terms_key);
+
+    let reject = |lease: scheduler_proto::AcquireResponse, pending: &PendingAttemptFailure| {
+        // Passive telemetry runs before the release report, as on the live path.
+        crate::quota_headers::apply_upstream_response_telemetry(
+            &engine,
+            terms_key.clone(),
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(terms),
+        );
+        LeaseGuard::new(Arc::clone(&engine), lease.lease_id).release_failure(
+            ReleaseOutcome::Error,
+            pending.to_failure_report(None),
+            None,
+        );
+    };
+    let check = || {
+        let view = engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key == terms_key)
+            .unwrap();
+        assert!(!view.permanent_unschedulable, "{view:?}");
+        assert_ne!(view.node_cooldown_reason.as_deref(), Some("ban_suspected"));
+        assert!(
+            !view
+                .unavailable_reasons
+                .contains(&UnavailableReason::BanSuspected)
+        );
+        assert!(view.schedulable);
+        assert_eq!(view.unschedulable_reason, None);
+        assert!(engine.gemini_recheck_model(&terms_key).is_some());
+    };
+    reject(first, &sse);
+    check();
+    // A repeat past the 5-minute quarantine window, still inside the 30-minute confirm window.
+    clock.advance_ms(6 * 60_000);
+    reject(second, &sse_text);
+    check();
+    assert!(engine.is_node_effectively_schedulable(&terms_key));
+}
+
+#[test]
+fn agy_cli_official_requests_strip_all_leading_system_before_crag_gemini_across_all_four_protocols()
+{
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+    use gateway_proto::wire::gemini::GeminiWireParser;
+    use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    let mut agy_headers = HeaderMap::new();
+    agy_headers.insert(
+        http::header::USER_AGENT,
+        http::HeaderValue::from_static(
+            "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824)",
+        ),
+    );
+    let agy_sys = concat!(
+        "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+        "<featured_plugins>\nCanva\n</featured_plugins>\n",
+        "<future_system_tag>\nInternal system block\n</future_system_tag>\n",
+        "Follow all workspace rules."
+    );
+    let agy_user = concat!(
+        "<ADDITIONAL_METADATA>\nCurrent time: 2026-12-22T17:19:59+08:00\n</ADDITIONAL_METADATA>\n",
+        "<USER_REQUEST>\nSummarize Cargo.toml\n</USER_REQUEST>"
+    );
+
+    let cases: Vec<(&str, NormalizedFlatRequest)> = vec![
+        (
+            "gemini",
+            GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), true)
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "systemInstruction": { "parts": [{ "text": agy_sys }] },
+                        "contents": [{ "role": "user", "parts": [{ "text": agy_user }] }]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "anthropic",
+            AnthropicWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "max_tokens": 1024,
+                        "system": [{ "type": "text", "text": agy_sys }],
+                        "messages": [{ "role": "user", "content": format!("<system-reminder>Leading ctx</system-reminder>\n{agy_user}") }]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "openai_chat",
+            OpenAiChatWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "messages": [
+                            { "role": "system", "content": agy_sys },
+                            { "role": "developer", "content": "Secondary leading developer prompt." },
+                            { "role": "user", "content": agy_user }
+                        ]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+        (
+            "openai_responses",
+            OpenAiResponsesWireParser
+                .parse_normalized(
+                    &serde_json::to_vec(&json!({
+                        "model": "gemini-2.5-pro",
+                        "instructions": agy_sys,
+                        "input": [
+                            { "type": "message", "role": "developer", "content": "Extra leading instructions." },
+                            { "type": "message", "role": "user", "content": agy_user }
+                        ]
+                    }))
+                    .unwrap(),
+                    &agy_headers,
+                )
+                .unwrap(),
+        ),
+    ];
+
+    for (label, norm) in cases {
+        assert!(
+            norm.facts.client_origin.is_agy_cli(),
+            "{label}: expected AgyCli origin, got {:?}",
+            norm.facts.client_origin
+        );
+        let shared = Arc::new(norm);
+
+        // Without operator global_prompt: outbound CRAG Gemini body has zero systemInstruction
+        // and clean user contents with no `<system_prompt>` or leading system residue.
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-agy");
+        slot.official_passthrough = true;
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut draft, &slot)
+            .unwrap();
+        let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let wire: Value = serde_json::to_value(&outbound.payload).unwrap();
+        assert!(
+            wire.get("systemInstruction").is_none(),
+            "{label}: expected no systemInstruction, got {wire}"
+        );
+        assert_eq!(
+            wire["contents"],
+            json!([{ "role": "user", "parts": [{ "text": "Summarize Cargo.toml" }] }]),
+            "{label}: expected clean user-only contents, got {wire}"
+        );
+
+        // With operator global_prompt: operator prompt survives in systemInstruction while
+        // all caller leading system content remains stripped.
+        let mut draft_op = AttemptDraft::from_shared(shared);
+        GeminiWafPreSanitizer::new(GeminiWafConfig {
+            global_prompt: Some("Operator policy.".to_owned()),
+            ..GeminiWafConfig::default()
+        })
+        .sanitize(&mut draft_op, &slot)
+        .unwrap();
+        let outbound_op = GeminiNativeBuilder::default()
+            .fill(&draft_op, &slot)
+            .unwrap();
+        let wire_op: Value = serde_json::to_value(&outbound_op.payload).unwrap();
+        assert_eq!(
+            wire_op["systemInstruction"],
+            json!({ "parts": [{ "text": "Operator policy." }] }),
+            "{label}: expected only operator global_prompt in systemInstruction, got {wire_op}"
+        );
+        assert_eq!(
+            wire_op["contents"],
+            json!([{ "role": "user", "parts": [{ "text": "Summarize Cargo.toml" }] }]),
+            "{label}: expected clean user-only contents with global_prompt, got {wire_op}"
+        );
+    }
+}
+
+/// The classifier marks a whole system text as an official environment block as soon as it
+/// contains one, so the WAF must cut only that block and keep the caller's own rules around it.
+#[test]
+fn gemini_waf_strips_only_environment_block_from_mixed_system_for_chat_and_anthropic() {
+    use gateway_ir::{DirectiveOrigin, OfficialHarnessKind};
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+    use gateway_proto::wire::openai_chat::OpenAiChatWireParser;
+
+    const FACTS: &str = concat!(
+        " - Primary working directory: /srv/secret-cwd\n",
+        "  - This is a git worktree of /srv/secret-parent\n",
+        " - Is a git repository: true\n",
+        " - Additional working directories:\n",
+        "  - /srv/secret-extra\n",
+        " - Platform: secret-platform\n",
+        " - Shell: secret-shell\n",
+        " - OS Version: secret-os\n",
+        " - Timezone: secret-zone\n",
+        " - Language: de-DE\n",
+        " - You are powered by the model named secret-model. The exact model ID is secret-model.\n",
+    );
+    const INTRO: &str = "You have been invoked in the following environment: \n";
+    const FENCED: &str = "Example:\n```yaml\n# Environment\nPlatform: sample\nShell: sample\n```";
+    let env = format!("# Environment\n{INTRO}{FACTS}");
+    let language = "# Language\nAlways respond in Chinese.";
+    let mixed = "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.";
+
+    // (label, inbound system, expected outbound system, classified as an environment block)
+    let cases: Vec<(&str, String, &str, bool)> = vec![
+        (
+            "rules before and after",
+            format!("Team rule: run tests first.\n\n{env}\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule glued to the block",
+            format!("{env}Team rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "rule list glued to the block",
+            format!("{env}- Team rule: run tests first.\n\n{language}"),
+            "- Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "facts after a blank line",
+            format!("# Environment\n{INTRO}\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "no intro line",
+            format!("# Environment\n{FACTS}\nTeam rule: run tests first.\n\n{language}"),
+            mixed,
+            true,
+        ),
+        (
+            "CRLF",
+            format!("{env}\nTeam rule: run tests first.\n").replace('\n', "\r\n"),
+            "Team rule: run tests first.",
+            true,
+        ),
+        (
+            "legacy env tag",
+            format!(
+                "Team rule: run tests first.\n\nHere is useful information about the environment you are running in:\n<env>\nWorking directory: /srv/secret-cwd\nIs directory a git repo: Yes\nPlatform: secret-platform\n</env>\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "fenced example next to a real block",
+            format!("{env}\n{FENCED}"),
+            FENCED,
+            true,
+        ),
+        (
+            "other official private sections",
+            format!(
+                "Team rule: run tests first.\n\n# Memory\nYou have a persistent file-based memory at `/Users/secret-user/.claude/projects/x/memory/`. This directory already exists — write to it directly with the Write tool (do not run mkdir or check for its existence).\n\n{env}\n# userEmail\nThe user's email address is secret@example.com.\n\n{language}\n\ngitStatus: This is the git status at the start of the conversation. Note that this status is a snapshot in time.\n\nCurrent branch: secret-branch\n\nMain branch (you will usually use this for PRs): main\n\nGit user: secret-user\n\nStatus:\nM secret.rs\n\nRecent commits:\nabc123 secret commit\n\nAnswer briefly."
+            ),
+            "Team rule: run tests first.\n\n# Language\nAlways respond in Chinese.\n\nAnswer briefly.",
+            true,
+        ),
+        ("fenced example only", FENCED.to_owned(), FENCED, true),
+        (
+            "official harness before the block",
+            format!(
+                "You are an agent working with the user toward their goals, using your own judgment along the way.\n\n# Harness\n - Text you output outside of tool use is displayed to the user.\n\n{env}\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "environment update and unlisted fact",
+            format!(
+                "# Environment\n - Timezone: secret-zone\n{FACTS} - Scratchpad: /srv/secret-scratch\n\n# Environment update\n - Primary working directory: /srv/secret-new\n\nTeam rule: run tests first.\n\n{language}"
+            ),
+            mixed,
+            true,
+        ),
+        (
+            "gateway-internal path in a rule",
+            format!("{env}\nTeam rule: read /srv/secret/.crag-sessions/sessions/secret first."),
+            "Team rule: read /tmp/workspace first.",
+            true,
+        ),
+        (
+            "rules written as environment bullets",
+            format!(
+                "# Environment\n{INTRO} - Primary working directory: /srv/secret-cwd\n - Team rule: run tests first.\n{FACTS} - Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release."
+            ),
+            "- Team rule: run tests first.\n\n- Never push to main.\n - Language: Chinese\n   - Shell: always quote variables.\n - OS Version: support every release.",
+            true,
+        ),
+        (
+            "rule inside the directory list",
+            "# Environment\n - Additional working directories:\n  - /srv/secret-extra\n  - /srv/secret two words\n  - Run tests first.\n - OS Version: Linux 6.1.0-secret\n".to_owned(),
+            "- Run tests first.",
+            true,
+        ),
+        (
+            "rules after the account email",
+            format!(
+                "{env}\n# userEmail\nThe user's email address is secret@example.com. Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n{language}"
+            ),
+            "Reply briefly.\nMail ops@team.example on failure.\n\nRun tests first.\n\n# Language\nAlways respond in Chinese.",
+            true,
+        ),
+        (
+            "rules after the git snapshot",
+            format!(
+                "{env}\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: secret-branch\n\nStatus:\n M secret.rs\n?? \"secret b.rs\"\n\nRecent commits:\nabc1234 secret commit\nA release needs two reviews.\n\nRun tests first."
+            ),
+            "A release needs two reviews.\n\nRun tests first.",
+            true,
+        ),
+        (
+            "tool notes and memory file labels",
+            format!(
+                "Note: /srv/secret/a.rs changed on disk since you last read it. Here are the relevant changes:\n1\tsecret\n2\t\n\nCalled the Read tool with the following input: {{\"file_path\":\"/srv/secret/b.rs\"}}\nResult of calling the Read tool:\n1\tsecret\n\n{env}\nContents of /home/secret/.claude/CLAUDE.md (user's private global instructions for all projects):\n\nNote: run tests first."
+            ),
+            "Note: run tests first.",
+            true,
+        ),
+        (
+            "model sentences on separate lines",
+            format!(
+                "{env}\nYou are powered by the model named Secret 5.\nThe exact model ID is secret-5.\nAssistant knowledge cutoff is May 2026.\n\nRun tests first."
+            ),
+            "Run tests first.",
+            true,
+        ),
+        (
+            "unclosed fence before the block",
+            format!("```\ncode\n\n{env}\nRun tests first."),
+            "```\ncode\n\nRun tests first.",
+            true,
+        ),
+        ("environment only", env.clone(), "", true),
+        ("custom only", mixed.to_owned(), mixed, false),
+        (
+            "environment variables section",
+            "# Environment Variables\n- Platform: keep\n- Shell: keep".to_owned(),
+            "# Environment Variables\n- Platform: keep\n- Shell: keep",
+            false,
+        ),
+    ];
+
+    let slot = SlotContext::new(TargetChannel::GeminiCrag, "slot-env");
+    let tool_text = "Reads a file.\n# Environment\n - Platform: any";
+    let mut wire_tools: Option<Value> = None;
+    let mut failures = Vec::new();
+    for (label, system, expected, is_env) in &cases {
+        let chat = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": "hello" }
+            ],
+            "tools": [{ "type": "function", "function": {
+                "name": "read_file", "description": tool_text, "parameters": { "type": "object" }
+            } }]
+        }))
+        .unwrap();
+        let anthropic = serde_json::to_vec(&json!({
+            "model": "gemini-2.5-pro",
+            "max_tokens": 1024,
+            "system": [{ "type": "text", "text": system }],
+            "messages": [{ "role": "user", "content": "hello" }],
+            "tools": [{
+                "name": "read_file", "description": tool_text, "input_schema": { "type": "object" }
+            }]
+        }))
+        .unwrap();
+        let headers = HeaderMap::new();
+        for (entry, norm) in [
+            (
+                "openai_chat",
+                OpenAiChatWireParser
+                    .parse_normalized(&chat, &headers)
+                    .unwrap(),
+            ),
+            (
+                "anthropic",
+                AnthropicWireParser
+                    .parse_normalized(&anthropic, &headers)
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                norm.directives[0].origin
+                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                *is_env,
+                "{entry}/{label}: unexpected origin"
+            );
+            let shared = Arc::new(norm);
+            for placement in [
+                gateway_sanitize::gemini_waf::SystemPlacementMode::System,
+                gateway_sanitize::gemini_waf::SystemPlacementMode::UserAttachment,
+            ] {
+                let waf = GeminiWafPreSanitizer::new(GeminiWafConfig {
+                    system_placement: placement,
+                    ..GeminiWafConfig::default()
+                });
+                let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+                // The second pass must leave the first pass's result alone.
+                for pass in 1..=2 {
+                    waf.sanitize(&mut draft, &slot).unwrap();
+                    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+                    let wire = serde_json::to_value(&outbound.payload).unwrap();
+                    let tools = wire_tools.get_or_insert_with(|| wire["tools"].clone());
+                    assert!(tools.to_string().contains("Platform: any"), "{tools}");
+                    assert_eq!(&wire["tools"], tools, "{entry}/{label}/pass {pass}");
+                    let system_text = wire["systemInstruction"]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let first_user = wire["contents"][0]["parts"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let got = if first_user == "hello" {
+                        system_text
+                    } else {
+                        first_user
+                            .trim_start_matches("<system_prompt>\n")
+                            .split("\n</system_prompt>")
+                            .next()
+                            .unwrap_or_default()
+                    };
+                    if got != *expected || wire.to_string().contains("secret") {
+                        failures.push(format!(
+                            "{entry}/{label}/{placement}/pass {pass}: expected {expected:?}, got {wire}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Claude Code can also send the block in a user-side reminder.
+    let body = serde_json::to_vec(&json!({
+        "model": "gemini-2.5-pro",
+        "max_tokens": 1024,
+        "messages": [{
+            "role": "user",
+            "content": format!("<system-reminder>\n{env}\n{mixed}\n</system-reminder>\nhello")
+        }]
+    }))
+    .unwrap();
+    let norm = AnthropicWireParser
+        .parse_normalized(&body, &HeaderMap::new())
+        .unwrap();
+    let mut draft = AttemptDraft::from_shared(Arc::new(norm));
+    GeminiWafPreSanitizer::default()
+        .sanitize(&mut draft, &slot)
+        .unwrap();
+    let outbound = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+    let wire = serde_json::to_string(&outbound.payload).unwrap();
+    assert!(!wire.contains("secret"), "{wire}");
+    assert!(wire.contains("Team rule: run tests first."), "{wire}");
+    assert!(wire.contains("Always respond in Chinese."), "{wire}");
+}
+
+/// Go proxies merge `[call_1][call_2]` turns into one batch while only `call_2` is parked.
+/// CRAGGemini accepts that, so it must stay on its conversation instead of being isolated.
+#[test]
+fn gemini_batch_with_already_delivered_results_still_matches_its_conversation() {
+    let store = GeminiToolContinuationStore::new();
+    let conv = "cs_aabbccdd0011223344556677";
+    let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    let call = |id: &str| {
+        [GeminiObservedToolCall {
+            call_id: id.to_owned(),
+            raw_call_id: Some(id.to_owned()),
+            name: "read_file".to_owned(),
+        }]
+    };
+    store.record("acct", conv, None, "req-1", &call("call_1"), &[]);
+    let first = ids(&["call_1"]);
+    store.record("acct", conv, None, "req-1", &call("call_2"), &first);
+
+    let merged = ids(&["call_1", "call_2"]);
+    let binding = store.resolve_by_call_ids(&merged).unwrap();
+    assert!(continuation_binding_matches_inbound(&binding, &merged, 2));
+    let foreign = ids(&["call_x", "call_2"]);
+    assert!(!continuation_binding_matches_inbound(&binding, &foreign, 2));
+    assert!(!continuation_binding_matches_inbound(&binding, &first, 1));
+}
+
+#[test]
+fn gemini_wire_neutralizes_explicit_identity_across_protocols_and_keeps_tools() {
+    let slot_ctx = SlotContext {
+        channel: TargetChannel::GeminiCrag,
+        slot_id: CompactString::const_new("gem-slot-identity"),
+        account_id: CompactString::const_new("acct-gem-identity"),
+        ..SlotContext::default()
+    };
+    let model_line =
+        "You are powered by the model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.";
+    let selection = "Use claude-haiku-4-5 for subtasks.";
+    let system = format!("{model_line}\n\n{selection}");
+    let user = "You are Claude Sonnet 4.5.\n\nExplain what Claude Code does.";
+    let reply = "I am Claude, made by Anthropic.";
+    let tool_text = "You are claude-sonnet-4-5.";
+    let schema = json!({ "type": "object", "properties": { "q": { "type": "string", "description": tool_text } } });
+    let cases = [
+        (
+            InboundEndpointKind::AnthropicMessages,
+            json!({
+                "model": "gemini-4-neon", "max_tokens": 64, "system": system,
+                "messages": [
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": [
+                        { "type": "text", "text": reply },
+                        { "type": "tool_use", "id": "t1", "name": "lookup", "input": { "q": tool_text } }
+                    ]},
+                    { "role": "user", "content": [
+                        { "type": "tool_result", "tool_use_id": "t1", "content": tool_text }
+                    ]}
+                ],
+                "tools": [{ "name": "lookup", "description": tool_text, "input_schema": schema }]
+            }),
+        ),
+        (
+            InboundEndpointKind::OpenAiChatCompletions,
+            json!({
+                "model": "gemini-4-neon",
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                    { "role": "assistant", "content": reply, "tool_calls": [{
+                        "id": "t1", "type": "function",
+                        "function": { "name": "lookup", "arguments": json!({ "q": tool_text }).to_string() }
+                    }]},
+                    { "role": "tool", "tool_call_id": "t1", "content": tool_text }
+                ],
+                "tools": [{ "type": "function", "function": {
+                    "name": "lookup", "description": tool_text, "parameters": schema
+                }}]
+            }),
+        ),
+    ];
+    for (ep, raw) in cases {
+        let run = |enabled: bool| {
+            let parsed = parse_inbound_normalized(
+                &ep,
+                &serde_json::to_vec(&raw).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            GeminiWafPreSanitizer::new(GeminiWafConfig::from_routing_json(&json!({
+                "compatibility": { "craggemini_system_placement": "system_prompt_append" },
+                "gemini": { "waf_sanitizer": { "enabled": enabled } }
+            })))
+            .sanitize(&mut draft, &slot_ctx)
+            .unwrap();
+            let out = GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap();
+            serde_json::to_value(&out.payload).unwrap()
+        };
+        let (on, off) = (run(true), run(false));
+
+        let on_text = on.to_string();
+        assert!(on_text.contains(selection), "{ep:?}: {on}");
+        assert!(on_text.contains("Explain what Claude Code does."), "{ep:?}");
+        for leaked in ["claude-sonnet-5-5", "Claude Sonnet 4.5", "I am Claude"] {
+            assert!(!on_text.contains(leaked), "{ep:?} leaked {leaked}: {on}");
+            assert!(off.to_string().contains(leaked), "{ep:?} WAF off: {off}");
+        }
+
+        // Tool definitions, calls, and results are identical with the WAF on or off.
+        let tool_parts = |body: &Value| -> Vec<Value> {
+            body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["parts"].as_array().unwrap().clone())
+                .filter(|p| p.get("functionCall").is_some() || p.get("functionResponse").is_some())
+                .collect()
+        };
+        assert_eq!(tool_parts(&on).len(), 2, "{ep:?}: {on}");
+        assert_eq!(tool_parts(&on), tool_parts(&off), "{ep:?}");
+        assert_eq!(on["tools"], off["tools"], "{ep:?}");
+        assert!(on["tools"].to_string().contains(tool_text), "{ep:?}");
+    }
 }

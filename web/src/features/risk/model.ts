@@ -82,6 +82,10 @@ export function riskSearch(search: Record<string, unknown>): {
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
+  'jev-only-key': {
+    label: '单 Key 仅豁免 JEV',
+    hint: '通过本地风控后，按单 Key 设置跳过语义审核',
+  },
   jev: { label: '模型判安全', hint: '决策模型打过分' },
   'jev-downgrade': {
     label: 'JEV 命中降级放行',
@@ -89,6 +93,10 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
   regex: { label: '正则未命中', hint: '决策模型关闭或跳过' },
   'fail-open': { label: '模型故障放行', hint: '打分失败，按失败放行出站' },
+  'user-empty': {
+    label: '无用户输入豁免',
+    hint: '本轮无新增用户文本（如纯工具结果续写），跳过模型打分',
+  },
   classifier: {
     label: '内置分类器豁免',
     hint: '自动模式分类器侧请求，跳过内容规则与模型审核',
@@ -104,7 +112,7 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
   },
   scope: {
     label: '账号不在范围',
-    hint: '请求落到的槽位不在选中的平台和套餐里',
+    hint: '请求落到的账号不在风控范围内，不拦截也不记录',
   },
   'scope-wait': {
     label: '等待账号判定',
@@ -148,36 +156,51 @@ export function jevKeyStatusTone(
   return JEV_KEY_STATUS[status || ''] || UNKNOWN_KEY_STATUS
 }
 
-/** 风控的账号范围。一对是 `claude:max` / `gpt:plus` 这种平台+套餐。 */
+/** 风控的账号范围。一对是 `claude:max` / `google:all` 这种平台+套餐。 */
 export type AccountScope = {
   account_platform_plans: string[]
   account_ids: string[]
+  /** 两个平台开关只在没设账号范围时生效。 */
+  openai_platform_enabled?: boolean
+  google_platform_enabled?: boolean
 }
 
 export function scopeConfigured(scope: AccountScope) {
   return scope.account_platform_plans.length > 0 || scope.account_ids.length > 0
 }
 
+/** 没设账号范围时的生效说明。 */
+export function defaultScopeCopy(scope: AccountScope) {
+  const extra = [
+    scope.openai_platform_enabled ? 'OpenAI' : '',
+    scope.google_platform_enabled ? 'Google' : '',
+  ].filter(Boolean)
+  return extra.length
+    ? `默认对 Anthropic（Claude）账号生效，另开启 ${extra.join('、')} 平台`
+    : '默认仅对 Anthropic（Claude）账号生效'
+}
+
 /**
- * 与后端 `jevAccountInScope` 同一套判断：平台+套餐和指定账号取并集，
- * 全空 = 所有账号。面板用它实时算「当前范围命中几个槽位」。
+ * 与后端 `jev_account_in_scope` 同一套判断：平台+套餐和指定账号取并集；
+ * 全空时只有 Anthropic 账号，加上单独开启的平台。
  */
 function accountInScope(scope: AccountScope, account: JevScopeAccount) {
-  if (!scopeConfigured(scope)) return true
-  const ids = scope.account_ids.map((item) => item.trim().toLowerCase())
-  const id = (account.id || '').trim().toLowerCase()
-  const email = (account.email || '').trim().toLowerCase()
-  const name = (account.name || '').trim().toLowerCase()
-  if (
-    ids.some((want) => want && (want === id || want === email || want === name))
-  )
-    return true
   const key = (account.scope_key || '').trim().toLowerCase()
-  if (key && scope.account_platform_plans.includes(key)) return true
-  const platform = (account.platform || key.split(':')[0] || '')
-    .trim()
-    .toLowerCase()
-  return !!platform && scope.account_platform_plans.includes(`${platform}:all`)
+  const platform = key.split(':')[0]
+  if (!scopeConfigured(scope)) {
+    if (platform === 'gpt') return scope.openai_platform_enabled === true
+    if (platform === 'google') return scope.google_platform_enabled === true
+    return platform === 'claude'
+  }
+  const wanted = scope.account_ids.map((item) => item.trim().toLowerCase())
+  const named = [account.id, account.account_id, account.email, account.name]
+    .map((item) => (item || '').trim().toLowerCase())
+    .filter(Boolean)
+  return (
+    named.some((item) => wanted.includes(item)) ||
+    scope.account_platform_plans.includes(key) ||
+    scope.account_platform_plans.includes(`${platform}:all`)
+  )
 }
 
 export function scopeMatches(scope: AccountScope, accounts: JevScopeAccount[]) {
@@ -202,17 +225,6 @@ const REFUSAL_MATCH: Record<string, string> = {
   refusal_similar: '近似正文',
   refusal_device: '设备或会话封禁',
   refusal_session: '封禁会话',
-}
-
-const STAGE_TO_VIA: Record<string, string> = {
-  distill: 'distill-detect',
-  'hard-regex': 'hard-regex',
-  refusal: 'refusal-guard',
-  jev: 'jev',
-}
-
-export function stageViaFilter(stage: string): string | undefined {
-  return STAGE_TO_VIA[stage]
 }
 
 /** The part of the stored block message that says why: `nsfw: 关键词`. */
@@ -412,18 +424,6 @@ export function formatBanStatusBadge(
     label: `封禁中 ${fmtCountdown(leftMs)}`,
     tone: 'warn',
   }
-}
-
-export function formatDeviceBanSummary(
-  ban: AggregatedDeviceBanState | null | undefined,
-  nowMs = Date.now()
-): string {
-  const badge = formatBanStatusBadge(ban, nowMs)
-  if (!ban || !badge.active) return '未封禁'
-  const parts = [badge.label]
-  if (ban.tier_label) parts.push(ban.tier_label)
-  if (ban.violations > 0) parts.push(`${ban.violations} 次违规`)
-  return parts.join(' · ')
 }
 
 export function countActiveBans(

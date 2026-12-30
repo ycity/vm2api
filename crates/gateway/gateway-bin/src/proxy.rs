@@ -1,10 +1,9 @@
-use crate::config::{DataplaneMode, DataplanePlatforms, GatewayConfig};
+use crate::config::GatewayConfig;
 use crate::control_plane::ControlPlaneRuntime;
 use crate::handover::{GatewayRole, HandoverCoordinator};
 use crate::route_manifest::RouteOwnership;
 use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator};
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -13,12 +12,8 @@ use gateway_ir::WireProtocol;
 use gateway_risk::PreDispatchGate;
 use gateway_store::{AuthStore, FleetSnapshotStore, LogSink, SidebandObservabilitySink};
 use gateway_upstream::{
-    AgentSessionClient, ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner,
-    InboundEndpointKind, PriceCatalog,
+    AgentSessionClient, ClusterDirectDialer, FailoverRunner, InboundEndpointKind, PriceCatalog,
 };
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use scheduler_core::SchedulerEngine;
 use serde_json::json;
 use std::path::PathBuf;
@@ -28,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod agent_sessions;
 mod agent_sessions_billing;
 mod auth_quota;
+mod fallback;
 mod image_key;
 mod internal_meta;
-mod node_proxy;
 mod unified_http;
 mod ws_codec;
 mod ws_session;
@@ -38,11 +33,13 @@ mod ws_session;
 use agent_sessions::handle_agent_sessions_http;
 pub use auth_quota::{GatewayRateLimiter, resolve_origin_pool_id};
 pub(crate) use auth_quota::{
-    acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
-    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded,
+    PaidWork, acquire_key_and_user_conc_or_429, authenticate_and_check_quota,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, authenticate_call_control,
+    current_time_ms, extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
+    flatten_headers_lowercase, is_model_allowed_by_key, rollback_rpm_bounded, used_up_refusal,
 };
+pub(crate) use fallback::{answer_unhandled, is_agent_sessions_request};
+use fallback::{answer_unhandled_websocket, is_websocket_upgrade};
 pub(crate) use image_key::{
     KeyOperation, authorize_key_operation, contains_forbidden, image_forbidden,
 };
@@ -52,12 +49,15 @@ use internal_meta::{
     handle_internal_gateway_stats, handle_internal_spec_reload, handle_leader_health,
     handle_v1_meta, reject_overloaded, restore_in_progress_429_response,
 };
-pub(crate) use node_proxy::{is_agent_sessions_request, proxy_http_streaming};
-use node_proxy::{is_websocket_upgrade, proxy_websocket_upgrade};
+pub(crate) use unified_http::pool_busy_response;
+// Not `#[cfg(test)]`: the IPC manifest test reads this file only up to the first such line.
+#[cfg_attr(not(test), expect(unused_imports, reason = "used by the crate tests"))]
+pub(crate) use unified_http::mark_unstamped;
 pub use unified_http::resolve_request_id;
 pub(crate) use unified_http::{
-    body_read_error_response, handle_unified_http, localized_error_response, mark_node_proxied,
-    rendered_to_axum_response, stamp_dataplane_response,
+    IngressIdentity, PreCommitRace, PreCommitTail, body_read_error_response,
+    canonical_from_rendered, handle_unified_http, localized_error_response,
+    race_pre_commit_keepalive, rendered_to_axum_response, stamp_dataplane_response,
 };
 use ws_session::handle_responses_websocket;
 
@@ -125,11 +125,6 @@ impl GatewayRuntimeMeta {
 #[derive(Clone)]
 pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
-    pub dataplane_mode: DataplaneMode,
-    pub dataplane_platforms: DataplanePlatforms,
-    /// Loopback host:port of the hosted Node control-plane child (e.g. `"127.0.0.1:8788"`).
-    pub node_addr: Arc<String>,
-    pub http_client: Client<HttpConnector, Body>,
     pub dataplane: Option<GatewayDataPlane>,
     pub internal_token: Option<Arc<String>>,
     pub stats: Option<GatewayStatsCollector>,
@@ -139,34 +134,19 @@ pub struct GatewayHttpState {
     pub max_body_bytes: usize,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
-    /// Route ownership manifest: classifies every request forwarded to Node (observe only).
+    /// Route ownership manifest: classifies every request that reaches the fallback (observe only).
     pub route_ownership: Arc<RouteOwnership>,
-    /// Optional in-process Rust control plane (mounted only when at least one control-plane
-    /// route group is assigned to `rust` via `KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
+    /// Optional in-process Rust control plane.
     pub control_plane: Option<Arc<ControlPlaneRuntime>>,
 }
 
 impl GatewayHttpState {
-    pub fn new(
-        handover: Arc<HandoverCoordinator>,
-        dataplane_mode: DataplaneMode,
-        node_addr: impl Into<String>,
-        dataplane: Option<GatewayDataPlane>,
-    ) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        let http_client = Client::builder(TokioExecutor::new())
-            .pool_max_idle_per_host(128)
-            .build(connector);
+    pub fn new(handover: Arc<HandoverCoordinator>, dataplane: Option<GatewayDataPlane>) -> Self {
         let restoring_env = std::env::var("KIN_GATEWAY_RESTORING")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
             handover,
-            dataplane_mode,
-            dataplane_platforms: DataplanePlatforms::from_mode(dataplane_mode),
-            node_addr: Arc::new(node_addr.into()),
-            http_client,
             dataplane,
             internal_token: None,
             stats: None,
@@ -216,11 +196,6 @@ impl GatewayHttpState {
         self
     }
 
-    pub fn with_dataplane_platforms(mut self, platforms: DataplanePlatforms) -> Self {
-        self.dataplane_platforms = platforms;
-        self
-    }
-
     pub fn with_internal_stats(
         mut self,
         internal_token: impl Into<String>,
@@ -253,6 +228,14 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
 #[derive(Clone, Copy)]
 struct IngressStart(std::time::Instant, tokio::time::Instant);
 
+#[derive(Clone, Copy, Default)]
+struct CredentialTiming {
+    checked_us: u64,
+    lookup_us: u64,
+    presented: usize,
+    lookups: usize,
+}
+
 async fn handle_gateway_request(
     State(state): State<GatewayHttpState>,
     mut req: Request,
@@ -271,16 +254,35 @@ async fn handle_gateway_request(
         tokio::time::Instant::now(),
     ));
     let operation = KeyOperation::classify(&req);
-    let image_key =
-        match image_key::check_credentials(&state, req.headers(), req.uri(), operation).await {
-            Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
-            Ok(Some(key)) => {
-                req.extensions_mut().insert(key);
-                None
-            }
-            Ok(None) => None,
-            Err(resp) => return resp,
-        };
+    let clock = tracing::enabled!(target: "gateway_dispatch::http", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
+    let mut timing = CredentialTiming::default();
+    // A client can finish its upload while the key lookup is still pending.
+    let auth_watch = classify_inbound_http_route(req.method(), req.uri()).and_then(|_| {
+        crate::image_transport::GatewayConnection::defer_eof(req.version(), req.extensions())
+    });
+    let image_key = match image_key::check_credentials(
+        &state,
+        req.headers(),
+        req.uri(),
+        operation,
+        clock.map(|_| &mut timing),
+    )
+    .await
+    {
+        Ok(Some(key)) if key.key_mode == gateway_store::KeyMode::ImageOnly => Some(key),
+        Ok(Some(key)) => {
+            req.extensions_mut().insert(key);
+            None
+        }
+        Ok(None) => None,
+        Err(resp) => return resp,
+    };
+    drop(auth_watch);
+    if let Some(start) = clock {
+        timing.checked_us = start.elapsed().as_micros() as u64;
+        req.extensions_mut().insert(timing);
+    }
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -294,7 +296,7 @@ async fn handle_gateway_request(
         return handle_internal_gateway_stats(&state, req.headers());
     }
 
-    // 1b'. Internal route-ownership counters (token-protected): what was forwarded to Node and
+    // 1b'. Internal route-ownership counters (token-protected): what no handler answered and
     //      whether the route manifest knows it.
     if method == Method::GET && path == "/internal/v1/gateway/routes" {
         return handle_internal_gateway_routes(&state, req.headers());
@@ -337,7 +339,7 @@ async fn handle_gateway_request(
     }
 
     // 1e. CORS preflight `OPTIONS *` (`src/server.mjs:2759`, before Standby/Draining guards)
-    if method == Method::OPTIONS && state.route_ownership.other_owned_by_rust() {
+    if method == Method::OPTIONS {
         return crate::cp_routes::other_routes::handle_options_preflight(
             req.headers(),
             state.runtime_meta.base_url.as_deref(),
@@ -400,6 +402,7 @@ async fn handle_gateway_request(
     let is_agent_sessions = is_agent_sessions_request(&method, req.uri());
     if state.restoring.load(Ordering::Acquire)
         && (is_agent_sessions
+            || path == "/api/usage/token"
             || path.starts_with("/v1/")
             || path.starts_with("/v1beta/")
             || path == "/messages"
@@ -414,28 +417,24 @@ async fn handle_gateway_request(
     }
 
     if let Some(key) = image_key {
-        return image_key::dispatch(&state, req, key, operation).await;
+        return Box::pin(image_key::dispatch(&state, req, key, operation)).await;
     }
     // 3c. Native Leader `GET /health`, `GET /` (when `other` is rust-owned), & `GET /v1/meta`
     //     (`src/server.mjs:2870-2911`)
     if method == Method::GET && path == "/health" {
         return handle_leader_health(&state);
     }
-    if method == Method::GET && path == "/" && state.route_ownership.other_owned_by_rust() {
+    if method == Method::GET && path == "/" {
         return handle_leader_health(&state);
     }
     if method == Method::GET && path == "/v1/meta" {
         return handle_v1_meta(&state);
     }
 
-    // 4. WebSocket Upgrade: native Rust `/v1/responses` when Codex/API dataplane is enabled,
-    //    native Rust control-plane terminal/desktop/shell WS when its route group is `rust`,
-    //    otherwise transparent tunnel to hosted Node.
+    // 4. WebSocket Upgrade: native Rust `/v1/responses`, native Rust control-plane
+    //    terminal/desktop/shell WS, otherwise a 404.
     if is_websocket_upgrade(req.headers()) {
-        if (path == "/v1/responses" || path == "/responses")
-            && state.dataplane.is_some()
-            && (state.dataplane_platforms.codex || state.dataplane_platforms.api)
-        {
+        if (path == "/v1/responses" || path == "/responses") && state.dataplane.is_some() {
             return handle_responses_websocket(&state, req, inflight).await;
         }
         if let Some(sb_path) =
@@ -455,7 +454,7 @@ async fn handle_gateway_request(
                 return cp.dispatch_ws(req).await;
             }
         }
-        return proxy_websocket_upgrade(&state, req, inflight).await;
+        return answer_unhandled_websocket(&state, req, inflight).await;
     }
 
     // 4b. Plain HTTP GET on `/v1/responses` | `/responses` (`src/server.mjs:3046`) or
@@ -491,15 +490,14 @@ async fn handle_gateway_request(
     //      `web/dist`) dispatched strictly according to `RouteOwnership`
     //      (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_<GROUP>`).
     if let Some(cp) = state.control_plane.as_ref() {
-        if (path == "/api/integration" || path.starts_with("/api/integration/"))
-            && state.route_ownership.owner_of("integration") == crate::route_manifest::Owner::Rust
-        {
+        if path == "/api/integration" || path.starts_with("/api/integration/") {
             let _inflight = inflight;
             return cp.dispatch_integration(req).await;
         }
-        if state
-            .route_ownership
-            .should_serve_control_plane_http_in_rust(method.as_str(), &path)
+        if cp.owns_extension_path(&path)
+            || state
+                .route_ownership
+                .should_serve_control_plane_http_in_rust(method.as_str(), &path)
             || state
                 .route_ownership
                 .should_serve_other_admin_in_rust(method.as_str(), &path)
@@ -544,7 +542,7 @@ async fn handle_gateway_request(
                 .await;
                 return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
             }
-            if path == "/v1/me/quota" {
+            if path == "/v1/me/quota" || path == "/api/usage/token" {
                 let req_id = resolve_request_id(req.headers());
                 let resp =
                     crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri()).await;
@@ -566,65 +564,67 @@ async fn handle_gateway_request(
                 )
                 .await;
             }
-            if state.dataplane_platforms.any_enabled() {
-                if path == "/v1/usage" {
-                    let req_id = resolve_request_id(req.headers());
-                    let resp =
-                        crate::p2_routes::handle_user_usage(&state, dp, req.headers(), req.uri())
-                            .await;
-                    return stamp_dataplane_response(
-                        resp,
-                        Some(WireProtocol::OpenAiChat),
-                        req_id.as_str(),
-                    )
-                    .await;
-                }
-                if let Some((models_route, single_model)) =
-                    crate::p2_routes::parse_models_route(&path)
+            if path == "/v1/usage" {
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_user_usage(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
+            }
+            if let Some((models_route, single_model)) = crate::p2_routes::parse_models_route(&path)
+            {
+                let req_id = resolve_request_id(req.headers());
+                let wire_proto = match &models_route {
+                    crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
+                    | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
+                        WireProtocol::Gemini
+                    }
+                    _ => WireProtocol::OpenAiChat,
+                };
+                if wire_proto == WireProtocol::Gemini
+                    && dp
+                        .fleet_store
+                        .scope_overlay()
+                        .is_some_and(|o| o.delegate_to_node(scheduler_proto::ModelFamily::Gemini))
                 {
-                    let req_id = resolve_request_id(req.headers());
-                    let wire_proto = match &models_route {
-                        crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
-                        | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
-                            WireProtocol::Gemini
-                        }
-                        _ => WireProtocol::OpenAiChat,
-                    };
-                    let resp = crate::p2_routes::handle_models_route(
-                        &state,
-                        dp,
-                        models_route,
-                        single_model,
-                        req.headers(),
-                        req.uri(),
-                    )
-                    .await;
-                    return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
+                    return answer_unhandled(&state, req, inflight).await;
                 }
+                let resp = crate::p2_routes::handle_models_route(
+                    &state,
+                    dp,
+                    models_route,
+                    single_model,
+                    req.headers(),
+                    req.uri(),
+                )
+                .await;
+                return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
             }
         }
     }
 
-    // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
-    //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
+    // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming; 404 without a
+    //     dataplane.
     //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
     if is_agent_sessions {
-        if state.dataplane_platforms.anthropic && state.dataplane.is_some() {
+        if state.dataplane.is_some() {
             return handle_agent_sessions_http(&state, req, inflight).await;
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
 
     // 5c. P2 Native Action Routes:
-    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search; falls back to Node when codex=false)
+    //     - `POST /v1/alpha/search` | `/alpha/search` (Codex search)
     //     - `POST /v1/images/generations` | `/images/generations` & `edits` (Gemini & Codex images)
     if method == Method::POST && (path == "/v1/alpha/search" || path == "/alpha/search") {
-        if state.dataplane_platforms.codex {
-            if let Some(dp) = state.dataplane.as_ref() {
-                return crate::p2_routes::handle_alpha_search(&state, dp, req, inflight).await;
-            }
+        if let Some(dp) = state.dataplane.as_ref() {
+            return crate::p2_routes::handle_alpha_search(&state, dp, req, inflight).await;
         }
-        return proxy_http_streaming(&state, req, inflight).await;
+        return answer_unhandled(&state, req, inflight).await;
     }
     if method == Method::POST {
         if let Some(kind) = match path.as_str() {
@@ -632,12 +632,10 @@ async fn handle_gateway_request(
             "/v1/images/edits" | "/images/edits" => Some("edits"),
             _ => None,
         } {
-            if state.dataplane_platforms.codex || state.dataplane_platforms.gemini {
-                if let Some(dp) = state.dataplane.as_ref() {
-                    return crate::p2_routes::handle_images(&state, dp, kind, req, inflight).await;
-                }
+            if let Some(dp) = state.dataplane.as_ref() {
+                return crate::p2_routes::handle_images(&state, dp, kind, req, inflight).await;
             }
-            return proxy_http_streaming(&state, req, inflight).await;
+            return answer_unhandled(&state, req, inflight).await;
         }
     }
 
@@ -663,13 +661,18 @@ async fn handle_gateway_request(
         .await;
     }
 
-    // 5d3. Codex Kernel ABI 2 native `/v1/files` & `/v1/realtime/calls*` (Rust-only).
+    // 5d3. Codex Kernel ABI 2 native `/v1/files`, `/v1/realtime/calls*` and
+    //      `/v1/openai/backend-api/{files,ps/mcp}` video routes (Rust-only).
     if method == Method::POST {
         if crate::cp_routes::inference_extra::is_codex_files_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_files_upload(
                 &state, req, inflight,
             )
             .await;
+        }
+        if let Some(route) = crate::cp_routes::codex_video::parse_codex_video_path(&path) {
+            return crate::cp_routes::codex_video::handle_codex_video(&state, route, req, inflight)
+                .await;
         }
         if crate::cp_routes::inference_extra::is_codex_realtime_create_path(&path) {
             return crate::cp_routes::inference_extra::handle_codex_realtime_create(
@@ -690,7 +693,7 @@ async fn handle_gateway_request(
     // 5e. Wave 4.2 native Rust inference routes:
     //     - `POST /v1/completions` | `/completions` (OpenAI legacy text completions bridge)
     //     - `POST /v1/gemini/sessions/:sessionId` (Gemini sticky session turn)
-    if state.dataplane_platforms.any_enabled() && method == Method::POST {
+    if method == Method::POST {
         if path == "/v1/completions" || path == "/completions" {
             return crate::cp_routes::inference_extra::handle_openai_completions_http(
                 &state, req, inflight,
@@ -710,17 +713,13 @@ async fn handle_gateway_request(
     // 6. Full-protocol unified Rust dataplane dispatch across Anthropic, OpenAI Chat,
     //    OpenAI Responses (+ count_tokens / input_tokens), Gemini `/v1beta/models/*` & `/v1/models/*`,
     //    AND standalone `/v1/google-ai-plan/*` (or explicit `x-vm2api-gemini-transport: google_ai_plan`).
-    let is_explicit_gap =
-        crate::google_ai_plan_routes::is_explicit_google_ai_plan_request(&path, req.headers());
-    if is_explicit_gap || state.dataplane_platforms.any_enabled() {
-        if let Some(endpoint_kind) = classify_inbound_http_route(&method, req.uri()) {
-            return handle_unified_http(&state, endpoint_kind, req, inflight).await;
-        }
+    if let Some(endpoint_kind) = classify_inbound_http_route(&method, req.uri()) {
+        return handle_unified_http(&state, endpoint_kind, req, inflight).await;
     }
 
     // 7. Catch-all `GET /**` 404 when `other` is owned by Rust (after static disk lookup and
-    //    every API/panel/inference route had its turn), otherwise transparently stream-proxy to
-    //    hosted Node `127.0.0.1:8788` (a JSON 404 in zero-Node mode, see `proxy_http_streaming`).
+    //    every API/panel/inference route had its turn), otherwise the JSON 404 of
+    //    `answer_unhandled`.
     if state
         .route_ownership
         .should_serve_catchall_in_rust(method.as_str(), &path)
@@ -732,7 +731,7 @@ async fn handle_gateway_request(
         );
     }
 
-    proxy_http_streaming(&state, req, inflight).await
+    answer_unhandled(&state, req, inflight).await
 }
 
 fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndpointKind> {
@@ -775,15 +774,6 @@ fn classify_inbound_http_route(method: &Method, uri: &Uri) -> Option<InboundEndp
             }
         }
         _ => None,
-    }
-}
-
-fn to_enabled_target_platforms(p: DataplanePlatforms) -> EnabledTargetPlatforms {
-    EnabledTargetPlatforms {
-        anthropic: p.anthropic,
-        codex: p.codex,
-        gemini: p.gemini,
-        api: p.api,
     }
 }
 

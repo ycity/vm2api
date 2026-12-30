@@ -1,11 +1,10 @@
 //! Package P10 (面板剩余接口): the panel routes P4 / P5 / P7 left answering 501.
 //!
-//! * [`admin`] — the legacy `/admin/*` routes (panel-routes.mjs:2760-2905, :12146-12191) and
+//! * [`admin`] — the legacy `/admin/*` routes and
 //!   `POST /api/panel/debug/cpu-profile` (Node-only, answered 410: DIFFERENCES P10-01).
-//! * [`preview`] — `GET /api/panel/persona/preview-vars`, `POST /api/panel/anthropic/brand-sanitizer/preview`
-//!   (panel-routes.mjs:11143-11176).
+//! * [`preview`] — `GET /api/panel/persona/preview-vars`, `POST /api/panel/anthropic/brand-sanitizer/preview`.
 //! * [`catalog`] — `GET /api/panel/models`, the `model-policy` routes and `pricing` GET /
-//!   overrides / sync (panel-routes.mjs:10826-11120, admin/pricing-view.mjs).
+//!   overrides / sync.
 //!
 //! The handlers read and write through the ports below; vm2d wires the production implementations
 //! (dataplane account quota, scheduler runtime, slot registry, usage probe, OAuth worker, model
@@ -58,7 +57,7 @@ pub enum SchedulerFailure {
 
 /// The embedded scheduler and the data plane's key / pool access resolution, as the explain and
 /// un-rest routes use them (`schedulerRuntime.explainDispatch` / `unrestNode` / `configVersion`,
-/// `apiKeyStore.getById` / `authenticate`, key-scope.mjs:936 `resolvePoolAccessForKey`).
+/// `apiKeyStore.getById` / `authenticate`, `resolvePoolAccessForKey`).
 #[async_trait]
 pub trait SchedulerControl: Send + Sync {
     /// `apiKeyStore.getById(id)` (the key record) or `None`.
@@ -89,8 +88,7 @@ pub trait SchedulerControl: Send + Sync {
     ) -> Result<Value, SchedulerFailure>;
 }
 
-/// Live scheduler / Gemini / slot facts of the pool views (`assembleLiveContext`,
-/// scheduler-pools-routes.mjs:1478-1531) and the config push after a pool write.
+/// Live scheduler / Gemini / slot facts of the pool views and the config push after a pool write.
 #[async_trait]
 pub trait PoolLive: Send + Sync {
     /// `schedulerRuntime.peekLiveSnapshot()` (`{ nodes: [{ node_key, ... }], main_pools? }`).
@@ -135,19 +133,27 @@ pub struct NoPoolLive;
 
 impl PoolLive for NoPoolLive {}
 
-/// The model policy store and catalogue (protocol/model-policy.mjs, gemini-model-policy.mjs,
-/// protocol/models.mjs, admin/catalog-monitor.mjs). The data plane reads the same documents
+/// The model policy store and catalogue. The data plane reads the same documents
 /// (`vm2_dataplane::transform::model_policy::ModelPolicy` snapshots); vm2d owns the store.
 #[async_trait]
 pub trait ModelCatalog: Send + Sync {
     /// `getModelPolicy()` / `getGeminiModelPolicy()`.
     fn policy(&self, platform: Platform) -> Value;
+    /// Built-in entries for comparison only. Never write defaults while reading the editor.
+    fn claude_presets(&self) -> Value {
+        json!({})
+    }
     /// `saveModelPolicy(next)` / `saveGeminiModelPolicy(next)` (normalise, stamp, persist) → saved.
     fn save_policy(&self, platform: Platform, next: &Value) -> Value;
     /// `resetModelPolicy()` / `resetGeminiModelPolicy()` → the seeded policy.
     fn reset_policy(&self, platform: Platform) -> Value;
     /// `listPolicyModels()` / `listGeminiPolicyModels()`.
     fn policy_models(&self, platform: Platform) -> Value;
+    /// Policy ids at least one usable account was probed to offer, switched off ones included.
+    /// `None` = nothing is known, so every policy row counts.
+    fn available_models(&self, _platform: Platform) -> Option<Vec<String>> {
+        None
+    }
     /// `listOfficialModels()` (the Claude `effective` list).
     fn official_models(&self) -> Value;
     /// `listImageToolModels()` (OpenAI/GPT `image_tools` list).
@@ -170,7 +176,7 @@ pub trait ModelCatalog: Send + Sync {
     async fn worker_models(&self) -> Value;
 }
 
-/// D4's price catalogue (admin/price-catalog.mjs): built-in table, models.dev snapshot, panel
+/// D4's price catalogue: built-in table, models.dev snapshot, panel
 /// overrides, `resolvePrice`.
 #[async_trait]
 pub trait PriceCatalog: Send + Sync {
@@ -188,15 +194,14 @@ pub trait PriceCatalog: Send + Sync {
     async fn sync_models_dev(&self) -> Value;
 }
 
-/// The in-memory account quota tracker of the data plane (`accountQuota`, pool/account-quota.mjs).
+/// The in-memory account quota tracker of the data plane.
 #[async_trait]
 pub trait AccountQuota: Send + Sync {
     /// `accountQuota.snapshot()`: `{ safety_ratio, accounts: [...], tiers?, ... }`.
     async fn snapshot(&self) -> Value;
     /// `accountQuota.ensure({ account_id, vm_id, email, type, max_concurrency, max_rpm })`.
     fn ensure(&self, _entry: &Value) {}
-    /// `quotaFromAccount(acc, with_config ? accountQuota.config : undefined)` (panel-api.mjs:2441):
-    /// the account's quota projection (utilization / reset / status per window, observations,
+    /// The account's quota projection (utilization / reset / status per window, observations,
     /// weekly split). The default (no tracker) is `{}`.
     fn quota_view(&self, _acc: &Value, _with_config: bool) -> Value {
         json!({})
@@ -229,6 +234,9 @@ pub struct ProbeFailure {
 pub trait LegacySlots: Send + Sync {
     /// `listVms(cfg.paths.project, ctx.routingConfig)`: credential-free summaries, file-name order.
     async fn list(&self) -> Vec<Value>;
+    async fn list_snapshot(&self) -> (Vec<Value>, bool) {
+        (self.list().await, true)
+    }
     /// `summarizeVm(getVm(project, id), project, routing)`; `None` = no such slot (`getVm` null).
     async fn summary(&self, id: &str) -> Option<Value>;
     /// `getActiveVmId(cfg.paths.project)` (the `vms/active.json` pointer, PG `vms.active`).
@@ -261,7 +269,7 @@ impl LegacySlots for NoLegacySlots {
     }
 }
 
-/// The official usage probe (`panel.buildProbeOne`, panel-api.mjs:1670-2097: one `/api/oauth/usage`
+/// The official usage probe (one `/api/oauth/usage`
 /// round trip through the slot's exit, quota bookkeeping, concurrency / RPM re-apply). Owned by the
 /// quota monitor (vm2-slotjobs / dataplane); the panel only shapes the answers.
 #[async_trait]
@@ -396,7 +404,7 @@ impl InterceptRules for FileInterceptRules {
     }
 }
 
-/// `personaPreviewVars({ timezone, model })` (identity/crs-persona.mjs:1006): the official Claude
+/// The official Claude
 /// Code template constants of the system prompt preview. The template renderer belongs to the
 /// identity layer (dataplane D2 follow-up, D2-02); vm2d wires it.
 pub trait PersonaPreview: Send + Sync {
@@ -438,7 +446,7 @@ pub struct P10Deps {
     pub scheduler_control: Option<Arc<dyn SchedulerControl>>,
     /// Usage-log aggregates of `/dashboard` and `/usage` (vm2d: `dashboard::P4Totals` + D4 billing).
     pub usage_totals: Arc<dyn dashboard::UsageTotals>,
-    /// Slot views / host / gateway / proxy facts of `/dashboard`.
+    /// Slot views / host / proxy facts of `/dashboard`.
     pub facts: Arc<dyn dashboard::DashboardFacts>,
 }
 

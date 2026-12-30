@@ -18,10 +18,9 @@ use crate::google_ai_plan::store::{GoogleAiPlanStore, normalize_proxy_url};
 use bytes::Bytes;
 use dashmap::DashMap;
 use gateway_platform::google_interactions::{
-    ClassifiedGoogleInteractionsError, GoogleAiPlanConfig, GoogleAiPlanModelSpec,
-    GoogleInteractionsPayload, GoogleInteractionsUpstreamEventDecoder,
-    clamp_google_ai_plan_thinking_level, classify_google_interactions_error,
-    resolve_google_ai_plan_model, rewrite_native_interactions_request,
+    ClassifiedGoogleInteractionsError, GoogleAiPlanConfig, GoogleInteractionsPayload,
+    GoogleInteractionsUpstreamEventDecoder, clamp_google_ai_plan_thinking_level,
+    classify_google_interactions_error, resolve_google_ai_plan_model,
 };
 use gateway_platform::{OutboundRequest, UpstreamEventDecoder};
 use gateway_store::FleetSnapshotStore;
@@ -101,7 +100,9 @@ impl GoogleAiPlanClient {
 
     /// Reads the live `GoogleAiPlanConfig` from `routing.json` (`FleetSnapshotStore::routing()`).
     pub fn current_config(&self) -> GoogleAiPlanConfig {
-        let routing = self.fleet_store.routing();
+        let routing = self
+            .fleet_store
+            .routing_for_vendor(self.fleet_store.routing(), "google");
         GoogleAiPlanConfig::from_routing_json(&routing.raw)
     }
 
@@ -174,63 +175,6 @@ impl GoogleAiPlanClient {
         .await
     }
 
-    /// Validates, rewrites (system prompt, UA, custom headers, thinking clamp, `store: false`),
-    /// and dispatches a direct `pi` / Google Interactions API JSON request.
-    pub async fn dispatch_native_interactions(
-        &self,
-        env_id: &str,
-        raw_body: &[u8],
-        config_override: Option<&GoogleAiPlanConfig>,
-        proxy_override: Option<&str>,
-    ) -> Result<
-        (
-            GoogleInteractionsHttpResponse,
-            &'static GoogleAiPlanModelSpec,
-            bool,
-        ),
-        GatewayError,
-    > {
-        let cfg = config_override
-            .cloned()
-            .unwrap_or_else(|| self.current_config());
-        let (rewritten_bytes, spec, client_stream) =
-            rewrite_native_interactions_request(raw_body, &cfg).map_err(|msg| {
-                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(msg))
-            })?;
-        let resp = self
-            .dispatch_prewritten_native_interactions(
-                env_id,
-                spec.id,
-                Bytes::from(rewritten_bytes),
-                Some(&cfg),
-                proxy_override,
-            )
-            .await?;
-        Ok((resp, spec, client_stream))
-    }
-
-    /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
-    /// without parsing or rewriting the request body a second time.
-    pub async fn dispatch_prewritten_native_interactions(
-        &self,
-        env_id: &str,
-        model_id: &str,
-        rewritten_body: Bytes,
-        config_override: Option<&GoogleAiPlanConfig>,
-        proxy_override: Option<&str>,
-    ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        self.dispatch_prewritten_native_interactions_with_timeouts(
-            env_id,
-            model_id,
-            rewritten_body,
-            config_override,
-            proxy_override,
-            None,
-            None,
-        )
-        .await
-    }
-
     /// Dispatches an already-validated and rewritten native Google Interactions JSON payload
     /// with explicit first-byte/header deadline and body stream idle timeout overrides.
     #[allow(clippy::too_many_arguments)]
@@ -275,10 +219,15 @@ impl GoogleAiPlanClient {
         first_byte_timeout: Option<Duration>,
         stream_idle_timeout: Option<Duration>,
     ) -> Result<GoogleInteractionsHttpResponse, GatewayError> {
-        let header_timeout =
-            first_byte_timeout.unwrap_or_else(|| Duration::from_millis(cfg.header_timeout_ms));
-        let idle_timeout = stream_idle_timeout
-            .unwrap_or_else(|| Duration::from_millis(cfg.stream_idle_timeout_ms));
+        let routing_raw = self
+            .fleet_store
+            .routing_for_vendor(self.fleet_store.routing(), "google");
+        let header_timeout = first_byte_timeout.unwrap_or_else(|| {
+            Duration::from_millis(cfg.effective_header_timeout_ms(&routing_raw.raw))
+        });
+        let idle_timeout = stream_idle_timeout.unwrap_or_else(|| {
+            Duration::from_millis(cfg.effective_stream_idle_timeout_ms(&routing_raw.raw))
+        });
         let call_deadline = tokio::time::Instant::now() + header_timeout;
 
         let proxy_url = tokio::time::timeout_at(

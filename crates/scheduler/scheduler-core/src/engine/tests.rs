@@ -1,4 +1,5 @@
 use super::*;
+mod seats;
 use compact_str::CompactString;
 use scheduler_proto::{
     AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DrainRequest,
@@ -28,6 +29,7 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::const_new("sess-1"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -51,33 +53,8 @@ fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
     }
 }
 
-#[test]
-fn gemini_generic_403_keeps_dataplane_latch_open() {
-    for (status, code, locked) in [
-        (403, "upstream_403", false),
-        (403, "upstream_403_empty", false),
-        (403, "gemini_auth_failed", true),
-        (403, "crag_license_denied", true),
-        (401, "unauthenticated", true),
-    ] {
-        let engine = SchedulerEngine::new(EngineOptions::default());
-        let node_key = NodeKey::from("gemini_env:observe");
-        let node = engine.get_or_ensure_node_state(&node_key);
-        engine.observe_health(scheduler_proto::HealthObserveRequest {
-            node_key,
-            source: "inference".into(),
-            http_status: Some(status),
-            error_code: Some(code.into()),
-            ..Default::default()
-        });
-        let state = node.inner.lock();
-        assert_eq!(state.dataplane_locked_unschedulable, locked, "{code}");
-        assert_eq!(state.schedulable, !locked, "{code}");
-    }
-}
-
 #[tokio::test]
-async fn gemini_stale_success_cannot_clear_new_credential_lock() {
+async fn gemini_requires_model_test_and_business_errors_do_not_replace_it() {
     let clock = Arc::new(crate::ManualClock::new(1_790_000_000_000));
     let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
     let key = NodeKey::from("gemini_env:g1");
@@ -86,6 +63,7 @@ async fn gemini_stale_success_cannot_clear_new_credential_lock() {
         role: Role::Leader,
         config_version: Some(1),
         config_snapshot: serde_json::from_value(serde_json::json!({
+            "gemini_turn_bindings":{"gemini_env:g1":{"resources":[],"api_key":false}},
             "pools": [{
                 "id": "google", "provider_scope": "google", "main_pool": "google",
                 "members": [{"node_key": key, "node_type": "gemini_env", "node_id": "g1"}]
@@ -97,77 +75,34 @@ async fn gemini_stale_success_cannot_clear_new_credential_lock() {
     let mut req = minimal_acquire_req("google", "gemini-2.5-pro");
     req.model_family = ModelFamily::Gemini;
     req.protocol = "gemini".into();
-    let failed = engine.acquire(req.clone()).await.unwrap();
-    let rt = engine.get_or_ensure_node_state(&key);
-
-    // Split the successful turn at the boundary between the tracker and the node lock.
-    let generation = rt.inner.lock().credential_lock_generation;
-    let out = engine.health_tracker.observe_inference_success(
-        NodeType::GeminiEnv,
-        &key,
-        &engine.config.load().raw,
-        &engine.delta_ring,
-        engine.now_ms(),
-    );
-    assert!(out.accepted > 0 && !out.verdict.unwrap().quarantined);
-    clock.advance_ms(1);
+    assert!(engine.acquire(req.clone()).await.is_err());
+    let mut diagnostic = req.clone();
+    diagnostic.is_admin_diagnostic = true;
+    diagnostic.pin_node_key = Some(key.clone());
+    diagnostic.request_id = "diagnostic".into();
+    let lease = engine.acquire(diagnostic).await.unwrap();
     engine.release(ReleaseRequest {
-        lease_id: failed.lease_id,
-        outcome: ReleaseOutcome::Error,
-        http_status: Some(403),
-        error_class: Some(scheduler_proto::ErrorClass::AuthError),
-        error_signature: Some("license_invalid".into()),
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Ok,
         ..Default::default()
     });
-    {
-        let mut st = rt.inner.lock();
-        assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
-        st.recover_gemini_inference_lock(generation);
-        st.sync_fast(&rt.fast);
-    }
-    clock.advance_ms(600_001);
-    let verdict = engine
-        .health_tracker
-        .verdict_for(&key, engine.now_ms())
-        .unwrap();
-    assert!(verdict.quarantined);
-    req.request_id = "after-cooldown".into();
-    let result = engine.acquire(req).await;
-    assert!(
-        matches!(result, Err(ScheduleError::PoolExhausted { .. })),
-        "{result:?}"
-    );
-    let mut st = rt.inner.lock();
-    let current = st.credential_lock_generation;
-    assert_ne!(current, generation);
-    st.recover_gemini_inference_lock(current);
-    let refresh = NodeTelemetryUpdate {
-        node_key: key,
-        schedulable: Some(true),
-        unschedulable_reason: Some(None),
+    assert!(!engine.is_node_effectively_schedulable(&key));
+    engine.observe_health(scheduler_proto::HealthObserveRequest {
+        node_key: key.clone(),
+        source: "model_test".into(),
+        http_status: Some(200),
         ..Default::default()
-    };
-    st.apply_telemetry_scoped(&refresh, false, TelemetrySource::DataPlane);
-    assert!(!st.schedulable);
-    assert_eq!(st.unschedulable_reason.as_deref(), Some("reauth_required"));
-}
-
-#[test]
-fn gemini_stale_success_cannot_clear_renewed_telemetry_lock() {
-    let mut st = crate::node_state::NodeMutable::default();
-    let update = NodeTelemetryUpdate {
-        node_key: "gemini_env:g1".into(),
-        schedulable: Some(false),
-        unschedulable_reason: Some(Some("auth_dead".into())),
+    });
+    assert!(engine.is_node_effectively_schedulable(&key));
+    req.request_id = "business".into();
+    let lease = engine.acquire(req).await.unwrap();
+    engine.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(400),
         ..Default::default()
-    };
-    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
-    let generation = st.credential_lock_generation;
-    st.apply_telemetry_scoped(&update, false, TelemetrySource::DataPlane);
-    st.recover_gemini_inference_lock(generation);
-    assert!(!st.schedulable);
-    st.recover_gemini_inference_lock(st.credential_lock_generation);
-    assert!(st.schedulable);
+    });
+    assert!(engine.is_node_effectively_schedulable(&key));
 }
 
 #[tokio::test]
@@ -495,8 +430,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (0, 2)
     );
 
-    // Commit and release sess-alpha: even with unbound_idle_first_window_seconds == 0, sess-alpha
-    // stays visible as a held session within the 5-minute window while in_flight drops to 1!
+    // A zero idle window disables recent-session retention on Codex too.
     let ca = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_a.lease_id.clone(),
     });
@@ -513,15 +447,8 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n2.in_flight, 1);
-    assert_eq!(n2.active_sessions, 2);
-    assert_eq!(n2.sessions.len(), 2);
-    let sa = n2
-        .sessions
-        .iter()
-        .find(|s| s.session_id == "sess-alpha")
-        .expect("sess-alpha retained");
-    assert_eq!(sa.inflight, 0);
-    assert!(sa.held_until_ms.is_some());
+    assert_eq!(n2.active_sessions, 1);
+    assert_eq!(n2.sessions.len(), 1);
     let sb = n2
         .sessions
         .iter()
@@ -533,7 +460,7 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         (1, 1)
     );
 
-    // Commit and release sess-beta: in_flight == 0, both sessions still retained inside 5 min window.
+    // Accounting survives seat release.
     let cb = engine.commit(scheduler_proto::CommitRequest {
         lease_id: lease_b.lease_id.clone(),
     });
@@ -550,13 +477,13 @@ async fn codex_live_snapshot_tracks_recent_sessions_separate_from_inflight_and_r
         .find(|n| n.node_key == node_key)
         .expect("codex node");
     assert_eq!(n3.in_flight, 0);
-    assert_eq!(n3.active_sessions, 2);
+    assert_eq!(n3.active_sessions, 0);
     assert_eq!(
         engine.daily_session_counts("acct-c1", node_key.as_str(), "UTC", clock.current_ms()),
         (2, 0)
     );
 
-    // Advance clock past 5 minutes -> both recent Codex sessions expire and recent_rpm drops to 0.
+    // Advance past the RPM window.
     clock.advance_ms(5 * 60 * 1_000 + 1);
     let live4 = engine.live_snapshot();
     let n4 = live4
@@ -615,7 +542,7 @@ async fn codex_live_snapshot_does_not_double_count_stand_in_session() {
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![
                 PoolMemberConfig {
                     node_key: key_a.clone(),
@@ -751,7 +678,7 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: false,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -833,10 +760,16 @@ async fn codex_live_snapshot_retains_uncommitted_ok_release_and_non_sticky_sessi
     let live1 = engine.live_snapshot();
     let n1 = live1.nodes.iter().find(|n| n.node_key == key).unwrap();
     assert_eq!(n1.in_flight, 0);
-    assert_eq!(n1.active_sessions, 1);
+    assert_eq!(n1.active_sessions, 0);
+    assert!(serde_json::to_value(n1).unwrap()["max_subagents_per_session"].is_null());
     assert_eq!(n1.sessions[0].session_id, "sess-uncommitted");
     assert_eq!(n1.sessions[0].inflight, 0);
-    assert!(n1.sessions[0].held_until_ms.is_some());
+    assert_eq!(n1.held_sessions, Some(0));
+    assert_eq!(n1.sessions[0].held_until_ms, None);
+    assert_eq!(
+        n1.sessions[0].recent_until_ms,
+        Some(clock.current_ms() + 15_000)
+    );
 
     // delete_sticky by node_key clears retained Codex sessions too.
     engine.delete_sticky(&scheduler_proto::StickyQuery {
@@ -864,7 +797,7 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
             main_pool: Some(MainPoolKind::Openai),
             session_sticky_enabled: true,
             session_ttl_seconds: 86_400,
-            unbound_idle_first_window_seconds: 0,
+            unbound_idle_first_window_seconds: 15,
             members: vec![PoolMemberConfig {
                 node_key: key.clone(),
                 node_type: NodeType::CodexVm,
@@ -1050,6 +983,78 @@ async fn codex_recent_sessions_excludes_synthetic_one_shot_ids_and_retains_stabl
     );
 }
 
+fn seat_test_pool(
+    id: &str,
+    node_key: &str,
+    node_id: &str,
+    idle_window_secs: u64,
+    ttl_secs: u64,
+) -> PoolConfig {
+    PoolConfig {
+        id: CompactString::from(id),
+        intra_tier_strategy: scheduler_proto::IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        session_ttl_seconds: ttl_secs,
+        unbound_idle_first_window_seconds: idle_window_secs,
+        session_overflow_policy: scheduler_proto::SessionOverflowPolicy::SpillImmediately,
+        queue_wait_ms: 0,
+        members: vec![PoolMemberConfig {
+            node_key: CompactString::from(node_key),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(node_id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        }],
+        ..Default::default()
+    }
+}
+
+fn seat_test_node(
+    node_key: &str,
+    node_id: &str,
+    max_concurrency: u32,
+    max_sessions: u32,
+    max_primary: Option<u32>,
+    max_subagents: Option<u32>,
+) -> BackendNodeConfig {
+    BackendNodeConfig {
+        node_key: CompactString::from(node_key),
+        node_type: NodeType::ClaudeVm,
+        node_id: CompactString::from(node_id),
+        provider: Provider::Anthropic,
+        protocol: Some(CompactString::const_new("anthropic")),
+        owner_id: None,
+        plan_tier: Some(CompactString::const_new("max")),
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 8,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        quota_override: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
+            max_concurrency,
+            max_sessions,
+            max_primary_sessions: max_primary,
+            max_subagents_per_session: max_subagents,
+            max_rpm: None,
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+    }
+}
+
 #[tokio::test]
 async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies() {
     use scheduler_proto::IntraTierStrategy;
@@ -1210,4 +1215,414 @@ async fn codex_stateless_requests_honor_balanced_fill_and_cache_first_strategies
     assert_eq!(cf_counts.get("vm-a").copied(), Some(2));
     assert_eq!(cf_counts.get("vm-b").copied(), Some(2));
     assert_eq!(cf_counts.get("vm-c").copied(), Some(2));
+}
+
+#[tokio::test]
+async fn kernel_local_cooldown_parks_the_slot_for_every_model_until_it_expires() {
+    let clock = Arc::new(crate::ManualClock::new(10_000));
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn crate::Clock>,
+    );
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let ids = [("claude_vm:vm-a", "vm-a", 5), ("claude_vm:vm-b", "vm-b", 1)];
+    let nodes = ids
+        .iter()
+        .map(|&(key, id, tier)| BackendNodeConfig {
+            weight_tier: tier,
+            ..seat_test_node(key, id, 8, 100, None, None)
+        })
+        .collect();
+    let members = ids
+        .iter()
+        .map(|&(key, id, _)| PoolMemberConfig {
+            node_key: NodeKey::from(key),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        })
+        .collect();
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes,
+            pools: vec![PoolConfig {
+                id: PoolId::from("pool-gate"),
+                members,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let req = |id: &str, model: &str| {
+        let mut r = minimal_acquire_req("pool-gate", model);
+        r.request_id = CompactString::from(id);
+        r.session_id = CompactString::from(id);
+        r.is_fable_model = model.contains("fable");
+        r
+    };
+    let fail = |lease_id, retry_after_sec, signature: &str| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(429),
+            error_class: Some(scheduler_proto::ErrorClass::RateLimit429),
+            error_signature: Some(signature.to_owned()),
+            retry_after_sec: Some(retry_after_sec),
+            ..Default::default()
+        });
+    };
+    let succeed = |lease_id| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let view = |key: &str| {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == key)
+            .expect("node present")
+    };
+    let control_plane_park = |key: &str, until_ms: u64, reason: Option<&'static str>| {
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: NodeKey::from(key),
+                    temp_unschedulable_until_ms: Some(Some(until_ms)),
+                    temp_unschedulable_reason: Some(reason.map(CompactString::const_new)),
+                    ..Default::default()
+                }],
+            },
+        );
+    };
+
+    // A session already pinned to vm-a that never meets the cooldown itself.
+    let pinned = engine.acquire(req("r0", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(pinned.selected_node.node_id, "vm-a");
+    succeed(pinned.lease_id);
+
+    let first = engine.acquire(req("r1", "claude-fable-5-2")).await.unwrap();
+    let second = engine.acquire(req("r2", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(first.selected_node.node_id, "vm-a");
+    assert_eq!(second.selected_node.node_id, "vm-a");
+
+    fail(second.lease_id, 120, "kernel_local_rate_limit");
+    let parked = view("claude_vm:vm-a");
+    assert!(parked.restricted);
+    assert_eq!(parked.restriction_until_ms, Some(130_000));
+    assert_eq!(parked.active_model_cooldowns, 0);
+    assert_eq!(parked.node_cooldown_until_ms, 0);
+    assert_eq!(parked.sink_seq, 0);
+    assert_eq!(parked.consecutive_failures, 0);
+
+    // Later turns of sessions pinned to the parked slot move at once, without queueing.
+    for session in ["r0", "r2"] {
+        let mut next = req(session, "claude-opus-5-5");
+        next.request_id = CompactString::from(format!("{session}-next"));
+        let moved = engine.acquire(next).await.unwrap();
+        assert_eq!(moved.selected_node.node_id, "vm-b", "{session}");
+        succeed(moved.lease_id);
+    }
+
+    // A real Fable 429 on the parked slot leaves a model cooldown, which would otherwise make
+    // the slot eligible for a probe.
+    fail(first.lease_id, 200, "rate_limit_error");
+
+    let other = engine.acquire(req("r3", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(other.selected_node.node_id, "vm-b");
+    fail(other.lease_id, 30, "kernel_local_rate_limit");
+
+    for (id, model, wait_sec) in [
+        ("r4", "claude-fable-5-2", 30),
+        ("r5", "claude-opus-5-5", 29),
+    ] {
+        match engine.acquire(req(id, model)).await {
+            Err(ScheduleError::PoolExhausted {
+                retry_after_sec, ..
+            }) => assert_eq!(retry_after_sec, Some(wait_sec)),
+            other => panic!("{model}: no slot may be probed while parked, got {other:?}"),
+        }
+        clock.advance_ms(1_500);
+    }
+
+    control_plane_park("claude_vm:vm-b", 0, None);
+    assert!(engine.acquire(req("r6", "claude-opus-5-5")).await.is_err());
+
+    clock.advance_ms(27_100);
+    let back = engine.acquire(req("r7", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(back.selected_node.node_id, "vm-b");
+    succeed(back.lease_id);
+
+    // The elapsed park must not shield itself from a later control-plane park.
+    control_plane_park("claude_vm:vm-b", 100_000, Some("verification_required"));
+    assert!(engine.acquire(req("r8", "claude-opus-5-5")).await.is_err());
+
+    // A slot kernel restart drops the kernel's in-memory cooldown, so unrest drops the park.
+    engine.unrest(UnrestRequest {
+        node_key: NodeKey::from("claude_vm:vm-a"),
+        model_scope: None,
+        permanent_only: false,
+        clear_ban: false,
+        credential_replaced: false,
+    });
+    let restarted = engine.acquire(req("r9", "claude-opus-5-5")).await.unwrap();
+    assert_eq!(restarted.selected_node.node_id, "vm-a");
+}
+
+#[tokio::test]
+async fn codex_single_model_turn_rate_limit_cools_only_that_model_while_real_quota_exhaustion_cools_node()
+ {
+    let clock = Arc::new(crate::ManualClock::new(1_700_000_000_000));
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::clone(&clock) as Arc<dyn crate::Clock>,
+    );
+    let make_codex = |id: &str, tier: u16| BackendNodeConfig {
+        node_key: NodeKey::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: Some(CompactString::const_new("openai.responses")),
+        weight_tier: tier,
+        plan_tier: Some(CompactString::const_new("pro_lite")),
+        ..seat_test_node(&format!("codex_vm:{id}"), id, 15, 0, None, None)
+    };
+    let members = [("vm-04", 1), ("vm-06", 2)]
+        .into_iter()
+        .map(|(id, order)| PoolMemberConfig {
+            node_key: NodeKey::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: order,
+        })
+        .collect();
+    let mut snap = ConfigSnapshot {
+        config_version: 1,
+        nodes: vec![make_codex("vm-04", 10), make_codex("vm-06", 5)],
+        pools: vec![PoolConfig {
+            id: PoolId::from("__virtual_codex__"),
+            provider_scope: ProviderScope::Openai,
+            members,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    snap.credential_health.codex = scheduler_proto::CredentialHealthMode::Enforce;
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-codex-single-model"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        ..Default::default()
+    });
+    // Seed both Pro Lite slots with healthy 7d usage (5%), matching PH24.
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: ["codex_vm:vm-04", "codex_vm:vm-06"]
+            .into_iter()
+            .map(|nk| NodeTelemetryUpdate {
+                node_key: NodeKey::from(nk),
+                quota_util_5h_pct: Some(10.0),
+                quota_util_7d_pct: Some(5.0),
+                quota_reset_7d_at_ms: Some(Some(
+                    engine.now_ms()
+                        + if nk.ends_with("04") {
+                            3_600_000
+                        } else {
+                            180_000_000
+                        },
+                )),
+                ..Default::default()
+            })
+            .collect(),
+    });
+
+    let req = |id: &str, model: &str| {
+        let mut r = minimal_acquire_req("__virtual_codex__", model);
+        r.request_id = CompactString::from(id);
+        r.session_id = CompactString::from(id);
+        r.model_family = ModelFamily::Openai;
+        r.protocol = CompactString::const_new("openai.responses");
+        r
+    };
+    let view = |key: &str| {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == key)
+            .expect("node present")
+    };
+
+    // 1. Single-model capacity 429 (`turn_rate_limit_exceeded` / `"Codex is at capacity"`)
+    //    on `gpt-6-astra` MUST cool only `gpt-6-astra` — never `node_cooldown:quota_exhausted`
+    //    or whole-slot restriction, even under CredentialHealthMode::Enforce.
+    let l1 = engine
+        .acquire(req("r-astra-1", "gpt-6-astra"))
+        .await
+        .unwrap();
+    assert_eq!(l1.selected_node.node_id, "vm-04");
+    engine.release(ReleaseRequest {
+        lease_id: l1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(scheduler_proto::ErrorClass::RateLimit429),
+        error_signature: Some(
+            crate::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE.to_owned(),
+        ),
+        error_message: Some(
+            r#"{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#
+                .to_owned(),
+        ),
+        quota_exhausted_confirmed: Some(false),
+        ..Default::default()
+    });
+
+    let vm04 = view("codex_vm:vm-04");
+    assert_eq!(
+        vm04.node_cooldown_until_ms, 0,
+        "single-model capacity 429 must not apply whole-node cooldown"
+    );
+    assert_eq!(vm04.node_cooldown_reason, None);
+    assert_eq!(vm04.sink_seq, 0, "must not arm whole-node 429 sink");
+    assert!(
+        !vm04.restricted,
+        "panel /live must not mark the whole slot restricted: reasons={:?}",
+        vm04.restrict_reasons
+    );
+    assert!(vm04.restrict_reasons.is_empty());
+    assert_eq!(vm04.active_model_cooldowns, 1);
+    assert_eq!(vm04.model_cooldowns[0].model_scope, "gpt-6-astra");
+    assert_eq!(
+        vm04.model_cooldowns[0].reason,
+        crate::health::MODEL_CAPACITY_RATE_LIMIT_SIGNATURE
+    );
+    let drained_single = engine
+        .drain_persistence(scheduler_proto::DrainRequest::default())
+        .unwrap();
+    assert!(
+        !drained_single
+            .penalty_upserts
+            .iter()
+            .any(|p| p.model_scope == "*"),
+        "single-model capacity 429 must not persist whole-node penalty"
+    );
+
+    // 2. Another `gpt-6-astra` request skips cooled `vm-04` and dispatches to `vm-06`,
+    //    while healthy `gpt-6.3-astra` STILL dispatches immediately to higher-tier `vm-04`!
+    let l_astra_2 = engine
+        .acquire(req("r-astra-2", "gpt-6-astra"))
+        .await
+        .unwrap();
+    assert_eq!(l_astra_2.selected_node.node_id, "vm-06");
+    let l_63 = engine
+        .acquire(req("r-63-1", "gpt-6.3-astra"))
+        .await
+        .unwrap();
+    assert_eq!(
+        l_63.selected_node.node_id, "vm-04",
+        "healthy model gpt-6.3-astra must remain schedulable on vm-04"
+    );
+    engine.release(ReleaseRequest {
+        lease_id: l_63.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    engine.release(ReleaseRequest {
+        lease_id: l_astra_2.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // 3. After the short model cooldown elapses, `gpt-6-astra` automatically resumes on `vm-04`.
+    clock.advance_ms(16_000);
+    let l_astra_back = engine
+        .acquire(req("r-astra-3", "gpt-6-astra"))
+        .await
+        .unwrap();
+    assert_eq!(l_astra_back.selected_node.node_id, "vm-04");
+    engine.release(ReleaseRequest {
+        lease_id: l_astra_back.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // 4. Control: genuine whole-account quota exhaustion (`usage_limit_reached`) on `vm-04`
+    //    MUST still trigger whole-node `node_cooldown:quota_exhausted` and block every model
+    //    on `vm-04` (routing both `gpt-6-astra` and `gpt-6.3-astra` to `vm-06`).
+    let l_quota = engine
+        .acquire(req("r-quota-1", "gpt-6-astra"))
+        .await
+        .unwrap();
+    assert_eq!(l_quota.selected_node.node_id, "vm-04");
+    engine.release(ReleaseRequest {
+        lease_id: l_quota.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(scheduler_proto::ErrorClass::QuotaExhausted),
+        error_signature: Some("quota_exhausted".to_owned()),
+        error_message: Some("The usage limit has been reached".to_owned()),
+        retry_after_sec: Some(3600),
+        quota_exhausted_confirmed: Some(true),
+        ..Default::default()
+    });
+
+    let vm04_exhausted = view("codex_vm:vm-04");
+    assert!(
+        vm04_exhausted.node_cooldown_until_ms > clock.current_ms(),
+        "real whole-account quota exhaustion must apply whole-node cooldown"
+    );
+    assert_eq!(
+        vm04_exhausted.node_cooldown_reason.as_deref(),
+        Some("quota_exhausted")
+    );
+    assert!(vm04_exhausted.restricted);
+    assert!(
+        vm04_exhausted
+            .restrict_reasons
+            .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+    );
+    let drained_quota = engine
+        .drain_persistence(scheduler_proto::DrainRequest::default())
+        .unwrap();
+    assert!(drained_quota.penalty_upserts.iter().any(|p| {
+        p.node_key == "codex_vm:vm-04" && p.model_scope == "*" && p.reason == "quota_exhausted"
+    }));
+
+    for (id, model) in [
+        ("r-after-q-1", "gpt-6-astra"),
+        ("r-after-q-2", "gpt-6.3-astra"),
+    ] {
+        let acq = engine.acquire(req(id, model)).await.unwrap();
+        assert_eq!(
+            acq.selected_node.node_id, "vm-06",
+            "whole-account quota exhaustion on vm-04 must block {model} and route to vm-06"
+        );
+        engine.release(ReleaseRequest {
+            lease_id: acq.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    }
 }

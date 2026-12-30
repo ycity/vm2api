@@ -399,16 +399,18 @@ pub fn official_side_query(headers: &NodeHeaders, body: &Value) -> &'static str 
         return "";
     }
     if official_rest
-        && (first.starts_with(WEB_FETCH_PREFIX) || first.starts_with(WEB_FETCH_UNTRUSTED_PREFIX))
+        && (first.starts_with(WEB_FETCH_PREFIX)
+            || first.starts_with(WEB_FETCH_UNTRUSTED_PREFIX)
+            || WEB_FETCH_CHUNK_PREFIX.is_match(first))
     {
         return "web_fetch";
     }
     if texts.len() != 3 {
         return "";
     }
-    if first.starts_with("<session>")
-        && persona(texts[1])
+    if persona(texts[1])
         && trimmed_starts_with(texts[2], &["You are naming a coding session"])
+        && (first.starts_with("<session>") || SDK_TITLE_WITH_TOOL_SUMMARY.is_match(first))
     {
         return "session_title";
     }
@@ -621,6 +623,111 @@ mod stage3_admission_tests {
 
     fn mk_headers(pairs: &[(&str, &str)]) -> NodeHeaders {
         NodeHeaders::from_raw_pairs(pairs.iter().map(|&(k, v)| (k, v.as_bytes())))
+    }
+
+    #[test]
+    fn web_fetch_chunks_require_an_exact_prefix_for_admission() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../test/fixtures/official-cc-compatibility.json"
+        ))
+        .unwrap();
+        let session = "11111111-2222-4333-8444-555555555555";
+        let headers = mk_headers(&[
+            (
+                "user-agent",
+                "claude-cli/2.1.358 (external, cli, agent-sdk/0.3.346)",
+            ),
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-package-version", "0.128.0"),
+            ("x-claude-code-session-id", session),
+        ]);
+        let routing =
+            AdmissionRouting::from_routing(&json!({"compatibility":{"claude_code_only":true}}));
+        let device = "a".repeat(64);
+        for case in fixture["webFetchPrefixes"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let valid = case["valid"].as_bool().unwrap();
+            let body = json!({
+                "model": "claude-haiku-5-5",
+                "metadata": {"user_id": format!("user_{device}_account__session_{session}")},
+                "system": [
+                    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.358.abc; cc_entrypoint=cli;"},
+                    {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}
+                ],
+                "tools": [],
+                "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]
+            });
+            let query = official_side_query(&headers, &body);
+            assert_eq!(query, if valid { "web_fetch" } else { "" }, "{text:?}");
+            let result =
+                admit_claude_client(&headers, &body, &routing, false, || RelayVerdict::Absent);
+            assert_eq!(result.allowed, valid, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn sdk_session_title_admits_only_one_optional_tool_summary_line() {
+        use crate::gate::{MessagesAdmission, MessagesGateInput, is_anthropic_model};
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../test/fixtures/official-cc-compatibility.json"
+        ))
+        .unwrap();
+        let title = &fixture["sdkSessionTitle"];
+        let headers = title["headers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k, v.as_str().unwrap()))
+            .collect::<NodeHeaders>();
+        let routing =
+            AdmissionRouting::from_routing(&json!({"compatibility":{"claude_code_only":true}}));
+        let evaluate = |body: &Value| {
+            let input = MessagesGateInput {
+                headers: &headers,
+                body,
+                routing: &routing,
+                pool_policy: None,
+                panel_diagnostics: false,
+                anthropic_model: is_anthropic_model(body.get("model")),
+            };
+            MessagesAdmission::evaluate(&input, || RelayVerdict::Absent)
+        };
+        let mut body = title["body"].clone();
+        let text = title["body"]["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let (line, session) = text.split_once('\n').unwrap();
+        let summary = "unreadable-tools-used-before-summary";
+        let at_limit = text.replace(summary, &"x".repeat(4000));
+        for valid in [text, session, &at_limit] {
+            body["messages"][0]["content"][0]["text"] = json!(valid);
+            let result = evaluate(&body);
+            assert_eq!(result.claude_code_only_rejection(None, || false), None);
+            assert_eq!(
+                result.admission.unwrap().client,
+                Some(ClientClass::ClaudeCode)
+            );
+        }
+        for invalid in [
+            format!("{line}\n{text}"),
+            format!("<tools-used-before-summary>Read\n{session}"),
+            format!("{line}\nOther instructions\n{session}"),
+            text.replace(summary, "Read<tool>"),
+            text.replace(summary, "Read\nEdit"),
+            text.replace(summary, &"x".repeat(4001)),
+            "Ordinary user message".to_owned(),
+        ] {
+            body["messages"][0]["content"][0]["text"] = json!(invalid);
+            let rejection = evaluate(&body)
+                .claude_code_only_rejection(None, || false)
+                .unwrap_or_else(|| panic!("unexpected title admission: {invalid:?}"));
+            assert_eq!(rejection.error.status, 403);
+            assert_eq!(rejection.error_code(), "claude_code_only");
+        }
     }
 
     #[test]

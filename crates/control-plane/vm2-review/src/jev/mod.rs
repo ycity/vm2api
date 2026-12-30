@@ -9,13 +9,12 @@ pub mod cache;
 pub mod client;
 pub mod config;
 pub mod errors;
-pub mod hajimi;
+pub mod fallback;
 pub mod health;
 pub mod http;
 pub mod scope;
 pub mod strike;
 pub mod usage;
-pub mod usage_pg;
 pub mod verdict;
 
 use vm2_jscompat::string::{JsString, w};

@@ -127,6 +127,20 @@ export type AuthScheme = 'x_api_key' | 'authorization_bearer'
  */
 export type OauthFlavor = 'cai' | 'claude_code' | 'setup_token'
 
+/** SIWC 账号的非敏感信息，后端不返回任何 token。 */
+export type VmSiwc = {
+  client_id?: string
+  subject?: string
+  email?: string | null
+  scopes?: string[]
+  /** access token 到期时间（毫秒），约 1 小时，不代表授权失效。 */
+  expires_at?: number | null
+  refreshed_at?: string | null
+  earliest_refresh_at?: number | null
+  /** `reauth_required`：授权已失效；`unavailable`：上次没刷新成，凭证还在。 */
+  refresh_error?: 'reauth_required' | 'unavailable' | null
+}
+
 /** 代理出口节点的地理位置。`checked_at` 有值而 `ip` 为空即检测失败，见 `error`。 */
 export type ProxyGeo = {
   ip?: string | null
@@ -168,6 +182,8 @@ export type VmProxySnap = {
   blocked_reason?: 'ipv6_disabled' | null
   address_family?: 4 | 6 | null
   latency_ms?: number
+  /** `latency_ms` 是谁测的：机器所在节点，还是控制面。 */
+  latency_scope?: 'node' | 'control' | null
   last_error?: string
   last_probe_at?: string
   /** 是否配了账密。账密本身永不出现在列表响应里，见 api-contract.md。 */
@@ -225,6 +241,14 @@ export type OpenAiDegradationState = {
   restricted?: boolean
   restricted_at?: string | null
   restricted_reason?: string | null
+  /** 下一轮定时检测是否会探测该槽位（normal 槽位仅手动测试）。 */
+  scheduled_eligible?: boolean
+  next_scheduled_probe_at?: string | null
+  /** 连续降智信号达到该次数后判为降级，按配置限制调度。 */
+  degraded_threshold?: number
+  /** 受限期间生图专属密钥仍可调用该槽位。 */
+  image_key_available?: boolean
+  manual_hold?: boolean | null
 }
 
 export type CragLicenseStatus = {
@@ -256,6 +280,9 @@ export type CragLicenseResponse = {
   license: CragLicenseStatus
   machine_code: string
   payload_key_id?: string
+  /** The host grant is not confirmed inside this KVM guest yet (retried every 15 s). Says
+   * nothing about the host-side license above. */
+  guest_sync?: { state: 'unverified' | 'failed' | 'blocked'; code: string }
 }
 
 export type VmTelemetryState = {
@@ -356,7 +383,7 @@ export type VmCircuit = {
 /** 槽位执行形态。Codex 宿主机首选 `host`，旧槽缺省按 `docker` 展示。 */
 export type RuntimeType = 'host' | 'docker' | 'kvm'
 
-/** 统一物理机特征档案地理信息（复用 `unified-identity.mjs` 脱敏结构）。 */
+/** 统一物理机特征档案地理信息（后端脱敏结构，见 `vm2-slot/src/identity/unified.rs`）。 */
 export type VmComputerGeo = {
   country?: string | null
   iso3166?: string | null
@@ -489,6 +516,8 @@ export type VmPhysicalFeatures = {
 
 /** 单台 VM 上一个被 client session 占住的槽位。 */
 export type SeatOccupant = {
+  is_primary?: boolean
+  parent_session_id?: string | null
   index: number
   session_id: string
   state: 'active' | 'held' | 'idle' | string
@@ -613,6 +642,8 @@ export type CredentialLifecycleOverviewSummary = {
 }
 
 export type CredentialLifecycleSummary = {
+  /** 部分累计从本凭证加载后保留的请求日志补算，历史清理部分可能未计入。 */
+  usage_source?: 'retained_logs'
   lifecycle_id: string
   credential_key: string
   provider: string
@@ -710,6 +741,8 @@ export type CredentialLifecycleAggregate = {
 
 export type Vm = {
   id: string
+  /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
+  plan_hidden?: boolean
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
@@ -727,11 +760,13 @@ export type Vm = {
   origin?: string | null
   email?: string
   status?: string
+  /** 用 ChatGPT 登录（SIWC）上号的账号。有它的槽不参与调度，`has_token` 恒为 false。 */
+  siwc?: VmSiwc | null
   has_token?: boolean
   has_refresh?: boolean
   cred_status?: string | { text?: string; key?: string; tone?: string }
   /**
-   * 凭证类型的权威字段（`oauth` / `setup-token` / `official-setup-token` / `apikey`）。
+   * 凭证类型的权威字段（`oauth` / `setup-token` / `official-setup-token` / `apikey` / `siwc`）。
    * gateway 的三个 Vm 序列化函数只产出这一个。
    */
   credential_mode?: string
@@ -741,7 +776,7 @@ export type Vm = {
   auth_scheme?: string
   availability?: {
     /**
-     * 后端 `availability.mjs` 实际产出 8 种：
+     * 后端 `handlers/slots/availability.rs` 实际产出 8 种：
      * `none` / `bad` / `off` / `quota` / `cool` / `drain` / `rest` / `ok`。
      * `rest`：`policy.active_hours` 工作时段外，休息中不接单。
      * `drain`：5h/7d 进入闸线前 `critical_band` 到闸线 + `gate_overshoot` 之间，
@@ -877,7 +912,7 @@ export type Vm = {
   rate_limit_tier?: string | null
   /** Whether official usage lists a Fable window; not a subscription identifier. */
   usage_has_fable?: boolean | null
-  /** 开了 pool.fable_requires_max 且本槽不是 Max：Fable 不会派到这里。 */
+  /** 套餐限制生效时，只有 Max 和 Team Premium 可以调度 Fable。 */
   fable_requires_max?: boolean
   /** 上游回「Usage credits are required」后 Fable 暂停调度到此槽，`until` 前有效。 */
   fable_credits_required?: {
@@ -925,6 +960,10 @@ export type Vm = {
   /** true = 本槽钉住 RPM；false = 跟随本平台全局默认。 */
   rpm_override?: boolean
   max_sessions_override?: boolean
+  ws_warm_target?: number
+  ws_warm_target_override?: boolean
+  ws_warm_effective?: number
+  ws_warm_reasons?: string[]
   /** Claude CLI native 会话占位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
@@ -942,7 +981,10 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
-  openai_quota_inherited?: Pick<VmQuotaView, 'limit_5h' | 'limit_7d'>
+  openai_quota_inherited?: Pick<
+    VmQuotaView,
+    'limit_5h' | 'limit_7d' | 'daily_image_limit'
+  >
   /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
   daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
@@ -974,7 +1016,7 @@ export type Vm = {
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
-  schedule_level_mode?: 'auto' | 'manual'
+  schedule_level_mode?: 'auto' | 'manual' | 'fixed'
   /** 所属统一分组池列表（前端聚合或后端附带）。 */
   pools?: PoolBriefRef[]
   /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
@@ -1004,6 +1046,8 @@ export type Vm = {
   total_cost?: number
   /** 累计 token（含缓存），与 total_cost 同源。 */
   total_tokens?: number
+  /** 当前槽位是否刚切换到新的账号或租户，切换后只展示当前生命周期。 */
+  billing_restarted?: boolean
   lifetime_usage?: { cost: number; tokens: number; requests?: number } | null
   credential_lifecycle?: CredentialLifecycleSummary | null
   credential_aggregate?: CredentialLifecycleAggregate | null
@@ -1044,7 +1088,7 @@ export type Vm = {
   fable_cooldown_until?: number
   fable_cooldown_reason?: string
   fable_inflight?: number
-  /** 每账号 Fable 并发上限，取自 `routing.concurrency.fable_max_per_account`（VM 级回落值）。 */
+  /** 兼容旧面板的字段。Fable 与其他模型共用账号并发。 */
   fable_max?: number
   schedule_disabled_reason?: string
   container?: string
@@ -1070,12 +1114,21 @@ export type Vm = {
     last_fatal_at: string | null
   } | null
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
+  online_sessions?: number
+  held_sessions?: number
+  /** 调度器现在执行的同时请求数上限；内核放不下时低于 `max_concurrency`。 */
+  effective_max_concurrency?: number
+  /** 老会话回原账号时可超出上限的个数：配置值、现在实际可用、少于配置时的原因。 */
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?:
+    'kernel_capacity' | 'kernel_not_reloaded' | 'kernel_pressure' | null
   seats_used?: number | null
-  /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
+  /** 会话占位上限（VM 覆盖 → 套餐默认值）。 */
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
+  /** 只能等这台 VM 的请求数；别的 VM 也能接的只计入全局排队。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -1099,7 +1152,7 @@ export type Vm = {
   [key: string]: unknown
 }
 
-/** 全局排队：还没落到任何 VM 的请求数与上限 `routing.pool.queue_max`。 */
+/** 全局排队：各账号池排队请求数之和，与各池排队上限里最大的一个。 */
 export type PoolQueueSummary = {
   global_queue_depth: number
   claude_queue_depth?: number
@@ -1114,10 +1167,32 @@ export type VmsListResponse = {
   proxy_pool?: Record<string, unknown>
   pool_queue?: PoolQueueSummary
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
+  /** 受限视图：当前账号自己 Key 的消耗（今日按北京时间，7 天滚动）。 */
+  viewer_usage?: ViewerUsage | null
+}
+
+export type ViewerUsage = {
+  keys: number
+  today_cost: number
+  today_requests: number
+  today_tokens: number
+  week_cost: number
+  week_requests: number
+  week_success: number
+  week_errors: number
 }
 
 /** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
-export type PoolSeatLive = {
+export type PoolSeatLive = Pick<
+  Vm,
+  | 'effective_max_concurrency'
+  | 'sticky_overflow'
+  | 'sticky_overflow_usable'
+  | 'sticky_overflow_limit'
+> & {
+  restriction_until_ms?: number
+  online_sessions?: number
+  held_sessions?: number
   seats_used: number
   seats_max: number
   queue_depth: number
@@ -1135,6 +1210,7 @@ export type PoolSeatLive = {
   active_sessions?: number
   /** Rust 调度器当前生效权重等级（1–10，自动模式实时投影）。 */
   weight_tier?: number
+  openai_degraded?: boolean
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
 }
@@ -1213,7 +1289,7 @@ export type VmUsageStats = {
   endpoints: VmUsageStatsRank[]
 }
 
-/** `billing.window_5h` / `window_7d`：本窗口官方价汇总。 */
+/** `billing.window_5h` / `window_7d`：本窗口实扣汇总。 */
 export type VmBillingPeriod = {
   requests: number
   input_tokens: number
@@ -1309,34 +1385,6 @@ export type VmSeedSettings = {
   [key: string]: unknown
 }
 
-/**
- * `GET /api/panel/vms/:id/oauth/setup-token-session`
- *
- * 永远 200，用 `active` 区分有无会话 —— **没有 404 分支**，
- * 连 vm 是否存在都不校验。`active: false` 不是错误，只是「当前没有进行中的会话」。
- */
-export type SetupTokenSession = {
-  active?: boolean
-  vm_id?: string
-  session_id?: string
-  auth_url?: string
-  /** 毫秒 epoch，TTL 30 分钟。同一响应里没有秒级字段，不要 `* 1000`。 */
-  expires_at?: number
-  /**
-   * 恒为 `'claude_setup_token'`。
-   * ⚠️ **不可原样回传给 `generate-auth-url`** —— 那边的 `normalizeOauthFlavor`
-   * 不认这个值，会静默降级成 CAI PKCE 流程且不报错。回传要用 `'setup_token'`。
-   */
-  flavor?: string
-  source?: string
-  /** `code_fed` / `token_ready` / `error` + PTY 侧的中间态，后端不做枚举校验。 */
-  status?: string
-  /** 非 null 但 `active` 仍为 true 是合法状态：会话活着但上次喂码失败，可重试。 */
-  error?: string | null
-  /** 硬编码字面量 `true`，不携带信息 —— 不要拿它做分支判断。 */
-  retryable?: boolean
-}
-
 export type OfficialCcStatus = {
   status?: string
   step?: string
@@ -1365,12 +1413,6 @@ export type OfficialCcStatus = {
 export type DailySessionTierKey =
   'default' | 'pro' | 'max_5x' | 'max_20x' | 'team' | 'enterprise'
 
-export type DailySessionGateConfig = {
-  enabled: boolean
-  reset_timezone: string
-  tier_limits: Record<DailySessionTierKey, number>
-}
-
 export type VmDailySessionsView = {
   enabled: boolean
   active: boolean
@@ -1385,6 +1427,14 @@ export type VmDailySessionsView = {
   reset_at_ms: number
   tier_key: DailySessionTierKey
   source: 'override' | 'tier' | 'disabled' | 'unsupported'
+  /** Rolling 60-minute gate (Claude only; absent on older servers). */
+  hourly_active?: boolean
+  hourly_used?: number
+  hourly_limit?: number
+  hourly_remaining?: number | null
+  hourly_blocked?: boolean
+  /** When the oldest session in the window ages out; set only while blocked. */
+  hourly_release_at_ms?: number | null
 }
 
 export type VmQuotaView = {
@@ -1395,14 +1445,18 @@ export type VmQuotaView = {
   weekly_split: boolean
   /** 每日新建主会话上限；0 = 不限。 */
   daily_session_limit?: number
+  /** OpenAI 槽每日最多生成图片张数；0 = 不限。 */
+  daily_image_limit?: number
 }
 
 export type VmQuotaOverride = Omit<
   Partial<VmQuotaView>,
-  'daily_session_limit'
+  'daily_session_limit' | 'daily_image_limit'
 > & {
   /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
   daily_session_limit?: number | null
+  /** null / 缺省 = 跟随全局；0 = 本槽覆盖不限；正整数 = 本槽每日生图上限。 */
+  daily_image_limit?: number | null
 }
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
@@ -1417,8 +1471,9 @@ export type VmActiveHours = {
   days?: number[]
 }
 
-/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 RPM 来自分档，会话占位来自 `inference.session_slots`。 */
+/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 Claude 会话占位来自套餐默认值，RPM 来自配额分档。 */
 export type VmSchedulingInherited = {
+  ws_warm_target?: number
   max_concurrency: number
   max_rpm: number
   /** OpenAI only; 0 means unlimited. */
@@ -1432,14 +1487,13 @@ export type VmSchedulingInherited = {
 export type OpenAIQuotaPolicy = {
   new_session_ratio?: number
   daily_session_limit?: number
+  daily_image_limit?: number
   limit_5h: number
   limit_7d: number
   max_concurrency: number
   max_rpm: number
   max_sessions: number
 }
-
-export type QuotaTierKey = 'default' | 'pro' | 'max'
 
 export type QuotaTierPolicy = {
   max_concurrency?: number

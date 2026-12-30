@@ -51,8 +51,6 @@ static LEGACY_AUTO_VM_ID: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("legacy auto id")
 });
-static GEMINI_API_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^AIza[0-9A-Za-z_-]{16,128}$").expect("api key"));
 static SAFE_SYSFILE_BASENAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._-]+$").expect("sysfile name"));
 
@@ -521,7 +519,11 @@ pub fn build_gemini_package(i: &GeminiPackageInput<'_>) -> Value {
     vm.insert("family".into(), Value::from("gemini"));
     vm.insert("runtime_type".into(), Value::from(RUNTIME_HOST));
     vm.insert("auth_method".into(), Value::from(method));
-    if int_in(max_conc, 1.0, GEMINI_MAX_CONCURRENCY as f64) {
+    if env["max_sessions_override"] == true {
+        vm.insert("max_sessions".into(), env["max_sessions"].clone());
+    }
+    if env["concurrency_override"] != false && int_in(max_conc, 1.0, GEMINI_MAX_CONCURRENCY as f64)
+    {
         vm.insert("max_concurrency".into(), crate::jsv::number(max_conc));
     }
     vm.insert(
@@ -902,6 +904,13 @@ fn parse_environment(raw: Option<&Value>) -> Result<Option<Value>, PkgError> {
     Ok((!out.is_empty()).then_some(Value::Object(out)))
 }
 
+fn api_key_retired<T>() -> Result<T, PkgError> {
+    fail(
+        "gemini_api_key_retired",
+        "Gemini API Key 环境已下线，请改用 API 渠道（协议选 Gemini）",
+    )
+}
+
 /// `parseGeminiCredential(raw, expectedMethod, accountMeta)`.
 fn parse_credential(
     raw: Option<&Value>,
@@ -931,32 +940,17 @@ fn parse_credential(
         }))
     };
     let method = clean_text(method_src.as_ref(), 16).to_lowercase();
-    if method != "oauth" && method != "api_key" {
-        return fail(
-            "invalid_package",
-            "Gemini auth_method 必须是 oauth 或 api_key",
-        );
+    if method == "api_key" {
+        return api_key_retired();
+    }
+    if method != "oauth" {
+        return fail("invalid_package", "Gemini auth_method 必须是 oauth");
     }
     if !expected.is_empty() && method != expected {
         return fail(
             "credential_kind_mismatch",
             "Gemini 凭证类型与 vm.auth_method 不一致",
         );
-    }
-    if method == "api_key" {
-        let key = r
-            .get("api_key")
-            .and_then(Value::as_str)
-            .map(|s| trim(s).to_owned())
-            .unwrap_or_default();
-        if !GEMINI_API_KEY.is_match(&key) {
-            return fail("gemini_invalid_api_key", "请提供有效格式的 Gemini API Key");
-        }
-        let mut m = Map::new();
-        m.insert("platform".into(), Value::from("gemini"));
-        m.insert("auth_method".into(), Value::from("api_key"));
-        m.insert("api_key".into(), Value::from(key));
-        return Ok(Some(Value::Object(m)));
     }
     let data = plain(r.get("data"))
         .or_else(|| plain(r.get("credential")))
@@ -1066,8 +1060,11 @@ pub fn parse_gemini_package(
     .cloned()
     .unwrap_or_else(|| Value::from("oauth"));
     let method = clean_text(Some(&method_src), 16).to_lowercase();
-    if method != "oauth" && method != "api_key" {
-        return fail("invalid_package", "vm.auth_method 必须是 oauth 或 api_key");
+    if method == "api_key" {
+        return api_key_retired();
+    }
+    if method != "oauth" {
+        return fail("invalid_package", "vm.auth_method 必须是 oauth");
     }
     let mut max_conc = Value::Null;
     if let Some(v) = vm.get("max_concurrency").filter(|v| !v.is_null()) {
@@ -1152,6 +1149,15 @@ pub fn parse_gemini_package(
     v.insert("runtime_type".into(), Value::from(RUNTIME_HOST));
     v.insert("auth_method".into(), Value::from(method));
     v.insert("max_concurrency".into(), max_conc);
+    if let Some(value) = vm.get("max_sessions").filter(|v| !v.is_null()) {
+        let Some(sessions) = integer_in(Some(value), 1, 256) else {
+            return fail(
+                "gemini_invalid_sessions",
+                "vm.max_sessions 必须为 1 到 256 的整数",
+            );
+        };
+        v.insert("max_sessions".into(), Value::from(sessions));
+    }
     v.insert(
         "schedulable".into(),
         Value::Bool(vm.get("schedulable") != Some(&Value::Bool(false))),
@@ -1171,23 +1177,6 @@ pub fn parse_gemini_package(
         environment,
         credential,
     }))
-}
-
-/// `spec` as Node returns it (for golden comparisons).
-pub fn spec_json(s: &GeminiPackageSpec) -> Value {
-    let mut m = Map::new();
-    m.insert("vm".into(), s.vm.clone());
-    m.insert("account".into(), s.account.clone().unwrap_or(Value::Null));
-    m.insert("proxy".into(), s.proxy.clone().unwrap_or(Value::Null));
-    m.insert(
-        "environment".into(),
-        s.environment.clone().unwrap_or(Value::Null),
-    );
-    m.insert(
-        "credential".into(),
-        s.credential.clone().unwrap_or(Value::Null),
-    );
-    Value::Object(m)
 }
 
 /// `name.length` in UTF-16 units (the import route's 80-character check).

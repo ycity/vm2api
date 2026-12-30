@@ -1,13 +1,8 @@
 //! Side panels of the scrolling log page: `/api/panel/usage-logs/{summary,filter-options,
 //! session-suggestions,active-sessions,overview}`.
 //!
-//! Ports panel-routes.mjs:4810-4882 and, from usage-logs-view.mjs, the PostgreSQL paths Node takes in
-//! production: `SUMMARY_SELECT_COLUMNS` / `aggregateScannedSummaryRows` / `toSummary` /
-//! `_summaryPgAsync` (:1366-1431, :2024-2037, :3041-3063), `buildVmFilterOptions` (:307-337),
-//! `_filterOptionsPgAsync` / `filterOptionsAsync` (:2165-2332), `_sessionSuggestionsPgAsync`
-//! (:2334-2362), `_buildActiveSessionsSql` / `_activeSessionsPgAsync` / `mapRawActiveSessionRow` /
-//! `activeSessionsAsync` (:1315-1340, :2404-2577, :2621-2840), `formatOverviewResult` /
-//! `_overviewPgAsync` / `overviewAsync` (:1433-1461, :2887-3039).
+//! In every response here `*ActualCost` is the settled charge (`usage_logs.actual_cost`); `totalCost`
+//! of the summary is the base price before multipliers (`usage_logs.total_cost`).
 
 use super::RequestMeta;
 use super::logs::store_failed;
@@ -66,7 +61,7 @@ pub fn conversation_key_sql() -> String {
     )
 }
 
-/// `SUCCESS_PRED` (usage-log-preds.mjs:16).
+/// A finished request without a counted error code.
 pub fn success_pred() -> String {
     format!(
         "(status < 400 AND (error_code IS NULL OR error_code = '' OR error_code IN ({})))",
@@ -81,6 +76,12 @@ pub fn owner_pred_pg(owner: Option<&str>, idx: usize) -> Option<(String, String)
         return None;
     }
     let p = format!("${idx}");
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+        return Some((
+            format!("api_key_id = ANY(string_to_array({p}, ','))"),
+            ids.join(","),
+        ));
+    }
     Some((
         format!(
             "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
@@ -463,7 +464,25 @@ pub async fn filter_options_data(d: &UsageDeps, owner: Option<&str>) -> Result<V
         }
     };
     let (users, keys, vm_ids, account_ids);
-    if let Some(oid) = &owner_id {
+    if let Some(ids) = owner_id
+        .as_deref()
+        .and_then(vm2_store::usage_logs_view::owner_key_scope)
+    {
+        collect(
+            &q(recent_sql.clone(), vec![ids.join(",")]).await?,
+            &mut buckets,
+        );
+        users = Vec::new();
+        keys = Vec::new();
+        vm_ids = buckets.get("vm_id").cloned().unwrap_or_default();
+        let accounts = ["final_account_id", "account_id"]
+            .into_iter()
+            .filter_map(|name| buckets.get(name))
+            .flatten()
+            .map(|id| json!(id))
+            .collect::<Vec<_>>();
+        account_ids = uniq_ids(accounts.iter().map(Some));
+    } else if let Some(oid) = &owner_id {
         let (u, k, g, v, r) = tokio::join!(
             q("SELECT id, username, email FROM users WHERE id = $1".into(), vec![oid.clone()]),
             q(
@@ -750,6 +769,9 @@ async fn session_suggestions(
 
 /// `loadOwnerKeyIdsAsync(db, owner)` (errors → empty).
 pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
+    if let Some(ids) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        return ids;
+    }
     let Ok(c) = d.store.db().heavy().await else {
         return Vec::new();
     };
@@ -768,9 +790,16 @@ pub async fn owner_key_ids(d: &UsageDeps, owner: &str) -> Vec<String> {
     }
 }
 
-fn active_sessions_sql(owner: bool, keys: bool) -> String {
-    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
-    let (scoped, limit_ph) = if owner {
+fn active_sessions_sql(owner: bool, keys: bool, key_scope: bool) -> String {
+    let cols = "id, session_id, scheduler_session_id, outbound_session_id, created_at, has_tools, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, actual_cost, user_id, api_key_id, vm_id, model, status, duration_ms, final_account_id, account_id";
+    let (scoped, limit_ph) = if key_scope {
+        (
+            format!(
+                "SELECT {cols} FROM usage_logs WHERE api_key_id = ANY($2::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL"
+            ),
+            "$3",
+        )
+    } else if owner {
         let mut branches = vec![
             format!(
                 "SELECT {cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL"
@@ -794,7 +823,9 @@ fn active_sessions_sql(owner: bool, keys: bool) -> String {
             "$2",
         )
     };
-    let owner_sql = if owner {
+    let owner_sql = if key_scope {
+        " AND p.api_key_id = ANY($2::text[])".to_owned()
+    } else if owner {
         format!(
             " AND (p.user_id = $2 OR p.vm_owner_user_id = $2{})",
             if keys {
@@ -837,7 +868,7 @@ fn active_sessions_sql(owner: bool, keys: bool) -> String {
                MIN(created_at) AS first_at,
                COUNT(*) AS requests,
                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)) AS tokens,
-               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS cost,
                SUM(COALESCE(has_tools, 0)) AS tool_requests,
                MAX(CASE WHEN {cs} IS NULL
                          AND scheduler_session_id NOT LIKE '%:bg:%'
@@ -918,7 +949,7 @@ fn map_active_session(r: &Value, names: &Names) -> Value {
         "lastStatus": nullable_num(r.get("status")),
         "lastDurationMs": nullable_num(r.get("duration_ms")),
         "totalTokens": number_value(num(r.get("tokens"))),
-        "totalCost": number_value(num(r.get("cost"))),
+        "totalActualCost": number_value(num(r.get("cost"))),
     })
 }
 
@@ -939,9 +970,14 @@ pub async fn active_sessions_base(
         Some(o) => owner_key_ids(d, o).await,
         None => Vec::new(),
     };
-    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty());
+    let key_scope = owner_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(vm2_store::usage_logs_view::KEY_SCOPE_PREFIX));
+    let sql = active_sessions_sql(owner_id.is_some(), !keys.is_empty(), key_scope);
     let mut params: Params = vec![Box::new(since)];
-    if let Some(o) = &owner_id {
+    if key_scope {
+        params.push(Box::new(keys));
+    } else if let Some(o) = &owner_id {
         params.push(Box::new(o.clone()));
         if !keys.is_empty() {
             params.push(Box::new(keys));
@@ -1020,7 +1056,7 @@ async fn active_sessions(
 
 // ------------------------------------------------------------------------------ overview
 
-/// `formatOverviewResult(today, yesterday, activeSessions, rpm)`.
+/// Overview payload; `yesterday*` covers yesterday up to the same time of day.
 fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value) -> Value {
     let t = |k: &str| num(today.get(k));
     let avg = |v: Option<&Value>| match v {
@@ -1036,7 +1072,6 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "activeSessions": number_value(num(Some(active))),
         "rpm": number_value(num(Some(rpm))),
         "todayRequests": number_value(t("requests")),
-        "todayCost": number_value(t("cost")),
         "todayActualCost": number_value(t("actual_cost")),
         "todayErrors": number_value(t("errors")),
         "todayTokens": number_value(input + output + cache_read + cache_creation),
@@ -1050,12 +1085,12 @@ fn format_overview(today: &Value, yesterday: &Value, active: &Value, rpm: &Value
         "todayAvgDurationMs": avg(today.get("avg_duration_ms")),
         "todayAvgTtftMs": avg(today.get("avg_ttft_ms")),
         "yesterdayRequests": number_value(num(yesterday.get("requests"))),
-        "yesterdayCost": number_value(num(yesterday.get("cost"))),
+        "yesterdayActualCost": number_value(num(yesterday.get("actual_cost"))),
         "yesterdayAvgDurationMs": avg(yesterday.get("avg_duration_ms")),
     })
 }
 
-/// `_overviewPgAsync(pool, { tz, owner_user_id, now })`.
+/// `data` of `GET /api/panel/usage-logs/overview`, read from `usage_logs` only.
 pub async fn overview_data(
     d: &UsageDeps,
     zone: &str,
@@ -1086,7 +1121,6 @@ pub async fn overview_data(
         "
       SELECT COUNT(*) FILTER (WHERE created_at >= $3) AS requests,
              COUNT(*) FILTER (WHERE created_at >= $3 AND {ep}) AS errors,
-             COALESCE(SUM(total_cost) FILTER (WHERE created_at >= $3), 0) AS cost,
              COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $3), 0) AS actual_cost,
              COALESCE(SUM(input_tokens) FILTER (WHERE created_at >= $3), 0) AS input_tokens,
              COALESCE(SUM(output_tokens) FILTER (WHERE created_at >= $3), 0) AS output_tokens,
@@ -1125,7 +1159,7 @@ pub async fn overview_data(
                 format!(
                     "
         SELECT COUNT(*) AS requests,
-               COALESCE(SUM(total_cost), 0) AS cost,
+               COALESCE(SUM(actual_cost), 0) AS actual_cost,
                AVG(duration_ms) AS avg_duration_ms
         FROM usage_logs WHERE {}
         ",
@@ -1135,7 +1169,7 @@ pub async fn overview_data(
             )
             .await
         } else {
-            Ok(json!({ "requests": 0, "cost": 0, "avg_duration_ms": null }))
+            Ok(json!({ "requests": 0, "actual_cost": 0, "avg_duration_ms": null }))
         }
     };
     let (recent, yesterday) = tokio::join!(run(recent_sql, rp), yesterday);
@@ -1170,19 +1204,12 @@ async fn overview(
         let (zone, owner) = (zone2.clone(), owner2.clone());
         async move { overview_data(&d, &zone, owner.as_deref(), now).await }
     });
-    let (base, inflight) = tokio::join!(
-        d.cache
-            .swr("overview", &params, load, 5_000, 15_000, bypass),
-        crate::live_logs::inflight_count(&d, owner.as_deref(), now)
-    );
-    let base = match base {
-        Ok(e) => e.value,
-        Err(e) => return cache_failed(&e),
-    };
-    let mut data = (*base).clone();
-    if let Some(o) = data.as_object_mut() {
-        o.insert("inflightCount".into(), json!(inflight));
-        o.insert("inflight_count".into(), json!(inflight));
+    match d
+        .cache
+        .swr("overview", &params, load, 5_000, 15_000, bypass)
+        .await
+    {
+        Ok(e) => send_cached_json(&meta, StatusCode::OK, &ok((*e.value).clone()), None, None),
+        Err(e) => cache_failed(&e),
     }
-    send_cached_json(&meta, StatusCode::OK, &ok(data), None, None)
 }

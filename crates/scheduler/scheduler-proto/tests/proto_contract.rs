@@ -9,10 +9,10 @@ fn pool_config_defaults_match_locked_v4_decisions() {
     assert!(!p.exclusive_members, "D1 default must be false");
     assert_eq!(
         p.session_overflow_policy,
-        SessionOverflowPolicy::SpillImmediately,
-        "D2 default must be spill_immediately"
+        SessionOverflowPolicy::WaitThenSpill,
+        "safe default must be wait_then_spill"
     );
-    assert_eq!(p.session_busy_wait_ms, 0, "D2 default must be 0ms");
+    assert_eq!(p.session_busy_wait_ms, 5_000, "safe default must be 5000ms");
     assert_eq!(p.machine_ttl_seconds, 604_800, "default 1 week TTL");
     assert_eq!(p.session_ttl_seconds, 86_400, "default 24h TTL");
     assert_eq!(p.session_queue_max, 16);
@@ -226,6 +226,7 @@ fn acquire_response_has_no_fallback_candidates_field() {
         lease_id: CompactString::const_new("ls_1"),
         lease_ttl_ms: 120_000,
         selected_node: SelectedNodeInfo {
+            gemini_binding: None,
             codex_grant: Default::default(),
             node_key: CompactString::const_new("claude_vm:vm-01"),
             node_type: NodeType::ClaudeVm,
@@ -336,6 +337,7 @@ fn switch_heartbeat_commit_release_roundtrip() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("550e8400-e29b-41d4-a716-446655440000"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -524,6 +526,7 @@ fn resolved_prompt_policy_omits_none_fields() {
         text: None,
         client_system_policy: None,
         prompt_mask_mode: PromptMaskMode::Inherit,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
         source: PromptPolicySource::Pool,
     };
     let val = serde_json::to_value(&pol).unwrap();
@@ -820,6 +823,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         (RestrictReason::KernelBusy, r#""kernel_busy""#),
         (RestrictReason::RateLimited429, r#""rate_limited_429""#),
         (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
+        (RestrictReason::Quota7dExhausted, r#""quota_7d_exhausted""#),
         (
             RestrictReason::NewSessionsBlocked,
             r#""new_sessions_blocked""#,
@@ -918,6 +922,9 @@ fn three_pool_two_state_and_strategy_contract_serde() {
     assert_eq!(omitted.quota_override, None);
     assert_eq!(omitted.active_hours_window, None);
     assert_eq!(omitted.model_allowlist, None);
+    // A sender that predates the OAuth-rotation fields must still parse.
+    assert_eq!(omitted.credential_rotated_at_ms, None);
+    assert_eq!(omitted.attempt_started_at_ms, None);
     let omitted_val = serde_json::to_value(&omitted).unwrap();
     for k in [
         "quota_reset_5h_at_ms",
@@ -1023,7 +1030,7 @@ fn three_pool_two_state_and_strategy_contract_serde() {
 }
 
 #[test]
-fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
+fn telemetry_source_defaults_to_full_and_accepts_plane_names() {
     let legacy: TelemetryBatchRequest =
         serde_json::from_str(r#"{"nodes":[{"node_key":"claude_vm:vm1"}]}"#).unwrap();
     assert_eq!(legacy.source, TelemetrySource::Full);
@@ -1037,28 +1044,10 @@ fn telemetry_source_defaults_to_full_and_cache_invalidate_roundtrips() {
     let dp: TelemetryBatchRequest =
         serde_json::from_str(r#"{"source":"data_plane","nodes":[]}"#).unwrap();
     assert_eq!(dp.source, TelemetrySource::DataPlane);
-
-    let inv_req = CacheInvalidateRequest {
-        prefixes: vec!["apikey:".to_owned(), "entity:".to_owned()],
-        reason: Some("sqlite_restore".to_owned()),
-    };
-    let raw = serde_json::to_string(&inv_req).unwrap();
-    let parsed: CacheInvalidateRequest = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed.prefixes, vec!["apikey:", "entity:"]);
-    assert_eq!(parsed.reason.as_deref(), Some("sqlite_restore"));
-
-    let inv_resp = CacheInvalidateResponse {
-        ok: true,
-        invalidated: 2,
-    };
-    let resp_raw = serde_json::to_string(&inv_resp).unwrap();
-    let resp_parsed: CacheInvalidateResponse = serde_json::from_str(&resp_raw).unwrap();
-    assert!(resp_parsed.ok);
-    assert_eq!(resp_parsed.invalidated, 2);
 }
 
 #[test]
-fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
+fn daily_session_creation_roundtrips_through_bootstrap_and_drain() {
     let dto = DailySessionCreationDto {
         platform: CompactString::const_new("anthropic"),
         account_key: CompactString::const_new("acc-1"),
@@ -1084,16 +1073,6 @@ fn daily_session_creation_dto_and_continuing_nodes_roundtrip() {
     let dr_raw = serde_json::to_string(&dr).unwrap();
     let dr_decoded: DrainResponse = serde_json::from_str(&dr_raw).unwrap();
     assert_eq!(dr_decoded.daily_session_creations, vec![dto]);
-
-    let cont = ContinuingNodesResponse {
-        ok: true,
-        session_id: CompactString::const_new("sess-1"),
-        continuing_node_keys: vec![CompactString::const_new("claude_vm:vm1")],
-    };
-    let cont_raw = serde_json::to_string(&cont).unwrap();
-    let cont_decoded: ContinuingNodesResponse = serde_json::from_str(&cont_raw).unwrap();
-    assert!(cont_decoded.ok);
-    assert_eq!(cont_decoded.continuing_node_keys, vec!["claude_vm:vm1"]);
 }
 
 #[test]
@@ -1124,7 +1103,7 @@ fn pool_config_allowed_models_contract_roundtrip() {
 fn prompt_mask_mode_and_policy_serde_roundtrip() {
     use scheduler_proto::{
         ClientSystemPolicy, PoolConfig, PoolMemberConfig, PromptMaskMode, PromptPolicySource,
-        ResolvedPromptPolicy, SystemPromptMode,
+        ResolvedPromptPolicy, SystemPromptMode, ThinkingSignatureReplaceMode,
     };
 
     for (variant, wire) in [
@@ -1178,12 +1157,58 @@ fn prompt_mask_mode_and_policy_serde_roundtrip() {
         text: None,
         client_system_policy: Some(ClientSystemPolicy::PrependPool),
         prompt_mask_mode: PromptMaskMode::On,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
         source: PromptPolicySource::Pool,
     };
     let policy_val = serde_json::to_value(&policy).unwrap();
     assert_eq!(policy_val["prompt_mask_mode"], "on");
     let decoded_policy: ResolvedPromptPolicy = serde_json::from_value(policy_val).unwrap();
     assert_eq!(decoded_policy.prompt_mask_mode, PromptMaskMode::On);
+    assert_eq!(
+        decoded_policy.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Inherit
+    );
+
+    // ThinkingSignatureReplaceMode roundtrip on PoolConfig and ResolvedPromptPolicy.
+    for (variant, wire) in [
+        (ThinkingSignatureReplaceMode::Inherit, "inherit"),
+        (ThinkingSignatureReplaceMode::On, "on"),
+        (ThinkingSignatureReplaceMode::Off, "off"),
+    ] {
+        let encoded = serde_json::to_value(variant).unwrap();
+        assert_eq!(encoded, serde_json::json!(wire));
+        let decoded: ThinkingSignatureReplaceMode = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(
+        pool_default.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Inherit
+    );
+    let pool_zero_sig: PoolConfig = serde_json::from_value(serde_json::json!({
+        "id": "pool-zero-sig",
+        "slug": "pool-zero-sig",
+        "name": "Zero Inject Sig Pool",
+        "system_prompt_mode": "zero_inject",
+        "thinking_signature_replace_mode": "on"
+    }))
+    .unwrap();
+    assert_eq!(
+        pool_zero_sig.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::On
+    );
+    let zero_policy = ResolvedPromptPolicy {
+        mode: SystemPromptMode::ZeroInject,
+        thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Off,
+        source: PromptPolicySource::Pool,
+        ..Default::default()
+    };
+    let zero_val = serde_json::to_value(&zero_policy).unwrap();
+    assert_eq!(zero_val["thinking_signature_replace_mode"], "off");
+    let decoded_zero: ResolvedPromptPolicy = serde_json::from_value(zero_val).unwrap();
+    assert_eq!(
+        decoded_zero.thinking_signature_replace_mode,
+        ThinkingSignatureReplaceMode::Off
+    );
 }
 
 #[test]
@@ -1335,6 +1360,26 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
     node.weight_tier = 1;
     assert_eq!(node.effective_base_weight_tier_at(Some(now + 1), now), 1);
 
+    node.node_type = NodeType::CodexVm;
+    node.weight_tier = 10;
+    for mode in [WeightTierMode::Manual, WeightTierMode::Auto7dReset] {
+        node.weight_tier_mode = mode;
+        for missing in [None, Some(0), Some(now - 1), Some(now)] {
+            assert_eq!(node.effective_base_weight_tier_at(missing, now), 1);
+        }
+        for d in 1..=7u64 {
+            let reset = now + d * day;
+            assert_eq!(
+                node.effective_base_weight_tier_at(Some(reset - 1), now),
+                (8 - d) as u16
+            );
+            assert_eq!(
+                node.effective_base_weight_tier_at(Some(reset), now),
+                (7 - d).max(1) as u16
+            );
+        }
+    }
+
     // LiveNodeSnapshot remains backward-compatible when quota_reset_7d_at_ms is omitted
     let legacy_live: LiveNodeSnapshot = serde_json::from_str(
         r#"{
@@ -1370,4 +1415,31 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
     )
     .unwrap();
     assert_eq!(legacy_live.quota_reset_7d_at_ms, None);
+}
+
+#[test]
+fn oauth_rotation_fields_round_trip_and_omit_when_unset() {
+    let unset: NodeTelemetryUpdate =
+        serde_json::from_str(r#"{"node_key":"claude_vm:vm1"}"#).unwrap();
+    let unset_val = serde_json::to_value(&unset).unwrap();
+    for k in ["credential_rotated_at_ms", "attempt_started_at_ms"] {
+        assert!(
+            unset_val.get(k).is_none(),
+            "unset key {k} must not serialize"
+        );
+    }
+
+    let set: NodeTelemetryUpdate = serde_json::from_str(
+        r#"{
+            "node_key": "claude_vm:vm1",
+            "credential_rotated_at_ms": 1798045266581,
+            "attempt_started_at_ms": 1798045244722
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(set.credential_rotated_at_ms, Some(1_798_045_266_581));
+    assert_eq!(set.attempt_started_at_ms, Some(1_798_045_244_722));
+    let set_val = serde_json::to_value(&set).unwrap();
+    assert_eq!(set_val["credential_rotated_at_ms"], 1_798_045_266_581u64);
+    assert_eq!(set_val["attempt_started_at_ms"], 1_798_045_244_722u64);
 }

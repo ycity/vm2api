@@ -78,17 +78,25 @@ pub fn build_gemini_persona_mask_audit(
     draft: &AttemptDraft,
     payload: GeminiPromptPayload<'_>,
 ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
-    if draft.gateway_injected_system_indices.is_empty() {
+    if draft.gateway_injected_system_indices.is_empty()
+        && matches!(payload, GeminiPromptPayload::Crag(_))
+    {
         return (None, None);
     }
-    // An override replaces the entire source, even if its replacement happens to contain
-    // a copy of the previous prompt. Prepend/append retain the original instruction.
+    prompt_sources(draft, payload).finish(&draft.id_map, None)
+}
+
+#[derive(Default)]
+struct PromptSources {
+    caller_texts: HashSet<String>,
+    caller_chars: usize,
+    injected: Vec<String>,
+    // Only leading system parts pass through the kernel's system rewriter.
+    parts: Vec<(String, bool)>,
+}
+
+fn prompt_sources(draft: &AttemptDraft, payload: GeminiPromptPayload<'_>) -> PromptSources {
     let mut crag_parts = match payload {
-        GeminiPromptPayload::Plan(cfg, _)
-            if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override =>
-        {
-            return (None, None);
-        }
         GeminiPromptPayload::Plan(..) => None,
         GeminiPromptPayload::Crag(body) => Some(
             body.system_instruction
@@ -111,9 +119,20 @@ pub fn build_gemini_persona_mask_audit(
         })
         .collect();
     let mut injected_texts = Vec::new();
-    let mut injected_chars = 0;
+    let mut parts = Vec::new();
     let mut caller_chars = 0;
+    let mut replaced = false;
+    if let GeminiPromptPayload::Plan(cfg, body) = payload {
+        replaced = cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override;
+        if let Some(text) = plan_injection(cfg, body.system_instruction.as_deref()) {
+            injected_texts.push(text.to_owned());
+        }
+    }
     for (index, dir) in rendered_directives(draft, crag_parts.is_some()) {
+        // Override removes every leading source, even if the new text contains an old one.
+        if replaced && dir.position == DirectivePos::Leading {
+            continue;
+        }
         // ACP trimming rewrites parts in place. It can shorten multiple parts in one
         // pass, so consume one final part for every emitted leading directive.
         let wire = match (&mut crag_parts, dir.position) {
@@ -130,8 +149,10 @@ pub fn build_gemini_persona_mask_audit(
         }
         // Responses have placeholders restored before masking. Usage, in contrast, is
         // measured on the exact redacted text that reached the provider.
-        let restored = draft.id_map.restore_mapped_text_cow(wire).into_owned();
-        if draft.gateway_injected_system_indices.contains(&index) {
+        let injected = draft.gateway_injected_system_indices.contains(&index);
+        if crag_parts.is_some() && dir.position == DirectivePos::Leading {
+            parts.push((wire.to_owned(), injected));
+        } else if injected {
             if let GeminiPromptPayload::Plan(_, body) = payload
                 && !body
                     .system_instruction
@@ -140,15 +161,11 @@ pub fn build_gemini_persona_mask_audit(
             {
                 continue;
             }
-            injected_chars += wire.encode_utf16().count();
-            injected_texts.push(restored);
+            injected_texts.push(wire.to_owned());
         } else {
             caller_chars += wire.encode_utf16().count();
-            caller_texts.insert(restored);
+            caller_texts.insert(draft.id_map.restore_mapped_text_cow(wire).into_owned());
         }
-    }
-    if injected_texts.is_empty() {
-        return (None, None);
     }
     // Placement wraps relocated caller system text in its own first-turn item.
     for item in draft.items().iter().take_while(|item| item.turn_index == 0) {
@@ -161,6 +178,196 @@ pub fn build_gemini_persona_mask_audit(
             caller_texts.insert(draft.id_map.restore_mapped_text_cow(body).into_owned());
         }
     }
+    PromptSources {
+        caller_texts,
+        caller_chars,
+        injected: injected_texts,
+        parts,
+    }
+}
+
+#[derive(Deserialize)]
+struct KernelPromptReport {
+    v: u8,
+    segments: Vec<String>,
+    caller: String,
+    steps: u8,
+}
+
+impl PromptSources {
+    fn retained_parts<'a>(
+        &'a self,
+        report: Option<&'a KernelPromptReport>,
+    ) -> Vec<(&'a str, bool)> {
+        let Some(report) = report else {
+            return self
+                .parts
+                .iter()
+                .map(|(text, injected)| (text.as_str(), *injected))
+                .collect();
+        };
+        let intact = self
+            .parts
+            .iter()
+            .try_fold(report.caller.as_str(), |rest, (text, _)| {
+                rest.trim_start().strip_prefix(text.as_str())
+            });
+        if intact.is_some_and(|rest| rest.trim().is_empty()) {
+            return self.retained_parts(None);
+        }
+        // Reserve caller copies first: an operator prefix can be removed while an equal
+        // string survives inside a caller directive. Never count that occurrence twice.
+        let mut retained = Vec::new();
+        let mut remaining = report.caller.as_str();
+        let mut pending = Vec::new();
+        for (part, injected) in &self.parts {
+            if *injected {
+                pending.push(part.as_str());
+            } else if let Some((before, after)) = remaining.split_once(part.as_str()) {
+                retain_operator_parts(&mut retained, &pending, before);
+                pending.clear();
+                retained.push((part.as_str(), false));
+                remaining = after;
+            } else {
+                // A transformed caller block has no reliable boundary. Only credit
+                // intact operator copies and keep the caller protected for matching.
+                remaining = report.caller.as_str();
+                return self
+                    .parts
+                    .iter()
+                    .filter_map(|(text, injected)| {
+                        if !*injected {
+                            return remaining.contains(text).then_some((text.as_str(), false));
+                        }
+                        if self.caller_texts.iter().any(|caller| caller.contains(text)) {
+                            return None;
+                        }
+                        let (_, after) = remaining.split_once(text.as_str())?;
+                        remaining = after;
+                        Some((text.as_str(), true))
+                    })
+                    .collect();
+            }
+        }
+        retain_operator_parts(&mut retained, &pending, remaining);
+        retained
+    }
+
+    fn finish(
+        &self,
+        ids: &AttemptIdMap,
+        report: Option<&KernelPromptReport>,
+    ) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+        let mut caller_texts = self.caller_texts.clone();
+        let mut caller_chars = self.caller_chars;
+        let mut injected_chars = 0;
+        let mut targets = Vec::new();
+        let mut inject = |wire: &str| {
+            injected_chars += wire.encode_utf16().count();
+            targets.push(ids.restore_mapped_text_cow(wire).into_owned());
+        };
+        for text in &self.injected {
+            inject(text);
+        }
+        for (part, injected) in self.retained_parts(report) {
+            if injected {
+                inject(part);
+            } else {
+                caller_chars += part.encode_utf16().count();
+                caller_texts.insert(ids.restore_mapped_text_cow(part).into_owned());
+            }
+        }
+        let mut steps = 1;
+        if let Some(report) = report {
+            steps = usize::from(report.steps);
+            for segment in &report.segments {
+                inject(segment);
+            }
+            // The XML wrapper is paid for once. Its inner text can also be echoed alone.
+            for segment in &report.segments {
+                for section in segment.split("</") {
+                    let Some((_, tag_body)) = section.rsplit_once('<') else {
+                        continue;
+                    };
+                    if let Some((_, inner)) = tag_body.split_once('>')
+                        && !inner.trim().is_empty()
+                    {
+                        targets.push(ids.restore_mapped_text_cow(inner.trim()).into_owned());
+                    }
+                }
+            }
+        }
+        finish_prompt_audit(
+            &targets,
+            &caller_texts,
+            injected_chars * steps,
+            caller_chars * steps,
+        )
+    }
+}
+
+fn retain_operator_parts<'a>(out: &mut Vec<(&'a str, bool)>, parts: &[&'a str], wire: &'a str) {
+    if parts.is_empty() || wire.trim().is_empty() {
+        return;
+    }
+    // Only operator directives lie between these two known caller boundaries. Keep
+    // the kernel's actual text even when it removed lines or escaped XML tags.
+    let mut remaining = wire;
+    for part in parts {
+        if let Some((before, after)) = remaining.split_once(part) {
+            if !before.trim().is_empty() {
+                out.push((before.trim(), true));
+            }
+            out.push((part, true));
+            remaining = after;
+        }
+    }
+    if !remaining.trim().is_empty() {
+        out.push((remaining.trim(), true));
+    }
+}
+
+fn plan_injection<'a>(cfg: &'a GoogleAiPlanConfig, system: Option<&str>) -> Option<&'a str> {
+    use GoogleAiPlanSystemPromptMode::{Append, Override, Passthrough, Prepend};
+    let text = cfg.system_prompt_text.trim();
+    let system = system?;
+    let retained = match cfg.system_prompt_mode {
+        Passthrough => false,
+        Override => system == text,
+        Prepend => system.starts_with(text),
+        Append => system.ends_with(text),
+    };
+    (retained && !text.is_empty()).then_some(text)
+}
+
+pub fn native_plan_prompt_audit(
+    cfg: &GoogleAiPlanConfig,
+    incoming: Option<&str>,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
+    let system = cfg.apply_system_prompt_rewrite(incoming);
+    let Some(text) = plan_injection(cfg, system.as_deref()) else {
+        return (None, None);
+    };
+    let caller = incoming.unwrap_or_default().trim();
+    let caller_chars = if cfg.system_prompt_mode == GoogleAiPlanSystemPromptMode::Override {
+        0
+    } else {
+        caller.encode_utf16().count()
+    };
+    finish_prompt_audit(
+        &[text.to_owned()],
+        &HashSet::from([caller.to_owned()]),
+        text.encode_utf16().count(),
+        caller_chars,
+    )
+}
+
+fn finish_prompt_audit(
+    injected_texts: &[String],
+    caller_texts: &HashSet<String>,
+    injected_chars: usize,
+    caller_chars: usize,
+) -> (Option<PersonaHideConfig>, Option<PersonaResponseMaskConfig>) {
     let estimate = |chars: usize| {
         (chars as f64 / crate::cc_native::PERSONA_HIDE_TOKEN_CHAR_DIVISOR).floor() as u64
     };
@@ -174,7 +381,7 @@ pub fn build_gemini_persona_mask_audit(
         min_input_tokens: estimate(caller_chars),
         ..Default::default()
     });
-    let mask = PersonaResponseMaskConfig::build(&injected_texts, &caller_texts, "", false);
+    let mask = PersonaResponseMaskConfig::build(injected_texts, caller_texts, "", false);
     (hide, mask)
 }
 
@@ -312,6 +519,9 @@ pub struct GeminiNativePayload {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GeminiNativeBuilderConfig {
     pub max_acp_prompt_text_bytes: usize,
+    /// Explicit admin `routing.gemini.acp_overrides.max_acp_prompt_text_bytes`; wins over the
+    /// legacy `acp_policy` / `acp_spec` value carried in `extra_fields`.
+    pub admin_max_acp_prompt_text_bytes: Option<usize>,
     pub max_oom_text_bytes: usize,
     pub prompt_overflow_policy: AcpPromptOverflowPolicy,
     /// When `true` on `TargetChannel::GeminiCrag`, automatically appends `{"googleSearch": {}}`
@@ -324,6 +534,7 @@ impl Default for GeminiNativeBuilderConfig {
     fn default() -> Self {
         Self {
             max_acp_prompt_text_bytes: DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
+            admin_max_acp_prompt_text_bytes: None,
             max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES,
             prompt_overflow_policy: AcpPromptOverflowPolicy::Truncate,
             default_google_search: false,
@@ -363,24 +574,43 @@ impl GeminiNativeBuilder {
         self
     }
 
+    /// Applies admin `routing.gemini.acp_overrides`: `max_acp_prompt_text_bytes` replaces the
+    /// builder ceiling as configured, and `reject` overrides `truncate`. Without `acp_overrides`
+    /// the builder is left untouched.
+    pub fn with_routing_acp_overrides(mut self, routing: &Value) -> Self {
+        let root = routing
+            .get("routing")
+            .filter(|v| v.is_object())
+            .unwrap_or(routing);
+        let Some(overrides) = root.get("gemini").and_then(|g| g.get("acp_overrides")) else {
+            return self;
+        };
+        if let Some(max) = overrides
+            .get("max_acp_prompt_text_bytes")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+        {
+            self.config.max_acp_prompt_text_bytes = max as usize;
+            self.config.admin_max_acp_prompt_text_bytes = Some(max as usize);
+        }
+        if overrides
+            .get("prompt_overflow_policy")
+            .and_then(Value::as_str)
+            == Some("reject")
+        {
+            self.config.prompt_overflow_policy = AcpPromptOverflowPolicy::Reject;
+        }
+        self
+    }
+
     /// Creates a builder with an explicit byte ceiling enforced under [`AcpPromptOverflowPolicy::Reject`].
     pub fn with_max_acp_prompt_text_bytes(max_bytes: usize) -> Self {
         Self {
             config: GeminiNativeBuilderConfig {
                 max_acp_prompt_text_bytes: max_bytes,
+                admin_max_acp_prompt_text_bytes: None,
                 max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
                 prompt_overflow_policy: AcpPromptOverflowPolicy::Reject,
-                default_google_search: false,
-            },
-        }
-    }
-
-    pub fn with_acp_overflow_policy(max_bytes: usize, policy: AcpPromptOverflowPolicy) -> Self {
-        Self {
-            config: GeminiNativeBuilderConfig {
-                max_acp_prompt_text_bytes: max_bytes,
-                max_oom_text_bytes: DEFAULT_MAX_ACP_OOM_TEXT_BYTES.max(max_bytes),
-                prompt_overflow_policy: policy,
                 default_google_search: false,
             },
         }
@@ -782,6 +1012,16 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         let up_id = draft.id_map.to_upstream_tool_id(clean_call_id);
                         fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
                     }
+                    if !is_compact {
+                        let pdf_parts = attachments
+                            .iter()
+                            .filter(|media| is_pdf_document(media))
+                            .filter_map(|media| media_to_gemini_part(media, is_crag))
+                            .collect::<Vec<_>>();
+                        if !pdf_parts.is_empty() {
+                            fr.insert("parts".to_owned(), Value::Array(pdf_parts));
+                        }
+                    }
                     push_part(
                         &mut raw_turns,
                         "user",
@@ -792,7 +1032,8 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }),
                     );
 
-                    // Sibling media parts in the same `user` turn (downgraded on compact)
+                    // Compact history omits attachment payloads. PDF attachments use the native
+                    // functionResponse.parts shape, while legacy media keeps its sibling shape.
                     if is_compact {
                         if !attachments.is_empty() {
                             push_part(
@@ -803,8 +1044,10 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         }
                     } else {
                         for media in attachments {
-                            if let Some(mpart) = media_to_gemini_part(media, is_crag) {
-                                push_part(&mut raw_turns, "user", mpart);
+                            if !is_pdf_document(media) {
+                                if let Some(mpart) = media_to_gemini_part(media, is_crag) {
+                                    push_part(&mut raw_turns, "user", mpart);
+                                }
                             }
                         }
                     }
@@ -1375,8 +1618,12 @@ fn resolve_system_prompt_mode(draft: &AttemptDraft, ctx: &SlotContext) -> &'stat
     }
     let extra = &draft.passthrough().extra_fields;
     if let Some(pool_mode) = extra.get("pool_prompt_mode").and_then(Value::as_str) {
-        if is_zero_preset_str(pool_mode) {
+        let lower = pool_mode.trim().to_ascii_lowercase();
+        if is_zero_preset_str(&lower) {
             return "zero";
+        }
+        if matches!(lower.as_str(), "official" | "official_full") {
+            return "official_full";
         }
     }
     if let Some(preset) = extra
@@ -1475,7 +1722,9 @@ pub(crate) fn is_gemini_helium_model(lower_model: &str) -> bool {
         || lower_model.starts_with("gemini-4-helium-")
 }
 
-pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
+/// The model name a request for `raw` leaves the gateway with, and the thinking effort its spelling
+/// asks for.
+pub fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<String>) {
     let mut s = raw.trim();
     if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = s[7..].trim();
@@ -1522,13 +1771,6 @@ pub(crate) fn normalize_gemini_model_and_effort(raw: &str) -> (String, Option<St
     }
     let normalized = canonicalize_gemini_helium_model(s).unwrap_or_else(|| s.to_owned());
     (normalized, implied_effort)
-}
-
-pub fn gemini_wire_func_name(raw: &str) -> String {
-    gemini_wire_func_name_with_limit(
-        raw,
-        gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
-    )
 }
 
 fn gemini_wire_func_name_with_limit(raw: &str, max_len: usize) -> String {
@@ -1767,6 +2009,15 @@ fn media_to_gemini_part(media: &FlatMedia, is_crag: bool) -> Option<Value> {
         }
     }
     Some(part)
+}
+
+fn is_pdf_document(media: &FlatMedia) -> bool {
+    media.kind == MediaKind::Document
+        && media
+            .media_type
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/pdf"))
 }
 
 fn ensure_thought_parts_first(parts: &mut Vec<Value>) {
@@ -3299,8 +3550,27 @@ pub struct GeminiObservedToolCall {
 
 const MAX_PROVIDER_RESULT_HEADER_BYTES: usize = 16 * 1024;
 
+pub const KERNEL_PROMPT_MASK_HEADER: &str = "x-craggemini-prompt-mask";
+
+struct KernelPromptAudit {
+    sources: PromptSources,
+    steps: u8,
+    sse: bool,
+    hide: Option<PersonaHideConfig>,
+    mask: Option<PersonaResponseMaskConfig>,
+}
+
+impl std::fmt::Debug for KernelPromptAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelPromptAudit")
+            .field("steps", &self.steps)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct GeminiUpstreamEventDecoder {
+    prompt_audit: Option<Box<KernelPromptAudit>>,
     origin_account_id: Option<CompactString>,
     fallback_model: String,
     id_map: Option<AttemptIdMap>,
@@ -3324,6 +3594,14 @@ pub struct GeminiUpstreamEventDecoder {
     provider_result_meta: GeminiProviderResultMeta,
     observed_tool_calls: Vec<GeminiObservedToolCall>,
     last_error_json: Option<String>,
+    diag_frames_seen: u32,
+    diag_text_parts: u32,
+    diag_thought_parts: u32,
+    diag_tool_parts: u32,
+    diag_usage_frames: u32,
+    diag_empty_candidates_frames: u32,
+    diag_saw_unspecified_finish_reason: bool,
+    diag_last_chunk_keys: String,
 }
 
 impl GeminiUpstreamEventDecoder {
@@ -3341,6 +3619,51 @@ impl GeminiUpstreamEventDecoder {
     pub fn with_id_map(mut self, id_map: AttemptIdMap) -> Self {
         self.id_map = Some(id_map);
         self
+    }
+
+    pub fn expect_kernel_prompt_mask(
+        &mut self,
+        draft: &AttemptDraft,
+        body: &GeminiNativePayload,
+        sse: bool,
+    ) {
+        self.prompt_audit = Some(Box::new(KernelPromptAudit {
+            sources: prompt_sources(draft, GeminiPromptPayload::Crag(body)),
+            steps: 0,
+            sse,
+            hide: None,
+            mask: None,
+        }));
+    }
+
+    pub fn kernel_prompt_audit(
+        &self,
+    ) -> Option<(
+        Option<&PersonaHideConfig>,
+        Option<&PersonaResponseMaskConfig>,
+    )> {
+        let audit = self.prompt_audit.as_ref()?;
+        (audit.steps != 0).then_some((audit.hide.as_ref(), audit.mask.as_ref()))
+    }
+
+    fn consume_prompt_report(&mut self, raw: Value) -> Result<(), DecodeError> {
+        let Some(audit) = self.prompt_audit.as_mut() else {
+            return Ok(());
+        };
+        let invalid = || DecodeError::MalformedFrame("invalid kernel prompt report".into());
+        let report: KernelPromptReport = serde_json::from_value(raw).map_err(|_| invalid())?;
+        if report.v != 1
+            || !(1..=2).contains(&report.steps)
+            || report.steps <= audit.steps
+            || report.segments.len() > 4096
+            || report.segments.iter().map(String::len).sum::<usize>() > 1024 * 1024
+        {
+            return Err(invalid());
+        }
+        let ids = self.id_map.as_ref().ok_or_else(invalid)?;
+        (audit.hide, audit.mask) = audit.sources.finish(ids, Some(&report));
+        audit.steps = report.steps;
+        Ok(())
     }
 
     pub fn provider_result_meta(&self) -> &GeminiProviderResultMeta {
@@ -3483,9 +3806,22 @@ impl GeminiUpstreamEventDecoder {
     fn process_gemini_object(
         &mut self,
         event_hint: Option<&str>,
-        raw_obj: Value,
+        mut raw_obj: Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        if event_hint == Some("kin_prompt_mask") {
+            return self.consume_prompt_report(raw_obj);
+        }
+        if let Some(audit) = &self.prompt_audit
+            && audit.steps == 0
+        {
+            if audit.sse || raw_obj.get("kin_prompt_mask").is_none() {
+                return Err(DecodeError::MalformedFrame(
+                    "missing kernel prompt report".into(),
+                ));
+            }
+            self.consume_prompt_report(raw_obj["kin_prompt_mask"].take())?;
+        }
         let outer_meta = raw_obj
             .get("craggeminiMeta")
             .and_then(Value::as_object)
@@ -3494,6 +3830,16 @@ impl GeminiUpstreamEventDecoder {
             Some(inner) if inner.is_object() => inner.clone(),
             _ => raw_obj,
         };
+        self.diag_frames_seen = self.diag_frames_seen.saturating_add(1);
+        if let Some(obj) = chunk.as_object() {
+            self.diag_last_chunk_keys.clear();
+            for (i, k) in obj.keys().take(12).enumerate() {
+                if i > 0 {
+                    self.diag_last_chunk_keys.push(',');
+                }
+                self.diag_last_chunk_keys.push_str(k);
+            }
+        }
         if let Some(meta_obj) = outer_meta.as_ref() {
             self.merge_provider_result_object(meta_obj);
         } else if let Some(meta_obj) = chunk.get("craggeminiMeta").and_then(Value::as_object) {
@@ -3552,6 +3898,7 @@ impl GeminiUpstreamEventDecoder {
                         | "gemini_pool_overloaded"
                         | "gemini_no_account"
                         | "pool_exhausted"
+                        | "pool_overloaded"
                         | "session_queue_timeout"
                 )
             });
@@ -3643,6 +3990,10 @@ impl GeminiUpstreamEventDecoder {
         // 3. Candidate parts & grounding
         let mut frame_finish_reason: Option<String> = None;
         if let Some(cands) = chunk.get("candidates").and_then(Value::as_array) {
+            if cands.is_empty() {
+                self.diag_empty_candidates_frames =
+                    self.diag_empty_candidates_frames.saturating_add(1);
+            }
             if let Some(cand) = cands.first() {
                 self.ensure_message_start(&chunk, out);
 
@@ -3652,6 +4003,13 @@ impl GeminiUpstreamEventDecoder {
                     .and_then(Value::as_array)
                 {
                     for part in parts {
+                        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                            self.diag_thought_parts = self.diag_thought_parts.saturating_add(1);
+                        } else if part.get("functionCall").is_some() {
+                            self.diag_tool_parts = self.diag_tool_parts.saturating_add(1);
+                        } else if part.get("text").is_some() {
+                            self.diag_text_parts = self.diag_text_parts.saturating_add(1);
+                        }
                         self.decode_candidate_part(part, out);
                     }
                 }
@@ -3671,15 +4029,17 @@ impl GeminiUpstreamEventDecoder {
                     });
                 }
 
-                if let Some(fr) = cand
+                if let Some(raw_fr) = cand
                     .get("finishReason")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty() && !s.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
-                    })
                 {
-                    frame_finish_reason = Some(fr.to_owned());
+                    if raw_fr.is_empty() || raw_fr.eq_ignore_ascii_case("FINISH_REASON_UNSPECIFIED")
+                    {
+                        self.diag_saw_unspecified_finish_reason = true;
+                    } else {
+                        frame_finish_reason = Some(raw_fr.to_owned());
+                    }
                 }
             }
 
@@ -3707,6 +4067,7 @@ impl GeminiUpstreamEventDecoder {
             .or_else(|| chunk.get("usage_metadata"))
             .and_then(Value::as_object)
         {
+            self.diag_usage_frames = self.diag_usage_frames.saturating_add(1);
             self.ensure_message_start(&chunk, out);
             self.emit_normalized_usage(usage_obj, out);
         }
@@ -4312,7 +4673,8 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
 
         // Fast typed single-part text/thought delta path: avoids json_stream_buf copy + Value DOM.
         if self.json_stream_buf.is_empty()
-            && event != Some("kin_provider_result")
+            && !matches!(event, Some("kin_provider_result" | "kin_prompt_mask"))
+            && self.prompt_audit.as_ref().is_none_or(|a| a.steps > 0)
             && trimmed.starts_with('{')
             && trimmed.ends_with('}')
             && !trimmed.contains("\"error\"")
@@ -4474,6 +4836,24 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
         }
 
         if !self.saw_finish_reason {
+            tracing::warn!(
+                target: "gateway_platform::gemini_truncated",
+                account_id = %self.origin_account_id.as_deref().unwrap_or(""),
+                model = %self.fallback_model,
+                frames_seen = self.diag_frames_seen,
+                emitted_message_start = self.emitted_message_start,
+                text_parts = self.diag_text_parts,
+                thought_parts = self.diag_thought_parts,
+                tool_parts = self.diag_tool_parts,
+                usage_frames = self.diag_usage_frames,
+                empty_candidates_frames = self.diag_empty_candidates_frames,
+                saw_unspecified_finish_reason = self.diag_saw_unspecified_finish_reason,
+                saw_tool_call = self.saw_tool_call,
+                saw_terminal_error = self.saw_terminal_error,
+                last_chunk_keys = %self.diag_last_chunk_keys,
+                leftover_buf_len = self.json_stream_buf.len(),
+                "truncated Gemini stream: missing terminal finishReason"
+            );
             return Err(DecodeError::MalformedFrame(
                 "truncated Gemini stream: missing terminal finishReason".to_owned(),
             ));

@@ -7,7 +7,8 @@ import type {
   NotifyStatus,
 } from '@/types/panel-routing'
 import { api } from '@/lib/api'
-import type { RoutingSaveResult } from './routing-draft'
+import type { GoogleAiPlanStatusResponse } from './google-ai-plan-section'
+import type { RoutingReceipt } from './settings-model'
 
 export type ChangelogEntry = {
   version: string
@@ -34,12 +35,7 @@ export type ReleaseStatus = {
   changelog: ChangelogEntry[]
   needs_wrap_cli_sync: boolean
   db_engine?: string
-  pg_migration_required?: boolean
-  pg_only_min_version?: string
-  sqlite_last_tag?: string
   upgrade_command: string
-  migrate_pg_command?: string
-  keep_sqlite_command?: string
   check_command: string
   repo: string
   source_error?: string | null
@@ -68,8 +64,16 @@ export function routingQueryOptions() {
   })
 }
 
+/** 显示账号上限和调度状态的查询，按前缀刷新。 */
+export const ACCOUNT_KEYS = [
+  ['panel', 'vms'],
+  ['panel', 'vm'],
+  ['panel', 'gemini-environments'],
+  ['panel', 'gemini-stats'],
+] as const
+
 export function updatePanelRouting(body: Record<string, unknown>) {
-  return api<RoutingSaveResult>('/api/panel/routing', {
+  return api<RoutingReceipt>('/api/panel/routing', {
     method: 'PUT',
     body: JSON.stringify(body),
   })
@@ -235,7 +239,7 @@ export function runHealthProbe(
   })
 }
 
-/** `GET /api/panel/outbound-profile` → `src/lib/admin/outbound-profile.mjs`. */
+/** `GET /api/panel/outbound-profile` → `vm2-panel/src/handlers/proxies.rs`. */
 export type OutboundProfile = {
   preset: string
   cli_version: string
@@ -250,6 +254,38 @@ export function outboundProfileQueryOptions() {
     queryKey: ['panel', 'outbound-profile'] as const,
     queryFn: () =>
       api<{ profile: OutboundProfile }>('/api/panel/outbound-profile'),
+  })
+}
+
+export type ClientReleaseChannelStatus = {
+  latest: string | null
+  previous: string | null
+  effective_required: string | null
+  embedded_floor?: string | null
+  embedded_cli_floor?: string | null
+  in_grace_window: boolean
+  pub_date?: string | null
+  source: string | null
+  fetched_at: string | null
+  last_error: string | null
+}
+
+export type ClientReleasesPayload = {
+  config: Record<string, unknown>
+  claude_cli: ClientReleaseChannelStatus
+  claude_desktop: ClientReleaseChannelStatus
+}
+
+export function clientReleasesQueryOptions() {
+  return queryOptions({
+    queryKey: ['panel', 'client-releases'] as const,
+    queryFn: () => api<ClientReleasesPayload>('/api/panel/client-releases'),
+  })
+}
+
+export function refreshClientReleases() {
+  return api<ClientReleasesPayload>('/api/panel/client-releases/refresh', {
+    method: 'POST',
   })
 }
 
@@ -309,8 +345,6 @@ export function geminiDaemonStatusQueryOptions() {
 export type GeminiConfig = {
   ok?: boolean
   telemetry_enabled: boolean
-  default_platform?: string
-  fallback_geos?: string[]
 }
 
 export const GEMINI_CONFIG_KEY = ['panel', 'gemini', 'config'] as const
@@ -327,4 +361,26 @@ export function patchGeminiConfig(telemetry_enabled: boolean) {
     method: 'PATCH',
     body: JSON.stringify({ telemetry_enabled }),
   })
+}
+
+export const GOOGLE_AI_PLAN_STATUS_KEY = [
+  'panel',
+  'gemini',
+  'google-ai-plan',
+  'status',
+] as const
+
+export function googleAiPlanStatusQueryOptions() {
+  return {
+    queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      api<GoogleAiPlanStatusResponse>(
+        '/api/panel/gemini/google-ai-plan/status',
+        {
+          signal,
+        }
+      ),
+    retry: false,
+    staleTime: 10_000,
+  }
 }

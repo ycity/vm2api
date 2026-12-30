@@ -347,7 +347,7 @@ pub(crate) async fn sticky_escape_on_error_rate() {
 }
 
 /// Decision 3 (Q4 = B): a full L1 node is NOT a sticky escape. With escape enabled and a free
-/// same-tier node available, the default `SpillImmediately` policy still borrows a stand-in
+/// same-tier node available, the `SpillImmediately` policy still borrows a stand-in
 /// without waiting and without the slot-switch buffer, keeps L1 and L2 on the home node, and the
 /// session goes back home once the home node is free. The explain reports `SessionSpillBusy`, not
 /// `sticky_escape`.
@@ -358,11 +358,8 @@ pub(crate) async fn sticky_escape_concurrency_full() {
     );
     // Large enough that a buffered switch would be unmistakable in the elapsed time.
     pool.slot_switch_enqueue_buffer_ms = 500;
+    pool.session_overflow_policy = SessionOverflowPolicy::SpillImmediately;
     assert!(pool.sticky_escape_enabled);
-    assert_eq!(
-        pool.session_overflow_policy,
-        SessionOverflowPolicy::SpillImmediately
-    );
     let eng = boot_escape_engine(
         vec![pool],
         vec![
@@ -964,6 +961,16 @@ pub(crate) async fn sticky_escape_reserves_probe_budget_slot_for_home_fallback()
     )
     .await;
 
+    eng.acquire(base_req(
+        "root-r7-r8",
+        "p_r7_r8",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "parent-r7-r8",
+        None,
+    ))
+    .await
+    .unwrap();
     let mut turn2 = base_req(
         "s-r7-r8-t2",
         "p_r7_r8",
@@ -1425,7 +1432,7 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         !drained_t2
             .sticky_reset_watermarks
             .iter()
-            .any(|w| w.scope_key == "session:s-err"),
+            .any(|w| w.scope_key == r#"seat:["session","pool_err_peer","claude","s-err","k1"]"#),
         "s-err must have 0 reset_watermark increments when peer is also unhealthy: {:?}",
         drained_t2.sticky_reset_watermarks
     );
@@ -1472,7 +1479,7 @@ pub(crate) async fn sticky_escape_error_rate_checks_peer_quality_and_hysteresis(
         !drained_t2b
             .sticky_reset_watermarks
             .iter()
-            .any(|w| w.scope_key == "session:s-err"),
+            .any(|w| w.scope_key == r#"seat:["session","pool_err_peer","claude","s-err","k1"]"#),
         "s-err must have 0 reset_watermark increments when peer is borderline: {:?}",
         drained_t2b.sticky_reset_watermarks
     );

@@ -1,16 +1,6 @@
 //! The older offset-paginated log surface: `GET /api/panel/request-logs`, `/request-logs/:id`,
 //! `/request-logs/:id/attempts`, `/request-logs/export` (CSV / NDJSON) and `/request-logs/stats`.
 //!
-//! Ports panel-routes.mjs:4497-4657, :4744-4779; request-log.mjs `snapshot` / `_mutedExclude` /
-//! `_dropMuted` / `queryNormal` / `exportRows` / `listDebug` / `getDebug` / `totalsAsync` /
-//! `aggregateAsync` / `_windowStatsPgAsync` / `EXPORT_COLUMNS` / `logsToCsv` / `logsToJsonl`
-//! (:982-1050, :1701-1760, :1905-1962, :2009-2286, :2334-2372, :2492-2552); usage-logs-repo.mjs
-//! `fromRow` / `vmIdMatchCond` / `belongsToOwner` / `getByRequestId` / `getDebug` / `listDebug` /
-//! `query` / `_aggregateQueryParts` (:324-362, :449-461, :606-624, :714-899); usage-logs-view.mjs
-//! `exportRow` / `exportRows` / `enrichExportRows` (:339-360, :955-966, :2052-2077);
-//! request-attempts-repo.mjs `rowToAttempt` (:16-109); refusal-evidence-logs-repo.mjs
-//! `getRefusalEvidence*` / `evidenceSummaryBelongsToOwner` (:464-525).
-//!
 //! The export is streamed: rows are fetched in pages of 500 and each page is encoded and sent
 //! before the next is read, so memory stays bounded by one page whatever the limit.
 
@@ -25,8 +15,7 @@ use crate::routes::spec::Method;
 use crate::state::PanelState;
 use crate::swr::{Loader, send_cached_json};
 use crate::usage::{
-    Query, UsageDeps, is_tenant, logs_owner, tenant_owner_or_sentinel, unavailable,
-    usage_log_filters,
+    Query, UsageDeps, is_tenant, logs_owner, tenant_id, unavailable, usage_log_filters,
 };
 use axum::Extension;
 use axum::body::Body;
@@ -223,11 +212,9 @@ impl Where {
         }
     }
     fn owner(&mut self, owner: Option<&str>) {
-        if let Some((_, id)) = owner_pred_pg(owner, 1) {
-            let p = self.bind(id);
-            self.parts.push(format!(
-                "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-            ));
+        if let Some((predicate, id)) = owner_pred_pg(owner, self.params.len() + 1) {
+            self.bind(id);
+            self.parts.push(predicate);
         }
     }
 }
@@ -370,18 +357,29 @@ async fn repo_list_debug(
 ) -> Result<Vec<Value>, String> {
     let n = num_or(Some(&number_value(limit).to_string()), 20.0).clamp(1.0, 100.0) as i64;
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
-    let rows = match owner_pred_pg(owner, 1) {
+    let rows = match owner.map(js_trim).filter(|id| !id.is_empty()) {
         None => c
             .query("SELECT record_json FROM request_log_debug ORDER BY ts DESC LIMIT $1", &[&n])
             .await,
-        Some((_, id)) => c
-            .query(
-                "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
-                 WHERE (u.user_id = $1 OR u.api_key_id IN (SELECT id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL) OR u.vm_owner_user_id = $1) \
-                 ORDER BY d.ts DESC LIMIT $2",
-                &[&id, &n],
-            )
-            .await,
+        Some(id) => {
+            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(id) {
+                c.query(
+                    "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
+                     WHERE u.api_key_id = ANY($1::text[]) \
+                     ORDER BY d.ts DESC LIMIT $2",
+                    &[&scoped, &n],
+                )
+                .await
+            } else {
+                c.query(
+                    "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
+                     WHERE (u.user_id = $1 OR u.api_key_id IN (SELECT id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL) OR u.vm_owner_user_id = $1) \
+                     ORDER BY d.ts DESC LIMIT $2",
+                    &[&id, &n],
+                )
+                .await
+            }
+        }
     }
     .map_err(|e| e.to_string())?;
     Ok(rows
@@ -523,6 +521,14 @@ async fn evidence_belongs_on_client(c: &tokio_postgres::Client, s: &Value, owner
     if owner.is_empty() {
         return true;
     }
+    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        let kid = s
+            .get("api_key_id")
+            .filter(|v| truthy(v))
+            .map(to_js_string)
+            .unwrap_or_default();
+        return !kid.is_empty() && scoped.iter().any(|k| k == &kid);
+    }
     let is = |k: &str| {
         s.get(k)
             .filter(|v| !v.is_null())
@@ -554,13 +560,21 @@ async fn belongs_to_owner_on_client(
     if id.is_empty() {
         return Ok(false);
     }
-    let hit = c
-        .query_opt(
+    let hit = if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        c.query_opt(
+            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND api_key_id = ANY($2::text[]) LIMIT 1",
+            &[&id, &scoped],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        c.query_opt(
             "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
             &[&id, &owner],
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
     if hit.is_some() {
         return Ok(true);
     }
@@ -662,7 +676,7 @@ async fn detail(
         return unavailable();
     };
     let id = meta.path.rsplit('/').next().unwrap_or("").to_owned();
-    let owner = is_tenant(&auth).then(|| tenant_owner_or_sentinel(&auth));
+    let owner = tenant_id(&auth);
     match get_debug(&d, &id, owner.as_deref()).await {
         Ok(Some(rec)) => json(StatusCode::OK, &json!({ "ok": true, "item": rec })),
         Ok(None) => not_found(),
@@ -865,8 +879,7 @@ async fn attempts(
         return unavailable();
     };
     let id = raw_segment(&meta, 4);
-    if is_tenant(&auth) {
-        let owner = tenant_owner_or_sentinel(&auth);
+    if let Some(owner) = tenant_id(&auth) {
         match belongs_to_owner(&d, &id, &owner).await {
             Ok(true) => {}
             Ok(false) => return not_found(),
@@ -1401,7 +1414,7 @@ pub async fn totals(d: &UsageDeps) -> Result<Value, String> {
                  COALESCE(SUM(output_cost), 0)::double precision AS output_cost,
                  COALESCE(SUM(cache_read_cost), 0)::double precision AS cache_read_cost,
                  COALESCE(SUM(cache_creation_cost), 0)::double precision AS cache_creation_cost,
-                 COALESCE(SUM(total_cost), 0)::double precision AS total_cost
+                 COALESCE(SUM(actual_cost), 0)::double precision AS total_cost
           FROM usage_logs
         ",
         error_pred()
@@ -1474,7 +1487,7 @@ async fn aggregate(
              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
              COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
              COALESCE(SUM({PROMPT_TOKENS_SQL}), 0) AS prompt_tokens,
-             COALESCE(SUM(total_cost), 0) AS total_cost,
+             COALESCE(SUM(actual_cost), 0) AS total_cost,
              TRUNC(AVG(duration_ms))::bigint AS avg_duration_ms,
              TRUNC(AVG(first_token_ms))::bigint AS avg_first_token_ms
       FROM usage_logs {}
@@ -1597,10 +1610,15 @@ pub async fn window_stats(
             let p = att.bind(iso_from_ms(ms));
             sub.push(format!("created_at <= {p}"));
         }
-        let p = att.bind(o.clone());
-        sub.push(format!(
-            "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-        ));
+        if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(o) {
+            let p = att.bind(scoped);
+            sub.push(format!("api_key_id = ANY({p}::text[])"));
+        } else {
+            let p = att.bind(o.clone());
+            sub.push(format!(
+                "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
+            ));
+        }
         att.parts.push(format!(
             "request_id IN (SELECT request_id FROM usage_logs WHERE {})",
             sub.join(" AND ")
@@ -1629,7 +1647,7 @@ pub async fn window_stats(
           COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens,
           COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
           COALESCE(SUM({PROMPT_TOKENS_SQL}), 0)::bigint AS prompt_tokens,
-          COALESCE(SUM(total_cost), 0)::double precision AS total_cost,
+          COALESCE(SUM(actual_cost), 0)::double precision AS total_cost,
           COUNT(duration_ms)::bigint AS dur_samples,
           AVG(duration_ms) AS dur_avg,
           MAX(duration_ms) AS dur_max,
@@ -1698,8 +1716,15 @@ pub async fn window_stats(
     let counts = counts?.into_iter().next().unwrap_or(Value::Null);
     let minutes = minutes?;
     let by_model = by_model?;
-    let sticky = sticky.unwrap_or_default();
-    let errors = errors.unwrap_or_default();
+    // A failed side query is reported as null: an empty list would read as "no errors".
+    let optional = |name: &str, r: Result<Vec<Value>, String>| {
+        r.inspect_err(
+            |e| tracing::warn!(error = %e, query = name, "window stats side query failed"),
+        )
+        .ok()
+    };
+    let sticky = optional("sticky", sticky);
+    let errors = optional("errors", errors);
     let ingress_rows = ingress_rows.unwrap_or_default();
     let g = |k: &str| num(counts.get(k));
     let requests = g("requests");
@@ -1769,7 +1794,7 @@ pub async fn window_stats(
         })
     };
     let (mut selections, mut hits) = (0f64, 0f64);
-    for r in &sticky {
+    for r in sticky.iter().flatten() {
         let n = num(r.get("n"));
         selections += n;
         if r.get("selection_reason")
@@ -1792,26 +1817,35 @@ pub async fn window_stats(
             })
         })
         .collect();
-    let mut slot_map = std::collections::HashMap::new();
-    if !errors.is_empty() {
-        let vm_ids = logview::uniq_ids(
-            errors
-                .iter()
-                .map(|r| r.get("vm_id"))
-                .filter(|v| v.is_some_and(truthy)),
-        );
-        if !vm_ids.is_empty() {
-            if let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await {
+    let collection = match errors {
+        None => Value::Null,
+        Some(errors) => {
+            let mut slot_map = std::collections::HashMap::new();
+            let vm_ids = logview::uniq_ids(
+                errors
+                    .iter()
+                    .map(|r| r.get("vm_id"))
+                    .filter(|v| v.is_some_and(truthy)),
+            );
+            if !vm_ids.is_empty()
+                && let Ok(m) = d.store.slot_identities().list_by_ids(&vm_ids).await
+            {
                 for (k, v) in m {
                     slot_map.insert(k, v.slot_code);
                 }
             }
+            let mut c = ec::collect_errors(&errors, &slot_map);
+            if let Some(o) = c.as_object_mut() {
+                o.insert("ingress_hits".into(), Value::Array(ingress_hits));
+            }
+            c
         }
-    }
-    let mut collection = ec::collect_errors(&errors, &slot_map);
-    if let Some(o) = collection.as_object_mut() {
-        o.insert("ingress_hits".into(), Value::Array(ingress_hits));
-    }
+    };
+    let sticky_view = if sticky.is_some() {
+        json!({ "selections": number_value(selections), "hits": number_value(hits), "rate": if selections > 0.0 { number_value(hits / selections) } else { Value::Null } })
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "since": since_iso,
         "until": until_iso.clone().unwrap_or_else(|| iso_from_ms(now)),
@@ -1831,7 +1865,7 @@ pub async fn window_stats(
         "cache_creation_tokens": number_value(write),
         "prompt_tokens": cache.get("prompt_tokens").cloned().unwrap_or(Value::Null),
         "cache_hit_rate": cache.get("cache_hit_rate").cloned().unwrap_or(Value::Null),
-        "sticky": { "selections": number_value(selections), "hits": number_value(hits), "rate": if selections > 0.0 { number_value(hits / selections) } else { Value::Null } },
+        "sticky": sticky_view,
         "total_cost": number_value(g("total_cost")),
         "qps": {
             "current": number_value(last.map(|l| num(l.get("requests")) / 60.0).unwrap_or(0.0)),

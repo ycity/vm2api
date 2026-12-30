@@ -9,8 +9,47 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Exact count of canonical `FlatStreamEvent` variants in the symmetric response pipeline.
-pub const FLAT_STREAM_EVENT_VARIANT_COUNT: usize = 17;
+/// OpenAI reports a cumulative split independent of Anthropic ephemeral caches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiCacheWrite {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_30m_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_12h_tokens: Option<u64>,
+}
+
+impl OpenAiCacheWrite {
+    pub fn from_details(
+        d: Option<&serde_json::Map<String, Value>>,
+        total: Option<u64>,
+    ) -> Option<Self> {
+        let parts = d.and_then(|v| v.get("cache_write_tokens_details"));
+        if parts.is_none() && total.unwrap_or(0) == 0 {
+            return None;
+        }
+        Some(Self {
+            ttl_30m_tokens: parts.and_then(|p| p["ttl_30m_tokens"].as_u64()),
+            ttl_12h_tokens: parts.and_then(|p| p["ttl_12h_tokens"].as_u64()),
+        })
+    }
+
+    pub fn sum(self) -> Option<u64> {
+        self.ttl_30m_tokens
+            .unwrap_or(0)
+            .checked_add(self.ttl_12h_tokens.unwrap_or(0))
+    }
+
+    pub fn split(self, total: u64) -> (u64, u64, u64) {
+        match self.sum() {
+            Some(n) if n <= total => (
+                self.ttl_30m_tokens.unwrap_or(0),
+                self.ttl_12h_tokens.unwrap_or(0),
+                total - n,
+            ),
+            _ => (0, 0, total),
+        }
+    }
+}
 
 /// Protocol-neutral token usage telemetry.
 /// Uses `Option<u64>` so incremental `message_delta` updates do not overwrite `message_start`
@@ -23,6 +62,8 @@ pub struct FlatUsage {
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_creation_5m_tokens: Option<u64>,
     pub cache_creation_1h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_write: Option<OpenAiCacheWrite>,
     pub reasoning_tokens: Option<u64>,
     /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,9 +74,24 @@ pub struct FlatUsage {
     /// Image output tokens (`output_tokens_details.image_tokens`, subset of output tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_output_tokens: Option<u64>,
+    /// Aggregated tool usage is separate from the base model, even for one call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tool: Option<OpenAiImageTool>,
 }
 
 impl FlatUsage {
+    pub fn write_openai_cache(&self, details: &mut serde_json::Map<String, Value>) {
+        if let Some(w) = self.openai_write {
+            details.insert(
+                "cache_write_tokens".into(),
+                self.cache_creation_input_tokens.unwrap_or_default().into(),
+            );
+            if w.ttl_30m_tokens.is_some() || w.ttl_12h_tokens.is_some() {
+                details.insert("cache_write_tokens_details".into(), serde_json::json!(w));
+            }
+        }
+    }
+
     pub fn merge_from(&mut self, newer: &Self) {
         #[inline]
         fn merge_count(dst: &mut Option<u64>, incoming: Option<u64>) {
@@ -63,13 +119,56 @@ impl FlatUsage {
             &mut self.cache_creation_1h_tokens,
             newer.cache_creation_1h_tokens,
         );
+        if let Some(writes) = newer.openai_write {
+            // These are snapshots, never deltas. A trailing total-only snapshot
+            // can reuse the previous split only if the total is unchanged.
+            if writes.sum() != Some(0)
+                || self
+                    .openai_write
+                    .is_none_or(|prev| prev.sum() != newer.cache_creation_input_tokens)
+            {
+                self.openai_write = Some(writes);
+            }
+        }
         merge_count(&mut self.reasoning_tokens, newer.reasoning_tokens);
         if let Some(v) = newer.web_search_requests {
             self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
         }
         merge_count(&mut self.image_input_tokens, newer.image_input_tokens);
         merge_count(&mut self.image_output_tokens, newer.image_output_tokens);
+        if newer.image_tool.is_some() {
+            self.image_tool = newer.image_tool;
+        }
     }
+}
+
+/// Only allow numeric evidence through the converted Responses wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiImageTool {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<ImageModalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<ImageModalities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_details: Option<CachedModalities>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImageModalities {
+    pub text_tokens: u64,
+    pub image_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CachedModalities {
+    pub cached_text_tokens: u64,
+    pub cached_image_tokens: u64,
 }
 
 /// Canonical normalized stop reason across Anthropic, OpenAI Chat/Responses, and Gemini.
@@ -204,6 +303,32 @@ pub enum FlatStreamEvent {
         index: u32,
         citation: Value,
     },
+    // 18 — Optional upstream item metadata (e.g. OpenAI Responses `msg_...`, `fc_...`, `ctc_...`,
+    // `ig_...` item IDs, `output_text.logprobs` presence, `image_generation_call.revised_prompt`)
+    // so Responses encoders preserve upstream IDs & wire fields verbatim for WS incremental
+    // continuation without allocating per delta.
+    ItemMeta {
+        index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revised_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_output_logprobs: bool,
+        /// Codex upstream only; every encoder except the Responses one ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_item: Option<UpstreamItem>,
+    },
+}
+
+/// The upstream Responses item behind a flat block. The Codex kernel sends only the increment when
+/// the client replays each item as issued, so the Responses encoder needs the original.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamItem {
+    /// `output_item.done` is still to come, possibly after `ToolCallEnd`.
+    Pending,
+    Done(Box<Value>),
 }
 
 impl FlatStreamEvent {
@@ -245,6 +370,21 @@ impl FlatStreamEvent {
                 }
             }
             Self::SealedThinking {
+                sealed: SealedBlob::ResponsesEncryptedContent { summary, .. },
+                ..
+            } => {
+                if id_map.has_text_rewrites() {
+                    for part in summary.iter_mut() {
+                        if !part.is_empty()
+                            && let std::borrow::Cow::Owned(updated) =
+                                id_map.restore_mapped_text_cow(part)
+                        {
+                            *part = updated;
+                        }
+                    }
+                }
+            }
+            Self::SealedThinking {
                 sealed:
                     SealedBlob::Opaque {
                         proto: crate::model::VendorProto::Anthropic,
@@ -253,15 +393,236 @@ impl FlatStreamEvent {
                 ..
             } => {
                 restore_anthropic_opaque_tool_ids(payload, id_map);
+                restore_anthropic_opaque_tool_block(payload, id_map);
+            }
+            Self::SealedThinking {
+                sealed: SealedBlob::ResponsesCallbackItemAdded { item },
+                ..
+            } => {
+                restore_responses_local_tool_item(item, id_map);
+            }
+            Self::SealedThinking {
+                sealed:
+                    SealedBlob::Opaque {
+                        proto: crate::model::VendorProto::OpenAiResponses,
+                        payload,
+                    },
+                ..
+            } => {
+                restore_responses_local_tool_item(payload, id_map);
             }
             _ => {}
         }
     }
 }
 
-#[allow(dead_code)]
+/// Returns true iff `item` is an OpenAI Responses local tool call or output item whose
+/// `action` / `operation` / `output` payload may contain caller or slot filesystem paths
+/// (`shell_call`, `local_shell_call`, `apply_patch_call`, and their `*_output` variants).
+///
+/// Hosted/encrypted opaque items (`compaction`, `reasoning`, `item_reference`, `web_search_call`,
+/// `mcp_call`, etc.) return `false`.
+pub fn is_responses_local_tool_item(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some(
+            "shell_call"
+                | "local_shell_call"
+                | "apply_patch_call"
+                | "shell_call_output"
+                | "local_shell_call_output"
+                | "apply_patch_call_output"
+        )
+    )
+}
+
+/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
+/// fields (`action`, `operation`, `output`) of OpenAI Responses local tool callback items while
+/// preserving encrypted/hosted opaque items and item identifiers (`id`, `call_id`, `type`, `status`).
+pub fn restore_responses_local_tool_item(val: &mut Value, id_map: &AttemptIdMap) {
+    if !id_map.has_text_rewrites() || !is_responses_local_tool_item(val) {
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for key in ["action", "operation", "output"] {
+        if let Some(field) = obj.get_mut(key) {
+            restore_responses_local_tool_value(field, id_map);
+        }
+    }
+}
+
+fn is_embedded_json_payload(s: &str) -> bool {
+    let trimmed = s.trim();
+    ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+fn restore_responses_local_tool_value(val: &mut Value, id_map: &AttemptIdMap) {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return;
+            }
+            if is_embedded_json_payload(s) {
+                let updated = restore_mapped_text(id_map, s);
+                if updated != *s {
+                    *s = updated;
+                }
+            } else if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(s) {
+                *s = updated;
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                restore_responses_local_tool_value(elem, id_map);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "id" | "call_id" | "type" | "status") {
+                    continue;
+                }
+                restore_responses_local_tool_value(v, id_map);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
-    id_map.restore_mapped_text_cow(text).into_owned()
+    let text = id_map.unmask_redacted_json_fragment(text);
+    let text = id_map.restore_virtual_paths_in_json(&text);
+    let text = id_map.restore_git_shas_in_text(&text);
+    id_map.restore_brand_aliases_in_json(&text)
+}
+
+/// Returns true iff `item` is an Anthropic opaque server/MCP tool call block (`server_tool_use`
+/// or `mcp_tool_use`) whose `"input"` field may carry caller or slot filesystem paths.
+pub fn is_anthropic_opaque_tool_use_block(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("server_tool_use" | "mcp_tool_use")
+    )
+}
+
+/// Returns true iff `item` is an Anthropic opaque code-execution or MCP tool result block whose
+/// `"content"` field may carry caller or slot filesystem paths.
+///
+/// Hosted/encrypted/non-local blocks (`compaction`, `redacted_thinking`, `advisor_tool_result`,
+/// `advisor_redacted_result`, `web_search_tool_result`, `web_fetch_tool_result`,
+/// `tool_search_tool_result`) return `false`.
+pub fn is_anthropic_opaque_tool_result_block(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some(
+            "code_execution_tool_result"
+                | "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result"
+                | "mcp_tool_result"
+        )
+    )
+}
+
+/// Returns true iff `item` is an Anthropic opaque tool call or local-execution/MCP tool result
+/// block eligible for home-path/SHA/redaction rewriting and restoration.
+pub fn is_anthropic_opaque_tool_block(item: &Value) -> bool {
+    is_anthropic_opaque_tool_use_block(item) || is_anthropic_opaque_tool_result_block(item)
+}
+
+/// Restores virtual paths, redaction placeholders, and masked Git SHAs inside mutable payload
+/// fields (`input` on `server_tool_use`/`mcp_tool_use`; `content` on `code_execution_tool_result`,
+/// `bash_code_execution_tool_result`, `text_editor_code_execution_tool_result`, `mcp_tool_result`)
+/// while leaving identifiers, signatures, encrypted blobs, base64 media payloads, and non-tool
+/// opaque blocks untouched.
+pub fn restore_anthropic_opaque_tool_block(val: &mut Value, id_map: &AttemptIdMap) -> bool {
+    if !id_map.has_text_rewrites() {
+        return false;
+    }
+    if is_anthropic_opaque_tool_use_block(val) {
+        let Some(input) = val.as_object_mut().and_then(|o| o.get_mut("input")) else {
+            return false;
+        };
+        return restore_anthropic_tool_value(input, id_map, false);
+    }
+    if is_anthropic_opaque_tool_result_block(val) {
+        let Some(content) = val.as_object_mut().and_then(|o| o.get_mut("content")) else {
+            return false;
+        };
+        return restore_anthropic_tool_value(content, id_map, true);
+    }
+    false
+}
+
+fn restore_anthropic_tool_value(
+    val: &mut Value,
+    id_map: &AttemptIdMap,
+    is_tool_result: bool,
+) -> bool {
+    match val {
+        Value::String(s) => {
+            if s.is_empty() {
+                return false;
+            }
+            if is_embedded_json_payload(s) {
+                let updated = restore_mapped_text(id_map, s);
+                if updated != *s {
+                    *s = updated;
+                    true
+                } else {
+                    false
+                }
+            } else if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(s) {
+                *s = updated;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for elem in arr {
+                changed |= restore_anthropic_tool_value(elem, id_map, is_tool_result);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let is_base64 = map.get("type").and_then(Value::as_str) == Some("base64");
+            let mut changed = false;
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "signature" | "encrypted_content" | "encrypted_index"
+                ) {
+                    continue;
+                }
+                if is_base64 && k == "data" {
+                    continue;
+                }
+                if is_tool_result
+                    && matches!(
+                        k.as_str(),
+                        "type"
+                            | "id"
+                            | "tool_use_id"
+                            | "parent_tool_use_id"
+                            | "call_id"
+                            | "file_id"
+                            | "error_code"
+                            | "file_type"
+                            | "media_type"
+                    )
+                {
+                    continue;
+                }
+                changed |= restore_anthropic_tool_value(v, id_map, is_tool_result);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {
@@ -320,6 +681,15 @@ pub struct CollectedFlatResponse {
     /// Upstream OpenAI Responses tool namespaces keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_namespaces: BTreeMap<usize, CompactString>,
+    /// Upstream OpenAI Responses item IDs (`msg_...`, `fc_...`, `ctc_...`, `ig_...`) keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub item_ids: BTreeMap<usize, String>,
+    /// Upstream OpenAI Responses `image_generation_call.revised_prompt` keyed by position in `blocks`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_revised_prompts: BTreeMap<usize, String>,
+    /// Positions in `blocks` whose `FlatBlock::Text` carried an upstream `output_text.logprobs` array.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub text_logprobs_blocks: BTreeSet<usize>,
 }
 
 #[derive(Debug)]
@@ -373,6 +743,9 @@ pub struct FlatResultCollector {
     model: String,
     role: FlatRole,
     slots: BTreeMap<u32, BlockAccumulator>,
+    item_meta_ids: BTreeMap<u32, String>,
+    item_revised_prompts: BTreeMap<u32, String>,
+    item_text_logprobs: BTreeSet<u32>,
     search_results: Vec<(Option<String>, Value)>,
     usage: FlatUsage,
     usage_iterations: Option<Vec<Value>>,
@@ -509,6 +882,23 @@ impl FlatResultCollector {
                     citations.push(citation);
                 }
             }
+            FlatStreamEvent::ItemMeta {
+                index,
+                item_id,
+                revised_prompt,
+                has_output_logprobs,
+                upstream_item: _,
+            } => {
+                if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+                    self.item_meta_ids.entry(index).or_insert(id);
+                }
+                if let Some(rp) = revised_prompt.filter(|s| !s.is_empty()) {
+                    self.item_revised_prompts.entry(index).or_insert(rp);
+                }
+                if has_output_logprobs {
+                    self.item_text_logprobs.insert(index);
+                }
+            }
             FlatStreamEvent::TextSignature { index, signature } => {
                 let entry = self.slots.entry(index).or_insert(BlockAccumulator::Text {
                     text: String::new(),
@@ -622,6 +1012,9 @@ impl FlatResultCollector {
         let mut reasoning_item_ids = BTreeMap::new();
         let mut custom_tool_blocks = BTreeSet::new();
         let mut tool_namespaces = BTreeMap::new();
+        let mut item_ids = BTreeMap::new();
+        let mut image_revised_prompts = BTreeMap::new();
+        let mut text_logprobs_blocks = BTreeSet::new();
         let mut has_valid_tool_call = false;
 
         for (idx, slot) in self.slots {
@@ -633,7 +1026,7 @@ impl FlatResultCollector {
                     signature,
                     sealed,
                 } => {
-                    if let Some(id) = item_id {
+                    if let Some(id) = item_id.or_else(|| self.item_meta_ids.get(&idx).cloned()) {
                         reasoning_item_ids.insert(blocks.len(), id);
                     }
                     blocks.push(FlatBlock::Thinking {
@@ -649,8 +1042,15 @@ impl FlatResultCollector {
                     citations,
                 } => {
                     if !text.is_empty() || signature.is_some() {
+                        let pos = blocks.len();
                         if !citations.is_empty() {
-                            text_citations.insert(blocks.len(), citations);
+                            text_citations.insert(pos, citations);
+                        }
+                        if let Some(id) = self.item_meta_ids.get(&idx) {
+                            item_ids.insert(pos, id.clone());
+                        }
+                        if self.item_text_logprobs.contains(&idx) {
+                            text_logprobs_blocks.insert(pos);
                         }
                         blocks.push(FlatBlock::Text {
                             text,
@@ -684,11 +1084,15 @@ impl FlatResultCollector {
                         strip_markdown_json_fence(trimmed).to_owned()
                     };
                     has_valid_tool_call = true;
+                    let pos = blocks.len();
                     if is_custom {
-                        custom_tool_blocks.insert(blocks.len());
+                        custom_tool_blocks.insert(pos);
                     }
                     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
-                        tool_namespaces.insert(blocks.len(), ns);
+                        tool_namespaces.insert(pos, ns);
+                    }
+                    if let Some(id) = self.item_meta_ids.get(&idx) {
+                        item_ids.insert(pos, id.clone());
                     }
                     blocks.push(FlatBlock::ToolCall {
                         call_id,
@@ -698,6 +1102,13 @@ impl FlatResultCollector {
                     });
                 }
                 BlockAccumulator::Media(media) => {
+                    let pos = blocks.len();
+                    if let Some(id) = self.item_meta_ids.get(&idx) {
+                        item_ids.insert(pos, id.clone());
+                    }
+                    if let Some(rp) = self.item_revised_prompts.get(&idx) {
+                        image_revised_prompts.insert(pos, rp.clone());
+                    }
                     blocks.push(FlatBlock::Media(media));
                 }
             }
@@ -722,6 +1133,9 @@ impl FlatResultCollector {
             reasoning_item_ids,
             custom_tool_blocks,
             tool_namespaces,
+            item_ids,
+            image_revised_prompts,
+            text_logprobs_blocks,
         })
     }
 }
@@ -754,10 +1168,12 @@ mod tests {
             cache_creation_input_tokens: Some(300),
             cache_creation_5m_tokens: Some(200),
             cache_creation_1h_tokens: Some(100),
+            openai_write: None,
             reasoning_tokens: Some(30),
             web_search_requests: Some(2),
             image_input_tokens: Some(50),
             image_output_tokens: Some(60),
+            image_tool: None,
         };
 
         // Incoming trailing delta with explicit Some(0) must not clobber established non-zero counts.
@@ -768,10 +1184,12 @@ mod tests {
             cache_creation_input_tokens: Some(0),
             cache_creation_5m_tokens: Some(0),
             cache_creation_1h_tokens: Some(0),
+            openai_write: None,
             reasoning_tokens: Some(0),
             web_search_requests: Some(0),
             image_input_tokens: Some(0),
             image_output_tokens: Some(0),
+            image_tool: None,
         });
 
         assert_eq!(usage.input_tokens, Some(1200));

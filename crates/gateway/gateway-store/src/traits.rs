@@ -1,10 +1,11 @@
 use crate::error::StoreError;
 use crate::models::{
     ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
-    InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
-    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskDynamicRuleRecord,
-    RiskPrincipal, RoutingSnapshot, RpmCheckResult, RpmReservation, ToolContinuationRecord,
-    UpsertDynamicRuleInput, UsageLogRow, ViolationEvent, VmRuntimeRecord,
+    GeminiEnvHostProfile, InflightMeta, KeyRecentCursor, KeyRecentRequestsPage,
+    KeyUsagePeriodBucket, KeyUsagePeriodSpec, RefusalPolicySnapshot, RequestAttemptRow,
+    RequestDebugRow, RiskDynamicRuleRecord, RiskPrincipal, RoutingSnapshot, RpmCheckResult,
+    RpmReservation, ToolContinuationRecord, UpsertDynamicRuleInput, UsageLogRow, ViolationEvent,
+    VmRuntimeRecord,
 };
 use async_trait::async_trait;
 use std::collections::BTreeMap;
@@ -14,8 +15,76 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait AuthStore: Send + Sync {
+    /// Only successful, locally started Claude conversations establish trust.
+    async fn claude_session_known(&self, _digest: &str, _days: i32) -> Result<bool, StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    async fn confirm_claude_session(&self, _digest: &str, _days: i32) -> Result<(), StoreError> {
+        Err(StoreError::NotImplemented("Claude session trust"))
+    }
+
+    fn requires_request_reservation(&self, key: &ApiKeyAuthRecord) -> bool {
+        key.needs_request_hold()
+    }
+
+    /// The outcome of this handle's own reserved request, for as long as it is billed.
+    fn settlement_receipt(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<crate::auth::SettlementOutcome>> {
+        None
+    }
+
+    fn has_request_reservation(&self) -> bool {
+        false
+    }
+
+    async fn reserve_for_dispatch(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _scheduler_id: &str,
+        hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_after_admission(key_id, request_id, hint_clear)
+            .await
+    }
+
+    /// A request-scoped billing handle. None means the last unit is already held or used.
+    /// Implementations without a durable arbiter must not grant a capped request.
+    async fn reserve_request_quota(
+        &self,
+        _key_id: &str,
+        _request_id: &str,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        Err(StoreError::NotImplemented("request quota reservations"))
+    }
+
     fn image_billing_pool(&self) -> Option<&crate::PgPool> {
         None
+    }
+
+    /// A clear Redis hint can save a read, never the durable reservation.
+    async fn reserve_after_admission(
+        &self,
+        key_id: &str,
+        request_id: &str,
+        _hint_clear: bool,
+    ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+        self.reserve_request_quota(key_id, request_id).await
+    }
+
+    /// Only a returned permit replaces the ordinary concurrency step.
+    async fn admit_ingress(
+        &self,
+        key: &ApiKeyAuthRecord,
+        now_ms: u64,
+        _request_id: &str,
+    ) -> Result<(RpmCheckResult, Option<ConcurrencyPermit>), StoreError> {
+        let rpm = self
+            .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+            .await?;
+        Ok((rpm, None))
     }
 
     async fn authenticate_api_key(
@@ -170,8 +239,39 @@ pub trait AuthStore: Send + Sync {
     }
 }
 
+/// Resolve from a live snapshot; a missing overlay preserves normal authorization.
+pub trait KeyScopeOverlay: Send + Sync {
+    fn resolve(
+        &self,
+        _key: &ApiKeyAuthRecord,
+        _snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        None
+    }
+    fn delegate_to_node(&self, _family: scheduler_proto::ModelFamily) -> bool {
+        false
+    }
+}
+
 pub trait FleetSnapshotStore: Send + Sync {
+    fn scope_overlay(&self) -> Option<&dyn KeyScopeOverlay> {
+        None
+    }
+    fn key_scope(
+        &self,
+        key: &ApiKeyAuthRecord,
+        snapshot: &scheduler_proto::ConfigSnapshot,
+    ) -> Option<crate::resource_scope::ScopeOverride> {
+        self.scope_overlay()?.resolve(key, snapshot)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot>;
+    fn routing_for_vendor(
+        &self,
+        snapshot: Arc<RoutingSnapshot>,
+        vendor: &str,
+    ) -> Arc<RoutingSnapshot> {
+        snapshot.for_vendor(vendor)
+    }
     /// Authoritative path to the live `routing.json` watched by this store (SSOT).
     fn routing_file_path(&self) -> Option<std::path::PathBuf> {
         None
@@ -191,6 +291,22 @@ pub trait FleetSnapshotStore: Send + Sync {
         Vec::new()
     }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+    /// Identity and plan of the account behind a node, as the panel's risk scope shows it
+    /// (`id`, `account_id`, `email`, `name`, `platform`, plan). `None` before the first topology
+    /// sync and for nodes without a slot.
+    fn scope_account(&self, _node_key: &str) -> Option<Arc<serde_json::Value>> {
+        None
+    }
+    /// Raw model ids the last probe of a Google account returned (`gemini_env:*`). `None` when it
+    /// has not been probed or the operator switched the account off.
+    fn gemini_models(&self, _node_key: &str) -> Option<Arc<Vec<String>>> {
+        None
+    }
+    /// Runtime OS family and guest home/work paths reported by the Gemini host (`POST /list`)
+    /// for a `gemini_env:*` node. `None` before the first host sync or for non-Gemini nodes.
+    fn gemini_host_profile(&self, _node_key: &str) -> Option<Arc<GeminiEnvHostProfile>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -226,6 +342,11 @@ pub trait LogSink: Send + Sync {
 pub trait RiskDataStore: Send + Sync {
     fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
 
+    /// A cached match alone cannot authorize skipping review after a revocation.
+    async fn confirm_jev_only_exemption(&self, _key_id: &str) -> bool {
+        false
+    }
+
     async fn find_device_or_session_ban(
         &self,
         principal: &RiskPrincipal,
@@ -235,6 +356,16 @@ pub trait RiskDataStore: Send + Sync {
         &self,
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
+
+    /// Take back what the refusal of `request_id` cost its sender, once it is judged a false
+    /// positive: the identity bans and the device cooldown `cooldown` stands for.
+    async fn lift_refusal_penalties(
+        &self,
+        _request_id: &str,
+        _cooldown: Option<&crate::vm2_risk_repo::policy_device_cooldowns::UpstreamMarkerReceipt>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 
     async fn record_session_ban(
         &self,
@@ -270,6 +401,41 @@ pub trait RiskDataStore: Send + Sync {
         _rule_id: &str,
         _detail: &str,
         _now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    async fn trip_chunk_guard(&self, _turn_sha256: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Delete a provisional `refusal_guards` record (e.g., after an LLM judge adjudicates an
+    /// upstream `stop_reason="refusal"` as a benign false positive).
+    async fn remove_refusal_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Delete a `refusal_session_blocks` row associated with a false-positive refusal.
+    async fn remove_refusal_session_block(&self, _session_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Delete a `policy_device_cooldowns` row associated with a false-positive refusal.
+    async fn remove_policy_device_cooldown(&self, _device_id: &str) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Whether an unexpired `refusal_guards` row exists under `fingerprint`. A store that cannot
+    /// tell answers yes, so that nothing of someone else's gets deleted.
+    async fn has_live_guard(&self, _fingerprint: &str) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+
+    /// Delete the chunk row `request_id` wrote, unless a later refusal has written it again.
+    async fn remove_chunk_guard(
+        &self,
+        _fingerprint: &str,
+        _request_id: &str,
     ) -> Result<bool, StoreError> {
         Ok(false)
     }

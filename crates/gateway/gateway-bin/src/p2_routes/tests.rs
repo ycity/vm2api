@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn panel_redaction_rules_words_and_allow_reach_gateway() {
+    use vm2_core::routing::normalize::normalize_redaction;
+
+    let mut config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar", "Public"], "wordsAnyCase": true, "allow": ["PUBLIC", "oc_abcd1234"],
+        "rules": [{"kind": "demo-key", "prefix": " oc_ "}, {"kind": "ref", "regex": "ID=([0-9]+)"}]
+    });
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut body = json!([
+        "oc_aB-1_234.txt oc_1234567 OC_WXYZ1234",
+        "ID=1234 id=5678",
+        "NIGHTJAR Public oc_Abcd1234 oc_abcd12345"
+    ]);
+    let original = body.clone();
+    let (enabled, map) = prepare_redacted_action_body(&routing, &mut body).unwrap();
+    assert!(enabled);
+    assert_eq!(
+        body,
+        json!([
+            "[REDACTED_DEMO_KEY_1].txt oc_1234567 OC_WXYZ1234",
+            "ID=[REDACTED_REF_2] id=5678",
+            "[REDACTED_WORD_3] Public oc_Abcd1234 [REDACTED_DEMO_KEY_4]"
+        ])
+    );
+    gateway_sanitize::redactor::NativeRedactor::restore_json_value(&mut body, &map);
+    assert_eq!(body, original);
+
+    config["wordsAnyCase"] = json!(false);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("NIGHTJAR Nightjar");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "NIGHTJAR [REDACTED_WORD_1]");
+
+    config["words"] = json!(["ref=oc_", "ref"]);
+    config["allow"] = json!(["ref=oc_"]);
+    let routing = json!({"redaction": normalize_redaction(Some(&config)).unwrap()});
+    let mut text = json!("ref=oc_abcdefgh ref=oc_");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "ref=[REDACTED_DEMO_KEY_1] ref=oc_");
+}
+
+#[test]
+fn panel_redaction_re2_ascii_classes_and_quoted_literals() {
+    let config = json!({
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [
+            {"regex": r"\bABCD\b"}, {"regex": r"tag=[\w-]+"}, {"regex": r"\Q.a+b\E"},
+            {"regex": r"\B[\W]\D\S\s\d"}
+        ]
+    });
+    let saved = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap();
+    let mut text = json!("中文ABCD tag=a-b中文 .a+b 中１\u{3000} 3");
+    prepare_redacted_action_body(&json!({"redaction": saved}), &mut text).unwrap();
+    assert_eq!(
+        text,
+        "中文[REDACTED_CUSTOM_1] [REDACTED_CUSTOM_2]中文 [REDACTED_CUSTOM_3] [REDACTED_CUSTOM_4]"
+    );
+
+    for (pattern, literal) in [
+        (r"\<TOKEN\>", "<TOKEN>"),
+        ("[a&&b]+", "a&&b"),
+        ("[a~~b]+", "a~~b"),
+        ("a&b~c", "a&b~c"),
+        ("[^&]{4}", "abcd"),
+    ] {
+        let re = gateway_sanitize::redactor::compile_panel_rule("", pattern).unwrap();
+        assert_eq!(
+            re.find(literal).map(|m| m.as_str()),
+            Some(literal),
+            "{pattern}"
+        );
+    }
+}
+
+#[test]
+fn panel_redaction_preserves_action_references_and_image_data_only() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "rules": [{"prefix": "file_"}, {"regex": "[A-Za-z0-9+/]{32,}"}]
+    }});
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let uri = format!("data:image/png;base64,{data}");
+    let mut body = json!({
+        "file_id": "file_abcdefgh", "file_ids": ["file_abcdefgh"],
+        "image": data, "image_url": "data: file_abcdefgh",
+        "images": [
+            {"image_url": "sediment://file_abcdefgh"}, {"image_url": data},
+            {"source": {"type": "base64", "media_type": "image/png", "data": data}}
+        ],
+        "reference_images": [uri], "mask": {"image_url": {"url": uri}},
+        "input": [{"content": [{"image_url": data}]}],
+        "prompt": {"variables": {"image_url": data}}, "instructions": data,
+        "text": "sediment://file_abcdefgh", "metadata": {"file_id": "file_abcdefgh", "image_url": data},
+        "tools": [{"arguments": {"file_id": "file_abcdefgh", "image_url": data}}]
+    });
+    let original = body.clone();
+    prepare_redacted_action_body(&routing, &mut body).unwrap();
+    for key in [
+        "file_id",
+        "file_ids",
+        "image",
+        "images",
+        "mask",
+        "reference_images",
+        "image_url",
+        "input",
+    ] {
+        assert_eq!(body[key], original[key]);
+    }
+    for value in [
+        &body["instructions"],
+        &body["text"],
+        &body["metadata"]["file_id"],
+    ] {
+        assert!(value.as_str().unwrap().contains("[REDACTED_"));
+    }
+    let arguments = &body["tools"][0]["arguments"];
+    assert_eq!(arguments["file_id"], body["metadata"]["file_id"]);
+    for field in [&body["prompt"]["variables"], &body["metadata"], arguments] {
+        assert_eq!(field["image_url"], body["instructions"]);
+    }
+}
+
+#[test]
+fn panel_redaction_bad_regex_rejected_on_save_and_fails_closed_on_load() {
+    for pattern in ["(?=demo)", "a*"] {
+        let config = json!({
+            "enabled": true, "secrets": false, "personal": false, "rules": [{"regex": pattern}]
+        });
+        let error = vm2_panel::routing::validate::redaction_strict(Some(&config)).unwrap_err();
+        assert_eq!(error.code, "invalid_redaction_config");
+        assert!(error.message.contains("redaction.rules[0].regex"));
+
+        let saved = vm2_core::routing::normalize::normalize_redaction(Some(&config)).unwrap();
+        let routing = json!({"redaction": saved});
+        let error = prepare_redacted_action_body(&routing, &mut json!("demo")).unwrap_err();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[test]
+fn native_redaction_fields_keep_existing_matching_and_placeholders() {
+    let routing = json!({"redaction": {
+        "enabled": true, "secrets": false, "personal": false,
+        "words": ["Nightjar"], "words_any_case": true, "allowlist": ["Nightjar"],
+        "custom_rules": [{"mode": "prefix", "pattern": "oc_"}]
+    }});
+    let mut text = json!("oc_1.2 Nightjar NIGHTJAR");
+    prepare_redacted_action_body(&routing, &mut text).unwrap();
+    assert_eq!(text, "[[KIN_REDACT_0001]] Nightjar [[KIN_REDACT_0002]]");
+}
+
+#[test]
 fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {
     let models = default_gpt_seed_models();
     assert_eq!(models[0]["id"], "gpt-6.3-astra");
@@ -49,6 +203,37 @@ fn action_pre_dispatch_text_preserves_prompt_ahead_of_large_multipart_images_and
     assert!(search_extracted.contains("additional search query"));
     assert!(search_extracted.contains("command search term"));
     assert!(search_extracted.contains("opened target"));
+}
+
+#[test]
+fn multipart_image_edit_integer_fields_pass_the_image_key_checks() {
+    let parse = |partial_images: &str| {
+        let mut raw = Vec::new();
+        for (name, value) in [
+            ("model", "gpt-image-2.6-sunburst"),
+            ("prompt", "Add a hat"),
+            ("stream", "true"),
+            ("partial_images", partial_images),
+            ("output_compression", "80"),
+        ] {
+            raw.extend_from_slice(
+                format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        raw.extend_from_slice(
+            b"--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n0000\r\n--b--\r\n",
+        );
+        let body = normalize_image_edit_body(&raw, "multipart/form-data; boundary=b", false)
+            .expect("multipart image edit must parse");
+        let model = gateway_ir::resolve_image_model("gpt-image-2.6-sunburst").unwrap();
+        ImageRequest::parse(body, model, "/v1/images/edits").is_ok()
+    };
+    assert!(parse("2"));
+    assert!(!parse("1.5"));
+    assert!(!parse("4"));
 }
 
 #[test]
@@ -443,6 +628,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
@@ -458,6 +644,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             protocol: CompactString::from(protocol),
             machine_id: None,
             session_id: CompactString::const_new("sess_unbound_api"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -530,6 +717,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             origin_pool_id: p_origin,
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: Vec::new(),
                 image_model_ids: None,
                 api_key_id: pool_key.id.clone(),
                 pool_binding_mode: p_mode,
@@ -545,6 +733,7 @@ async fn unbound_api_category_key_explains_via_virtual_api_pool() {
             protocol: CompactString::from(pproto),
             machine_id: None,
             session_id: CompactString::const_new("sess_pool_gem"),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
@@ -831,12 +1020,30 @@ fn codex_image_stream_usage_extraction_and_quota_header_forwarding() {
     let event_json = format!(
         r#"{{"type":"image_generation.completed","b64_json":"{big_b64}","usage":{{"input_tokens":120,"output_tokens":340,"total_tokens":460,"input_tokens_details":{{"text_tokens":20,"image_tokens":100}},"output_tokens_details":{{"image_tokens":340}}}}}}"#
     );
-    let (usage_opt, has_err) =
-        extract_codex_image_stream_usage(&event_json).expect("usage extracted");
-    assert!(!has_err);
-    let usage = usage_opt.expect("usage object");
+    let mut evidence = CodexImageStreamEvidence::default();
+    evidence.observe(None, &event_json);
+    assert!(evidence.delivered());
+    let usage = evidence.usage.expect("usage object");
     assert_eq!(usage["input_tokens_details"]["image_tokens"], 100);
     assert_eq!(usage["output_tokens_details"]["image_tokens"], 340);
+
+    let mut partial = CodexImageStreamEvidence::default();
+    for data in [
+        r#"{"type":"image_generation.partial_image","partial_image_b64":"a"}"#,
+        "[DONE]",
+        r#"{"usage":{}}"#,
+        r#"{"type":"image_generation.completed","b64_json":""}"#,
+    ] {
+        partial.observe(None, data);
+        assert!(!partial.delivered());
+    }
+    partial.observe(
+        Some("image_edit.completed"),
+        r#"{"url":"https://example.invalid/image"}"#,
+    );
+    assert!(partial.delivered());
+    partial.observe(Some("error"), r#"{"message":"broken"}"#);
+    assert!(!partial.delivered());
 
     let mut src = HeaderMap::new();
     src.insert(
@@ -1046,6 +1253,19 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     assert!(resp_sse.contains("event: response.completed\n"));
     assert!(!resp_sse.contains("[DONE]"));
 
+    // A GIF product keeps its own MIME label.
+    let gif = json!({ "output_format": "gif", "data": [{ "b64_json": "R0lG" }] });
+    let ImageBridgeRendered::Json(gif_chat) =
+        render_image_model_answer(WireProtocol::OpenAiChat, &gif, "gpt-image-2", false, false)
+            .unwrap()
+    else {
+        panic!("expected chat JSON");
+    };
+    assert_eq!(
+        gif_chat["choices"][0]["message"]["content"],
+        "![image 1](data:image/gif;base64,R0lG)"
+    );
+
     // 5. Empty upstream data -> upstream_invalid_body
     let empty_err = render_image_model_answer(
         WireProtocol::OpenAiChat,
@@ -1056,20 +1276,6 @@ fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
     )
     .unwrap_err();
     assert_eq!(empty_err.code, "upstream_invalid_body");
-
-    // 6. Stream errors
-    let chat_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiChat,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(chat_err_sse.starts_with("data: ") && chat_err_sse.contains("\"code\":\"boom\""));
-    let resp_err_sse = render_image_model_stream_error(
-        WireProtocol::OpenAiResponses,
-        &json!({ "error": { "code": "boom", "message": "failed" } }),
-    );
-    assert!(
-        resp_err_sse.starts_with("event: error\n") && resp_err_sse.contains("\"code\":\"boom\"")
-    );
 }
 
 #[tokio::test]
@@ -1276,6 +1482,28 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     }
     #[async_trait::async_trait]
     impl AuthStore for StubAuth {
+        async fn read_setting_json(&self, key: &str) -> Result<Option<Value>, StoreError> {
+            Ok((key == "model_policy").then(|| {
+                json!({"models": {
+                    "claude-opus-5-5": {
+                        "display_name": "Opus 5.5",
+                        "family": "opus",
+                        "capabilities": {
+                            "context_window": 1_000_000,
+                            "supports_1m": true,
+                            "thinking_mode": "adaptive_only",
+                            "supports_adaptive": true,
+                            "requires_adaptive": true,
+                            "supports_effort": true,
+                            "supports_context_management": true
+                        },
+                        "params": {"max_tokens_cap": 128_000}
+                    },
+                    "claude-opus-5.6": {"display_name": "Manual"},
+                    "claude-opus-5-6": {"params": {"max_tokens_cap": 7777}}
+                }})
+            }))
+        }
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -1294,7 +1522,10 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
     }
 
-    struct StubFleet;
+    #[derive(Default)]
+    struct StubFleet {
+        gemini_probed: std::sync::atomic::AtomicBool,
+    }
     impl FleetSnapshotStore for StubFleet {
         fn routing(&self) -> Arc<RoutingSnapshot> {
             Arc::new(RoutingSnapshot::default())
@@ -1313,6 +1544,17 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         }
         fn read_token_cached(&self, _path: &Path) -> Result<Arc<str>, StoreError> {
             Err(StoreError::NotFound("unused".to_owned()))
+        }
+        fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+            if !self.gemini_probed.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let ids: &[&str] = match node_key {
+                "gemini_env:a" => &["gemini-3.1-pro-low", "gemini-3.1-pro-high"],
+                "gemini_env:b" => &["claude-opus-5-5-high", "gemini-2.5-flash"],
+                _ => return None,
+            };
+            Some(Arc::new(ids.iter().map(|id| (*id).to_owned()).collect()))
         }
     }
 
@@ -1415,6 +1657,31 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         ..PoolConfig::default()
     };
 
+    let gemini = |id: &str| {
+        let key = format!("gemini_env:{id}");
+        make_node(&key, NodeType::GeminiEnv, id, Provider::Google, None)
+    };
+    let gemini_pool = |pool: &'static str, envs: &[&str]| PoolConfig {
+        id: CompactString::const_new(pool),
+        enabled: true,
+        provider_scope: ProviderScope::Google,
+        members: envs
+            .iter()
+            .map(|id| PoolMemberConfig {
+                node_key: CompactString::from(format!("gemini_env:{id}")),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::from(*id),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 0,
+            })
+            .collect(),
+        ..PoolConfig::default()
+    };
+
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep-models-scope"),
@@ -1422,8 +1689,12 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            nodes: vec![codex_pro, codex_free, claude_vm],
-            pools: vec![pool_openai],
+            nodes: vec![codex_pro, codex_free, claude_vm, gemini("a"), gemini("b")],
+            pools: vec![
+                pool_openai,
+                gemini_pool("__virtual_gemini__", &["a", "b"]),
+                gemini_pool("pool_gem_a", &["a"]),
+            ],
             ..Default::default()
         },
         active_sticky_bindings: vec![],
@@ -1434,6 +1705,16 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     });
 
     let mut keys = std::collections::HashMap::new();
+    keys.insert(
+        "k_claude".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_claude"),
+            status: CompactString::const_new("active"),
+            allowed_vms: vec![CompactString::const_new("vm-claude-1")],
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "anthropic" })),
+            ..Default::default()
+        },
+    );
     keys.insert(
         "k_oai".to_owned(),
         ApiKeyAuthRecord {
@@ -1485,8 +1766,34 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
         },
     );
 
+    keys.insert(
+        "k_gem".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "oauth", "group_type": "gemini" })),
+            ..Default::default()
+        },
+    );
+    keys.insert(
+        "k_gem_a".to_owned(),
+        ApiKeyAuthRecord {
+            id: CompactString::const_new("ak_gem_a"),
+            status: CompactString::const_new("active"),
+            allowed_pool_ids: vec![CompactString::const_new("pool_gem_a")],
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "gemini",
+                "pool_binding_mode": "strict_pool",
+                "default_pool_id": "pool_gem_a"
+            })),
+            ..Default::default()
+        },
+    );
+
     let auth: Arc<dyn AuthStore> = Arc::new(StubAuth { keys });
-    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+    let stub_fleet = Arc::new(StubFleet::default());
+    let fleet: Arc<dyn FleetSnapshotStore> = stub_fleet.clone();
     let log: Arc<dyn LogSink> = Arc::new(StubLog);
     let crag = Arc::new(CragUdsClient::new(
         std::env::temp_dir(),
@@ -1516,8 +1823,6 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     };
     let state = GatewayHttpState::new(
         Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-        crate::config::DataplaneMode::All,
-        "127.0.0.1:1",
         Some(dp.clone()),
     );
 
@@ -1541,6 +1846,63 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
             (status, val)
         }
     };
+
+    let (st, v) = call("k_claude", ModelsEndpointRoute::ListOpenAi { v1: true }).await;
+    assert_eq!(st, StatusCode::OK);
+    for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"] {
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.iter().filter(|row| row["id"] == id).count(), 1, "{id}");
+        let row = data.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["max_input_tokens"], 1_000_000);
+        assert_eq!(
+            row["capabilities"]["image_input"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["pdf_input"]["supported"], true, "{id}");
+        assert_eq!(
+            row["capabilities"]["structured_outputs"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(
+            row["capabilities"]["context_management"]["supported"], true,
+            "{id}"
+        );
+        assert_eq!(row["capabilities"]["thinking"]["supported"], true, "{id}");
+        if id == "claude-opus-5-6" {
+            assert_eq!(row["display_name"], "Manual");
+            assert_eq!(row["max_tokens"], 7777);
+        } else {
+            assert_eq!(row["max_tokens"], 128_000);
+        }
+        assert_eq!(gateway_proto::min_cacheable_tokens(id), 512);
+    }
+
+    // Single-model lookup (`GET /v1/models/claude-opus-5-6`) must expose the same vision capability.
+    {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer k_claude"),
+        );
+        let uri: Uri = "/v1/models/claude-opus-5-6".parse().unwrap();
+        let resp = handle_models_route(
+            &state,
+            &dp,
+            ModelsEndpointRoute::Single { v1beta: false },
+            Some("claude-opus-5-6".to_owned()),
+            &hdrs,
+            &uri,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let single: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(single["id"], "claude-opus-5-6");
+        assert_eq!(single["capabilities"]["image_input"]["supported"], true);
+        assert_eq!(single["capabilities"]["pdf_input"]["supported"], true);
+    }
 
     // 1. OpenAI key calling /v1beta/models MUST NOT leak Gemini models
     let (st, v) = call("k_oai", ModelsEndpointRoute::ListGeminiV1Beta).await;
@@ -1600,4 +1962,120 @@ async fn models_catalog_enforces_v1beta_group_isolation_strict_pool_override_and
     assert!(res_ids.iter().any(|id| id.starts_with("gpt-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("claude-")));
     assert!(!res_ids.iter().any(|id| id.starts_with("gemini-")));
+
+    // 6. Gemini models come from what the key's own accounts were probed to offer, minus the ones
+    // switched off by the policy. Without probe data the policy list stands in.
+    let list = |key: &'static str, route: ModelsEndpointRoute| {
+        let call = &call;
+        async move {
+            let (st, v) = call(key, route).await;
+            assert_eq!(st, StatusCode::OK);
+            let (rows, field) = match v["data"].as_array() {
+                Some(rows) => (rows, "id"),
+                None => (v["models"].as_array().unwrap(), "name"),
+            };
+            rows.iter()
+                .map(|m| m[field].as_str().unwrap().replace("models/", ""))
+                .collect::<std::collections::BTreeSet<_>>()
+        }
+    };
+    let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+    let v1 = || ModelsEndpointRoute::ListOpenAi { v1: true };
+    for key in ["k_gem", "k_gem_a"] {
+        let fallback = list(key, v1()).await;
+        assert!(fallback.contains("gemini-4-neon"), "{key}: {fallback:?}");
+        assert!(
+            !fallback.contains("gemini-2.5-flash"),
+            "{key}: {fallback:?}"
+        );
+    }
+    stub_fleet
+        .gemini_probed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for route in [v1(), ModelsEndpointRoute::ListGeminiV1Beta] {
+        assert_eq!(
+            list("k_gem", route).await,
+            set(&["anti-claude-opus-5-5", "gemini-3.1-pro"])
+        );
+        assert_eq!(list("k_gem_a", route).await, set(&["gemini-3.1-pro"]));
+    }
+}
+
+#[tokio::test]
+async fn pool_exhaustion_reply_is_pool_busy_without_node_details() {
+    use scheduler_proto::{DecisionExplain, ExcludeReason, ExcludedEntry, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(86_400),
+        explain: Box::new(DecisionExplain {
+            excluded: vec![ExcludedEntry {
+                pool_id: "__virtual_codex__".into(),
+                node: "codex_vm:vm-7".into(),
+                reason: ExcludeReason::QuotaExhausted,
+                detail: "7d".to_owned(),
+                transient_ban: None,
+            }],
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "60");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "pool_overloaded");
+    assert_eq!(body["error"]["message"], "号池负载过高，稍后再试");
+    let text = body.to_string();
+    for leaked in ["vm-7", "__virtual_codex__", "details", "no eligible"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+}
+
+#[tokio::test]
+async fn daily_image_limit_reply_names_the_limit_and_the_reset() {
+    use scheduler_proto::{DecisionExplain, ScheduleError};
+
+    let response = schedule_error_to_response(ScheduleError::PoolExhausted {
+        retry_after_sec: Some(76_800),
+        explain: Box::new(DecisionExplain {
+            daily_image_limit_exhausted: true,
+            ..Default::default()
+        }),
+    });
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "76800");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "daily_image_limit");
+}
+
+#[test]
+fn codex_op_headers_drop_workspace_metadata_only_when_asked() {
+    let turn = json!({"session_id": "s1", "workspaces": {"/srv/secret-repo": {
+        "associated_remote_urls": {"origin": "https://example.invalid/secret-repo"},
+        "latest_git_commit_hash": "c0ffee",
+        "has_changes": true
+    }}});
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_str(&turn.to_string()).unwrap(),
+    );
+    let sent = |strip, scope| {
+        let out = build_sanitized_codex_op_headers(&headers, false, strip, "cvm1", scope);
+        serde_json::from_str::<serde_json::Value>(&out["x-codex-turn-metadata"]).unwrap()
+    };
+    assert_eq!(sent(false, None), turn);
+    assert_eq!(sent(true, None), json!({"session_id": "s1"}));
+
+    // Key isolation rewrites the same header; both settings apply together.
+    let routing = json!({"codex": {"session_isolation_by_key": true}});
+    let scope = gateway_platform::codex_oauth::CodexKeyScope::from_routing(&routing, "key-a");
+    assert_eq!(
+        sent(true, scope),
+        json!({"session_id": scope.unwrap().id("s1")})
+    );
 }

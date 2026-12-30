@@ -7,13 +7,16 @@ use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
-    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
-    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
-    parse_retry_after_sec, to_scheduler_quota_headers_with_context,
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent,
+    apply_upstream_attempt_response_telemetry, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event, parse_retry_after_sec,
+    to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
+use gateway_platform::gemini_native::normalize_gemini_model_and_effort;
+use gateway_platform::google_interactions::resolve_google_ai_plan_model;
 use gateway_proto::{CacheTtl, ClaudeCodeSpec, SpecRegistry, SseMode, global_spec_registry};
 use gateway_risk::PreDispatchGate;
 use gateway_store::{
@@ -27,7 +30,7 @@ use http::{HeaderMap, StatusCode};
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{AcquireResponse, AffinityWhy, ErrorClass, NodeKey, NodeType};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::mpsc;
 
 pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
@@ -117,7 +120,7 @@ impl Default for FailoverConfig {
             provider_result_v2: true,
             tls_mode: UpstreamTlsMode::Default,
             keep_session_home: false,
-            signature_repair: false,
+            signature_repair: true,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
             cancel_drain_timeout_ms: DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
@@ -142,6 +145,15 @@ fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
 }
 
 impl FailoverConfig {
+    /// Before reading the model only the ingress ceiling is known. The selected
+    /// vendor's deadline includes time already spent reading and authenticating.
+    pub fn before_classification(&self, routing: &serde_json::Value) -> Self {
+        if routing.get("vendors").is_some() {
+            self.clone()
+        } else {
+            self.resolve_with_routing(routing)
+        }
+    }
     #[inline]
     pub fn effective_account_cap(&self) -> usize {
         self.max_accounts_per_request
@@ -185,7 +197,7 @@ impl FailoverConfig {
         }
         if let Some(n) = fo
             .get("same_account_retry_max_hop_ms")
-            .and_then(json_positive_u64)
+            .and_then(json_nonneg_u64)
         {
             out.same_account_retry_max_hop_ms = n;
         }
@@ -328,7 +340,129 @@ pub type CodexPerSlotRefreshHook = Arc<
         + Sync,
 >;
 
+pub type LiveProbe = dyn Fn(
+        &HeaderMap,
+        &serde_json::Value,
+        gateway_proto::health_probe::HealthProbeProtocol,
+        Option<bool>,
+        &str,
+    ) -> Result<Option<gateway_proto::health_probe::HealthProbeDecision>, ()>
+    + Send
+    + Sync;
+
+/// Synchronous hook notified whenever a Claude VM observes pre-commit `auth_dead` / ban telemetry,
+/// allowing the control plane to run same-`/24` subnet cascade alerting & protective pausing.
+pub type ClaudeAuthDeadHook = Arc<dyn Fn(&NodeKey, &str) + Send + Sync>;
+
+const MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES: usize = 8;
+
+#[derive(Clone)]
+struct CachedAnthropicSanitizerEntry {
+    snapshot: Weak<gateway_store::RoutingSnapshot>,
+    config: Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>,
+}
+
+/// Snapshot-keyed cache for parsed [`gateway_sanitize::anthropic::AnthropicSanitizerConfig`].
+///
+/// Keying by [`Weak<gateway_store::RoutingSnapshot>`] guarantees:
+/// - Zero ABA: while a `Weak` remains cached, the underlying `ArcInner` heap allocation cannot be
+///   freed or reused at the same address, and `weak_count >= 1` also blocks in-place `Arc::get_mut`.
+/// - Immediate refresh on reload: newly published `Arc<RoutingSnapshot>` instances always have a
+///   distinct allocation address and immediately parse once while pruning dead `Weak` entries.
+/// - Zero stale payload retention: dropping an old `Arc<RoutingSnapshot>` immediately frees its
+///   `raw: serde_json::Value` without waiting for cache eviction.
+/// - Zero per-request copy: hits only perform a wait-free `ArcSwap::load`, pointer comparison, and
+///   `Arc::clone` of the shared config.
+pub(crate) struct AnthropicSanitizerConfigCache {
+    entries: arc_swap::ArcSwap<Vec<CachedAnthropicSanitizerEntry>>,
+    write_lock: parking_lot::Mutex<()>,
+}
+
+impl Default for AnthropicSanitizerConfigCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnthropicSanitizerConfigCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: arc_swap::ArcSwap::from_pointee(Vec::new()),
+            write_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn get_or_parse(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.get_or_parse_with(
+            routing_snap,
+            gateway_sanitize::anthropic::AnthropicSanitizerConfig::from_routing_json,
+        )
+    }
+
+    pub(crate) fn get_or_parse_with<F>(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+        parse: F,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig>
+    where
+        F: FnOnce(&serde_json::Value) -> gateway_sanitize::anthropic::AnthropicSanitizerConfig,
+    {
+        let target_ptr = Arc::as_ptr(routing_snap);
+        {
+            let entries = self.entries.load();
+            if let Some(hit) = entries
+                .iter()
+                .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+            {
+                return Arc::clone(&hit.config);
+            }
+        }
+
+        let _guard = self.write_lock.lock();
+        let current = self.entries.load();
+        if let Some(hit) = current
+            .iter()
+            .find(|entry| std::ptr::eq(entry.snapshot.as_ptr(), target_ptr))
+        {
+            return Arc::clone(&hit.config);
+        }
+
+        let parsed = Arc::new(parse(&routing_snap.raw));
+        let mut next: Vec<CachedAnthropicSanitizerEntry> = current
+            .iter()
+            .filter(|entry| entry.snapshot.strong_count() > 0)
+            .cloned()
+            .collect();
+        if next.len() >= MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES {
+            let drop_count = next.len() + 1 - MAX_ANTHROPIC_SANITIZER_CACHE_ENTRIES;
+            next.drain(..drop_count);
+        }
+        next.push(CachedAnthropicSanitizerEntry {
+            snapshot: Arc::downgrade(routing_snap),
+            config: Arc::clone(&parsed),
+        });
+        self.entries.store(Arc::new(next));
+        parsed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.entries.load().len()
+    }
+}
+
+/// `true` when the administrator switched off the Gemini model a caller asked for, in any spelling.
+pub type GeminiModelDisabled = dyn Fn(&str) -> bool + Send + Sync;
+
 pub struct FailoverRunner {
+    pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
+    pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
+    /// The panel's model policy. Unset (no control plane) = nothing is switched off.
+    pub gemini_model_disabled: std::sync::OnceLock<Arc<GeminiModelDisabled>>,
+    pub claude_auth_dead_hook: std::sync::OnceLock<ClaudeAuthDeadHook>,
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
     fleet_store: Arc<dyn FleetSnapshotStore>,
@@ -344,23 +478,158 @@ pub struct FailoverRunner {
     observability: Option<Arc<dyn SidebandObservabilitySink>>,
     sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
     unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    anthropic_sanitizer_cache: Arc<AnthropicSanitizerConfigCache>,
     sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
     conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
     pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    non_resumable_tool_continuations: Arc<crate::unified::NonResumableToolContinuationStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_conversation_lineage: Arc<crate::unified::GeminiConversationLineageStore>,
+    gemini_system_prefix_affinity: Arc<crate::unified::GeminiSystemPrefixAffinityStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    session_home_paths: Arc<crate::unified::SessionHomePathStore>,
+    session_brands: Arc<crate::unified::SessionBrandStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
+    prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
 }
 
+/// The account's kernel refuses longer model names. The switch is not asked about them: reading one
+/// takes it time in proportion to its length.
+const MAX_GOOGLE_MODEL_NAME: usize = 128;
+
+/// Old names the account's kernel turns into another model and the switch does not know, or knows
+/// only without a tier suffix (`nano-banana-3`). Copied from `normalize_known_base_alias` in
+/// `src/models.rs` of `antigravity-cli-proxy`, without the renames the switch reads by itself.
+/// A rename added there has to be added here, or the old name reaches a model that is switched off.
+const KERNEL_RENAMED_MODELS: [(&str, &str); 8] = [
+    ("nano-banana-2", "gemini-3.1-flash-image"),
+    ("nano-banana-3", "gemini-nano-banana-3"),
+    ("nano-banana-3-preview", "gemini-nano-banana-3"),
+    ("claude-4-6-opus", "claude-opus-4-6"),
+    ("claude-4-6-sonnet", "claude-sonnet-4-6"),
+    ("claude-4-5-sonnet", "claude-sonnet-4-5"),
+    ("claude-4-5-haiku", "claude-haiku-4-5"),
+    ("claude-5-5-opus", "claude-opus-5-5"),
+];
+
+/// The model the kernel makes of an old name, and the tier suffix the name carried. Same order as
+/// the kernel's `parse_model_spec`; the caller has taken off what comes before the tier.
+fn kernel_renamed_model(name: &str) -> Option<(&'static str, Option<&'static str>)> {
+    let lower = name.to_ascii_lowercase();
+    let mut base = lower.strip_prefix("ag-").unwrap_or(&lower).to_owned();
+    // `claude-4.6-opus`. The kernel looks at dots between digits only; no model has one elsewhere.
+    if base.starts_with("claude-") {
+        base = base.replace('.', "-");
+    }
+    let renamed = |base: &str| {
+        KERNEL_RENAMED_MODELS
+            .iter()
+            .find(|(old, _)| *old == base)
+            .map(|(_, new)| *new)
+    };
+    if let Some(model) = renamed(&base) {
+        return Some((model, None));
+    }
+    [
+        "extra-high",
+        "minimal",
+        "medium",
+        "xhigh",
+        "high",
+        "low",
+        "max",
+    ]
+    .into_iter()
+    .find_map(|tier| {
+        let base = base.strip_suffix(tier)?.strip_suffix('-')?;
+        Some((renamed(base)?, Some(tier)))
+    })
+}
+
+/// An old name in parentheses form under the kernel's name for it, parentheses as written. The switch
+/// reads `(auto)` as a tier, which the sender's normalization does not pass on.
+fn renamed_with_parentheses(name: &str) -> Option<String> {
+    fn without_1m(name: &str) -> &str {
+        let name = name.trim();
+        name.strip_suffix("[1m]")
+            .or_else(|| name.strip_suffix("[1M]"))
+            .unwrap_or(name)
+            .trim()
+    }
+    let name = without_1m(name);
+    let (stem, parentheses) = name.split_at(name.rfind('(')?);
+    let stem = without_1m(stem);
+    let stem = stem
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("anti-"))
+        .map_or(stem, |_| &stem[5..]);
+    let (model, _) = kernel_renamed_model(stem)?;
+    Some(format!("{model}{parentheses}"))
+}
+
+/// Whether `model`, or any name the senders make of it on the way to a Google account, is switched
+/// off. The switch reads fewer spellings than the senders do, so it is asked about their names too.
+/// Each sender drops a marker once, so eight rounds see every name one of them can end up with.
+fn reaches_disabled_gemini_model(model: &str, disabled: &GeminiModelDisabled) -> bool {
+    // All the switch reads of a path. Taken here so that a long path costs it nothing.
+    fn last_segment(name: &str) -> &str {
+        let name = name.trim();
+        name.split('/')
+            .rfind(|part| !part.is_empty())
+            .unwrap_or(name)
+            .trim()
+    }
+    let mut name = model.to_owned();
+    let mut effort: Option<String> = None;
+    for _ in 0..8 {
+        let segment = last_segment(&name);
+        let ask = |name: &str, effort: Option<&str>| match effort {
+            Some(effort) => disabled(&format!("{name}({effort})")),
+            None => disabled(name),
+        };
+        let asked = segment.len() <= MAX_GOOGLE_MODEL_NAME
+            && (ask(segment, effort.as_deref())
+                || kernel_renamed_model(segment)
+                    .is_some_and(|(model, tier)| ask(model, effort.as_deref().or(tier)))
+                || renamed_with_parentheses(segment).is_some_and(|name| disabled(&name)));
+        if asked || resolve_google_ai_plan_model(&name).is_some_and(|(spec, _)| disabled(spec.id)) {
+            return true;
+        }
+        let (mut next, implied) = normalize_gemini_model_and_effort(&name);
+        // `auto` is no tier of its own: the switch would read it as `medium`.
+        effort = effort.or(implied.filter(|e| e != "auto"));
+        if next == name {
+            // The account's kernel drops these too when the gateway leaves them in place.
+            let lower = name.to_ascii_lowercase();
+            let Some(end) = lower
+                .strip_suffix(')')
+                .and_then(|s| s.rfind('('))
+                .or_else(|| lower.strip_suffix("-latest").map(str::len))
+                .or_else(|| lower.strip_suffix("-thinking").map(str::len))
+            else {
+                return false;
+            };
+            next = name[..end].trim().to_owned();
+        }
+        name = next;
+        if last_segment(&name).len() > MAX_GOOGLE_MODEL_NAME {
+            return false;
+        }
+    }
+    false
+}
+
 impl FailoverRunner {
+    pub fn configure_tool_history(&self, routing: &serde_json::Value) {
+        self.tool_history.lock().configure(routing);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<SchedulerEngine>,
@@ -410,6 +679,10 @@ impl FailoverRunner {
             Arc::clone(&api_direct_client),
         ));
         Self {
+            live_probe: std::sync::OnceLock::new(),
+            gemini_model_disabled: std::sync::OnceLock::new(),
+            claude_auth_dead_hook: std::sync::OnceLock::new(),
+            tool_history: Arc::default(),
             engine,
             auth_store,
             fleet_store,
@@ -425,6 +698,7 @@ impl FailoverRunner {
             observability: None,
             sticky_rejected_betas: DashMap::new(),
             unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            anthropic_sanitizer_cache: Arc::new(AnthropicSanitizerConfigCache::new()),
             sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
                 gateway_proto::SanitizerPrefixCache::new(),
             )),
@@ -433,23 +707,39 @@ impl FailoverRunner {
             )),
             quota_reads: Arc::default(),
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            non_resumable_tool_continuations: Arc::new(
+                crate::unified::NonResumableToolContinuationStore::new(),
+            ),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_conversation_lineage: Arc::new(
                 crate::unified::GeminiConversationLineageStore::new(),
             ),
+            gemini_system_prefix_affinity: Arc::new(
+                crate::unified::GeminiSystemPrefixAffinityStore::new(),
+            ),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            session_home_paths: Arc::new(crate::unified::SessionHomePathStore::new()),
+            session_brands: Arc::new(crate::unified::SessionBrandStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
+            prompt_translator: None,
             config,
         }
     }
 
     pub fn with_codex_client(mut self, codex_client: Arc<CodexUdsClient>) -> Self {
         self.codex_client = codex_client;
+        self
+    }
+
+    /// Share Codex file ownership through state Redis instead of process memory.
+    pub fn with_codex_file_cache(mut self, cache: Arc<gateway_store::GatewayCache>) -> Self {
+        self.codex_files =
+            Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default().with_cache(cache));
         self
     }
 
@@ -520,6 +810,22 @@ impl FailoverRunner {
         self
     }
 
+    /// Attach the `claude-translation` plugin: Step 2 lets it rewrite the current user turn of
+    /// requests bound for Claude Code slots.
+    pub fn with_prompt_translator(
+        mut self,
+        translator: Arc<dyn crate::prompt_translation::PromptTranslator>,
+    ) -> Self {
+        self.prompt_translator = Some(translator);
+        self
+    }
+
+    pub fn prompt_translator(
+        &self,
+    ) -> Option<&Arc<dyn crate::prompt_translation::PromptTranslator>> {
+        self.prompt_translator.as_ref()
+    }
+
     pub fn codex_degraded_passive_hook(
         &self,
     ) -> Option<&crate::codex_degraded::CodexDegradedPassiveHook> {
@@ -571,12 +877,20 @@ impl FailoverRunner {
             body_snippet,
             crate::quota_headers::ResponseSample::Codex(now_ms, grant),
         );
-        if result.is_some_and(|batch| batch.updated == 0)
-            || !engine
-                .config_snapshot()
-                .codex_grant(&node_key)
-                .is_some_and(|g| g.resolve(vm_id, grant).is_some())
-        {
+        let batch_zero = result.is_some_and(|batch| batch.updated == 0);
+        let grant_mismatch = !engine
+            .config_snapshot()
+            .codex_grant(&node_key)
+            .is_some_and(|g| g.resolve(vm_id, grant).is_some());
+        if batch_zero || grant_mismatch {
+            tracing::warn!(
+                node_key = %node_key,
+                vm_id = %vm_id,
+                http_status = status.as_u16(),
+                batch_updated_zero = batch_zero,
+                codex_grant_mismatch = grant_mismatch,
+                "dropping codex response telemetry due to codex_grant mismatch or zero updated batch"
+            );
             return None;
         }
         if let Some(hook) = hook
@@ -736,8 +1050,14 @@ impl FailoverRunner {
         let sink = Arc::clone(&cell);
         let tap = AnthropicResponseHeadersTap::new(Box::new(move |headers: &HeaderMap| {
             let now_ms = engine.now_ms();
-            let _ =
-                apply_upstream_response_telemetry(&engine, node_key.clone(), status, headers, None);
+            let _ = apply_upstream_attempt_response_telemetry(
+                &engine,
+                node_key.clone(),
+                status,
+                headers,
+                None,
+                request_started_at_ms,
+            );
             if let Some(hook) = hook.as_ref()
                 && let Some(ev) = extract_anthropic_quota_persist_event(
                     &vm_id,
@@ -837,6 +1157,18 @@ impl FailoverRunner {
         &self.unfit_cache
     }
 
+    pub(crate) fn anthropic_sanitizer_config(
+        &self,
+        routing_snap: &Arc<gateway_store::RoutingSnapshot>,
+    ) -> Arc<gateway_sanitize::anthropic::AnthropicSanitizerConfig> {
+        self.anthropic_sanitizer_cache.get_or_parse(routing_snap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anthropic_sanitizer_cache(&self) -> &Arc<AnthropicSanitizerConfigCache> {
+        &self.anthropic_sanitizer_cache
+    }
+
     pub fn sanitizer_prefix_cache(
         &self,
     ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
@@ -853,10 +1185,30 @@ impl FailoverRunner {
         &self.gemini_tool_continuations
     }
 
+    pub fn non_resumable_tool_continuations(
+        &self,
+    ) -> &Arc<crate::unified::NonResumableToolContinuationStore> {
+        &self.non_resumable_tool_continuations
+    }
+
     pub fn gemini_conversation_lineage(
         &self,
     ) -> &Arc<crate::unified::GeminiConversationLineageStore> {
         &self.gemini_conversation_lineage
+    }
+
+    pub fn gemini_system_prefix_affinity(
+        &self,
+    ) -> &Arc<crate::unified::GeminiSystemPrefixAffinityStore> {
+        &self.gemini_system_prefix_affinity
+    }
+
+    pub fn session_home_paths(&self) -> &Arc<crate::unified::SessionHomePathStore> {
+        &self.session_home_paths
+    }
+
+    pub fn session_brands(&self) -> &Arc<crate::unified::SessionBrandStore> {
+        &self.session_brands
     }
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
@@ -974,6 +1326,28 @@ impl FailoverRunner {
         &self.auth_store
     }
 
+    /// The answer for a Gemini model the administrator switched off, to be given before any Google
+    /// account is picked. The panel's own model tests pass: they decide whether an account can be
+    /// scheduled at all.
+    pub fn gemini_model_disabled_error(
+        &self,
+        model: &str,
+    ) -> Option<gateway_ir::CanonicalStreamError> {
+        let disabled = self.gemini_model_disabled.get()?;
+        if !reaches_disabled_gemini_model(model, disabled.as_ref())
+            || crate::GEMINI_MODEL_TEST.try_with(|_| ()).is_ok()
+        {
+            return None;
+        }
+        Some(gateway_ir::CanonicalStreamError {
+            code: CompactString::const_new("model_disabled"),
+            message: format!("Model '{model}' has been disabled by the administrator"),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        })
+    }
+
     pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {
         &self.fleet_store
     }
@@ -1063,11 +1437,11 @@ pub(crate) fn is_zero_execution_slot_busy(
         })
 }
 
-/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+/// Builds the `429 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
 pub(crate) fn build_session_home_slot_busy_payload(
     attempt_count: u32,
 ) -> (StatusCode, HeaderMap, Bytes) {
-    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let status = StatusCode::TOO_MANY_REQUESTS;
     let mut headers = HeaderMap::new();
     headers.insert(
         CONTENT_TYPE,
@@ -1080,7 +1454,7 @@ pub(crate) fn build_session_home_slot_busy_payload(
             "error": {
                 "type": "overloaded_error",
                 "code": "pool_overloaded",
-                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "message": crate::unified::CLIENT_POOL_BUSY_MESSAGE,
                 "details": {
                     "reason": "session_home_slot_busy",
                     "attempt_count": attempt_count,
@@ -1141,6 +1515,7 @@ pub fn emit_sideband_observability(
         && row.error_code.is_none()
         && session_key.is_some()
         && inbound_body_json.is_some()
+        && obs.captures_session_snapshots()
     {
         Some(EVIDENCE_KIND_SESSION_SNAPSHOT)
     } else {
@@ -1160,7 +1535,13 @@ pub fn emit_sideband_observability(
                 error_code: row.error_code.clone(),
                 error_class: error_class.map(str::to_owned),
                 summary_json,
-                inbound_body_json: body.clone(),
+                inbound_body_json: if session_key.is_some_and(|s| s.starts_with("audio-probe-")) {
+                    crate::debug_log::redact_pdf_payloads(
+                        &crate::codex_degraded::redact_probe_audio(body),
+                    )
+                } else {
+                    crate::debug_log::redact_pdf_payloads(body)
+                },
                 created_at: row.created_at.clone(),
             });
         }
@@ -1171,6 +1552,9 @@ pub(crate) fn extract_rejected_betas_from_error_body(
     body_text: &str,
     spec: &ClaudeCodeSpec,
 ) -> Vec<String> {
+    let Some(body_text) = gateway_risk::beta_rejection_text(body_text) else {
+        return Vec::new();
+    };
     let lower = body_text.to_ascii_lowercase();
     if !(lower.contains("anthropic-beta")
         || (lower.contains("beta")
@@ -1258,6 +1642,7 @@ mod keep_session_home_tests {
             lease_id: CompactString::const_new("lease-stub"),
             lease_ttl_ms: 120_000,
             selected_node: SelectedNodeInfo {
+                gemini_binding: None,
                 codex_grant: Default::default(),
                 node_key: NodeKey::from("claude_vm:vm1"),
                 node_type: NodeType::ClaudeVm,
@@ -1310,20 +1695,20 @@ mod keep_session_home_tests {
     fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
         let base = FailoverConfig::default();
         assert!(!base.keep_session_home);
-        assert!(!base.signature_repair);
+        assert!(base.signature_repair);
         assert_eq!(base.home_slot_busy_retry_ms, 2_000);
         assert_eq!(base.home_slot_busy_max_wait_ms, 0);
 
         let resolved = base.resolve_with_routing(&serde_json::json!({
             "failover": {
                 "keep_session_home": true,
-                "signature_repair": true,
+                "signature_repair": false,
                 "home_slot_busy_retry_ms": 250,
                 "home_slot_busy_max_wait_ms": 4500
             }
         }));
         assert!(resolved.keep_session_home);
-        assert!(resolved.signature_repair);
+        assert!(!resolved.signature_repair);
         assert_eq!(resolved.home_slot_busy_retry_ms, 250);
         assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
     }
@@ -1363,7 +1748,7 @@ mod keep_session_home_tests {
         ));
 
         let (status, headers, body) = build_session_home_slot_busy_payload(3);
-        assert_eq!(status.as_u16(), 529);
+        assert_eq!(status.as_u16(), 429);
         assert_eq!(
             headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
             Some("1")

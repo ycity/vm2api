@@ -326,12 +326,14 @@ export function PoolFormDialog({
             system_prompt_mode: 'passthrough',
             system_prompt_text: '',
             prompt_mask_mode: 'off',
+            thinking_signature_replace_mode: 'inherit',
             allow_cross_prompt_fallback: false,
           }
         : prev.system_prompt_mode === 'passthrough' && mode === 'create'
           ? {
               system_prompt_mode: 'inherit_global',
               prompt_mask_mode: 'inherit',
+              thinking_signature_replace_mode: 'inherit',
             }
           : {}),
     }))
@@ -540,7 +542,7 @@ export function PoolFormDialog({
                 </Alert>
               ) : null}
 
-              <section className='grid gap-3 sm:grid-cols-2'>
+              <section className='grid gap-3 max-md:grid-cols-[minmax(0,1fr)] sm:grid-cols-2'>
                 <div className='space-y-1.5'>
                   <Label htmlFor='pool-form-name'>名称 *</Label>
                   <Input
@@ -803,7 +805,7 @@ export function PoolFormDialog({
                         aria-pressed={active}
                         disabled={pending}
                         onClick={() => toggleTag(tag)}
-                        className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${COARSE_HIT} ${
+                        className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors max-md:min-h-11 max-md:min-w-11 max-md:px-3 ${COARSE_HIT} ${
                           active
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
@@ -827,7 +829,7 @@ export function PoolFormDialog({
                         <Badge
                           key={tag}
                           variant='secondary'
-                          className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5'
+                          className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5 max-md:h-11 max-md:ps-3'
                         >
                           {tag}
                           <Tooltip>

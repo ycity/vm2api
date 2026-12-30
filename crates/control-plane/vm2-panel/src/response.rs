@@ -13,7 +13,7 @@
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 /// Marker extension: the body is a JSON document produced by [`json`] (eligible for compression).
 #[derive(Clone, Copy, Debug)]
@@ -50,11 +50,6 @@ pub fn ok(data: Value) -> Value {
     json!({ "ok": true, "data": data })
 }
 
-/// `panel.ok(data, meta)`.
-pub fn ok_with_meta(data: Value, meta: Value) -> Value {
-    json!({ "ok": true, "data": data, "meta": meta })
-}
-
 /// `makeError({ type, code, message })` body.
 pub fn make_error_body(kind: &str, code: &str, message: &str) -> Value {
     json!({ "error": { "type": kind, "code": code, "message": message } })
@@ -63,11 +58,6 @@ pub fn make_error_body(kind: &str, code: &str, message: &str) -> Value {
 /// `{ ok: false, error: { code, message } }`.
 pub fn fail_body(code: &str, message: &str) -> Value {
     json!({ "ok": false, "error": { "code": code, "message": message } })
-}
-
-/// `{ ok: false, error: { ...fields } }` with arbitrary error fields (in the given order).
-pub fn fail_body_with(fields: Map<String, Value>) -> Value {
-    json!({ "ok": false, "error": Value::Object(fields) })
 }
 
 /// The panel 404 at the end of the `/api/panel` block (`panel-routes.mjs:12141`).
@@ -127,11 +117,6 @@ impl ApiError {
         }
     }
 
-    pub fn with_header(mut self, name: header::HeaderName, value: HeaderValue) -> Self {
-        self.headers.push((name, value));
-        self
-    }
-
     /// `makeError({ type, code, message, status })`.
     pub fn make(status: StatusCode, kind: &str, code: &str, message: &str) -> Self {
         Self::new(status, make_error_body(kind, code, message))
@@ -155,7 +140,14 @@ impl IntoResponse for ApiError {
 
 /// Accept-Encoding negotiation (`negotiateEncoding(header, ['br','gzip'])`).
 pub fn negotiate_encoding(header: Option<&str>) -> Option<&'static str> {
-    let header = header.filter(|h| !h.is_empty())?;
+    negotiate_encoding_with_identity(header).0
+}
+
+/// The preferred encoding and whether a caller may fall back to an uncompressed response.
+pub fn negotiate_encoding_with_identity(header: Option<&str>) -> (Option<&'static str>, bool) {
+    let Some(header) = header.filter(|h| !h.is_empty()) else {
+        return (None, true);
+    };
     const AVAILABLE: [&str; 2] = ["br", "gzip"];
     let mut explicit: Vec<(String, f64)> = Vec::new();
     let mut wildcard: Option<f64> = None;
@@ -215,14 +207,11 @@ pub fn negotiate_encoding(header: Option<&str>) -> Option<&'static str> {
             best_q = q;
         }
     }
-    if best.is_some() {
-        if let Some(identity) = get("identity") {
-            if identity > best_q {
-                return None;
-            }
-        }
+    let identity = get("identity");
+    if identity.is_some_and(|q| q > best_q) {
+        best = None;
     }
-    best
+    (best, identity.or(wildcard) != Some(0.0))
 }
 
 /// `/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/`.

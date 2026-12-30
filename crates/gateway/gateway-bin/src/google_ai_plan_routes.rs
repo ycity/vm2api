@@ -18,13 +18,15 @@
 //!    - `GET|DELETE /api/panel/gemini/google-ai-plan/environments/:id/oauth{/status,}`
 //!    - `POST /api/panel/gemini/google-ai-plan/environments/:id/{probe,test-chat}`
 
+mod prompt_mask;
+
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    GatewayDataPlane, GatewayHttpState, IngressIdentity, acquire_key_and_user_conc_or_429,
     authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, current_time_ms,
     extract_client_ip, extract_device_id, is_internal_token_authorized, is_model_allowed_by_key,
-    localized_error_response, resolve_request_id, rollback_rpm_bounded,
+    localized_error_response, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -38,8 +40,8 @@ use futures_util::stream;
 use gateway_ir::WireProtocol;
 use gateway_platform::google_interactions::{
     GOOGLE_AI_PLAN_MODELS, GoogleAiPlanConfig, GoogleAiPlanTransportMode,
-    GoogleInteractionsErrorKind, classify_google_interactions_error, resolve_google_ai_plan_model,
-    rewrite_native_interactions_request,
+    GoogleInteractionsErrorKind, NativeInteractionsRequest, classify_google_interactions_error,
+    prepare_native_interactions_request, resolve_google_ai_plan_model,
 };
 use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, UsageLogRow};
 use gateway_upstream::{
@@ -56,12 +58,12 @@ use scheduler_proto::{
 use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::mpsc;
+use vm2_panel::routing::config::{ROUTING_FILE_WRITE_LOCK, read_routing_for_update};
 
 const MAX_PANEL_BODY_BYTES: usize = 2 * 1024 * 1024;
-static ROUTING_FILE_WRITE_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 
 /// True when `path` belongs to the standalone `/v1/google-ai-plan/*` (or `/google-ai-plan/*`) prefix.
 pub fn is_standalone_google_ai_plan_path(path: &str) -> bool {
@@ -125,6 +127,7 @@ pub fn parse_standalone_models_route(path: &str) -> Option<(bool, Option<String>
 }
 
 struct GoogleAiPlanKeyAccess {
+    resource_routes: Vec<scheduler_proto::ResourceRoute>,
     origin_pool_id: CompactString,
     pool_binding_mode: PoolBindingMode,
     default_pool_id: Option<CompactString>,
@@ -245,6 +248,32 @@ fn authorize_google_ai_plan_key(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &snap.raw,
+            requested_pool_hdr,
+            Some(ModelFamily::Gemini),
+            true,
+        );
+        if routes.is_empty() {
+            return Err((
+                403,
+                "pool_forbidden",
+                "No authorized Gemini accounts".into(),
+            ));
+        }
+        let (origin_pool_id, scope) =
+            api_key.resource_scheduler_scope(routes, ApiKeyScope::default());
+        return Ok(GoogleAiPlanKeyAccess {
+            resource_routes: scope.resource_routes,
+            origin_pool_id,
+            pool_binding_mode: scope.pool_binding_mode,
+            default_pool_id: scope.default_pool_id,
+            allowed_pool_ids: scope.allowed_pool_ids,
+            allowed_node_keys: scope.allowed_node_keys,
+            bound_pool_id: None,
+        });
+    }
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_virtual);
     let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
@@ -291,6 +320,7 @@ fn authorize_google_ai_plan_key(
             ));
         }
         return Ok(GoogleAiPlanKeyAccess {
+            resource_routes: Vec::new(),
             origin_pool_id: pid.clone(),
             pool_binding_mode,
             default_pool_id,
@@ -329,6 +359,7 @@ fn authorize_google_ai_plan_key(
     };
 
     Ok(GoogleAiPlanKeyAccess {
+        resource_routes: Vec::new(),
         origin_pool_id: default_virtual,
         pool_binding_mode,
         default_pool_id,
@@ -454,11 +485,25 @@ pub async fn handle_standalone_models(
         };
 
     let model_available_for_scope = |model_id: &str| -> bool {
+        if dp.failover.gemini_model_disabled_error(model_id).is_some() {
+            return false;
+        }
         match &constrained_nodes {
             None => true,
-            Some(nodes) => nodes
-                .iter()
-                .any(|node| node_serves_google_ai_plan_model(node, model_id)),
+            Some(nodes) => nodes.iter().any(|node| {
+                node_serves_google_ai_plan_model(node, model_id)
+                    && (access.resource_routes.is_empty()
+                        || access.resource_routes.iter().any(|route| {
+                            route.node_keys.contains(&node.node_key)
+                                && snap.get_pool(&route.pool_id).is_some_and(|p| {
+                                    p.allowed_models.is_empty()
+                                        || scheduler_core::admission::model_matches_pool_allowlist(
+                                            &p.allowed_models,
+                                            model_id,
+                                        )
+                                })
+                        }))
+            }),
         }
     };
 
@@ -581,11 +626,29 @@ pub(crate) fn streaming_first_byte_window(
 pub async fn handle_native_interactions(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let ingress = IngressIdentity::new(req.headers_mut());
+    let resp = handle_native_interactions_inner(state, dp, ingress.id.clone(), req, inflight).await;
+    let mut resp = ingress.finish(resp, WireProtocol::Gemini).await;
+    // Both public response headers historically echoed the caller's correlation ID.
+    if resp.headers().contains_key("x-vm2api-request-id")
+        && let Some(public_id) = resp.headers().get("x-request-id").cloned()
+    {
+        resp.headers_mut().insert("x-vm2api-request-id", public_id);
+    }
+    resp
+}
+
+async fn handle_native_interactions_inner(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    req_id: CompactString,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let req_id = resolve_request_id(req.headers());
     let Some(gap_client) = dp.failover.google_ai_plan_client().cloned() else {
         return localized_error_response(
             WireProtocol::Gemini,
@@ -595,7 +658,9 @@ pub async fn handle_native_interactions(
         );
     };
 
-    let routing_snap = dp.fleet_store.routing();
+    let routing_snap = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "google");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let req_deadline =
@@ -609,7 +674,7 @@ pub async fn handle_native_interactions(
         match tokio::time::timeout_at(req_deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e);
+                return crate::proxy::body_read_error_response(WireProtocol::Gemini, e, body_limit);
             }
             Err(_) => {
                 return localized_error_response(
@@ -661,6 +726,7 @@ pub async fn handle_native_interactions(
         true,
         req_deadline,
         format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -687,10 +753,34 @@ pub async fn handle_native_interactions(
     };
 
     let cfg = gap_client.current_config();
-    let (rewritten_bytes, spec, client_stream) =
-        match rewrite_native_interactions_request(&plain_bytes, &cfg) {
-            Ok(v) => v,
-            Err(msg) => {
+    let NativeInteractionsRequest {
+        body: rewritten_bytes,
+        spec,
+        stream: client_stream,
+        caller_system,
+    } = match prepare_native_interactions_request(&plain_bytes, &cfg) {
+        Ok(v) => v,
+        Err(msg) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    reservation,
+                    req_deadline,
+                )
+                .await;
+            }
+            return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
+        }
+    };
+    let (mut redaction, rewritten_body) =
+        match crate::native_redaction::NativeRedaction::prepare_bytes(
+            &routing_snap.raw,
+            rewritten_bytes,
+        ) {
+            Ok(prepared) => prepared,
+            Err(()) => {
                 if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(
                         dp,
@@ -701,10 +791,14 @@ pub async fn handle_native_interactions(
                     )
                     .await;
                 }
-                return localized_error_response(WireProtocol::Gemini, 400, "invalid_request", msg);
+                return localized_error_response(
+                    WireProtocol::Gemini,
+                    503,
+                    "redaction_failed_closed",
+                    "Google Interactions redaction failed",
+                );
             }
         };
-    let rewritten_body = Bytes::from(rewritten_bytes);
 
     if !api_key.allows_model(spec.id) {
         if let Some(reservation) = rpm_reservation {
@@ -722,6 +816,24 @@ pub async fn handle_native_interactions(
             403,
             "model_not_allowed",
             format!("API key does not have access to model '{}'", spec.id),
+        );
+    }
+    if let Some(err) = dp.failover.gemini_model_disabled_error(spec.id) {
+        if let Some(reservation) = rpm_reservation {
+            rollback_rpm_bounded(
+                dp,
+                &state.handover,
+                api_key.id.as_str(),
+                reservation,
+                req_deadline,
+            )
+            .await;
+        }
+        return localized_error_response(
+            WireProtocol::Gemini,
+            err.status,
+            "model_disabled",
+            err.message,
         );
     }
 
@@ -762,6 +874,20 @@ pub async fn handle_native_interactions(
                 "gateway_timeout",
                 format!("Google Interactions pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
             );
+        }
+    };
+
+    let dp = &match dp
+        .for_billable_dispatch(&api_key, &req_id, WireProtocol::Gemini, req_deadline)
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(dp, &state.handover, &api_key.id, reservation, req_deadline)
+                    .await;
+            }
+            return resp;
         }
     };
 
@@ -832,6 +958,7 @@ pub async fn handle_native_interactions(
             origin_pool_id: origin_pool_id.clone(),
             jev_downgrade_pool_id: None,
             api_key_scope: ApiKeyScope {
+                resource_routes: access.resource_routes.clone(),
                 image_model_ids: None,
                 api_key_id: api_key.id.clone(),
                 pool_binding_mode,
@@ -852,6 +979,7 @@ pub async fn handle_native_interactions(
                 device_id.clone()
             },
             session_id: CompactString::from(uuid::Uuid::new_v4().to_string()),
+            raw_session_id: None,
             legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("generated_random")),
             parent_session_id: None,
@@ -874,8 +1002,11 @@ pub async fn handle_native_interactions(
             bypass_model_group_quota: false,
             transient_tried_nodes: Vec::new(),
             is_tool_continuation: false,
+            has_trailing_tool_results: false,
             codex_response_node: None,
+            self_contained_responses: false,
             max_wait_ms,
+            requested_image_count: 0,
         };
 
         let acquired = if let Some((prev_guard, _)) = active_lease.take() {
@@ -919,13 +1050,20 @@ pub async fn handle_native_interactions(
                         }
                     }
                     let (summary, _) = summarize_schedule_error(&sched_err);
-                    let msg = strict_pool_google_ai_plan_exhausted_hint(
+                    let hint = strict_pool_google_ai_plan_exhausted_hint(
                         dp,
                         pool_binding_mode,
                         &sched_err,
-                    )
-                    .map(|hint| format!("{hint} ({summary})"))
-                    .unwrap_or(summary);
+                    );
+                    if hint.is_none()
+                        && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                    {
+                        tracing::warn!(error_code = sched_err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+                        return crate::proxy::pool_busy_response(WireProtocol::Gemini, sec);
+                    }
+                    let msg = hint
+                        .map(|hint| format!("{hint} ({summary})"))
+                        .unwrap_or(summary);
                     return localized_error_response(
                         WireProtocol::Gemini,
                         sched_err.http_status_code(),
@@ -937,6 +1075,11 @@ pub async fn handle_native_interactions(
         };
 
         let env_id = acquired.selected_node.node_id.to_string();
+        let mask_enabled = gateway_upstream::native_interactions_mask_enabled(
+            &acquired.prompt_policy,
+            dp.fleet_store.get_vm(&env_id).as_deref(),
+            &routing_snap.raw,
+        );
         if !exclude_nodes.contains(&acquired.selected_node.node_key) {
             exclude_nodes.push(acquired.selected_node.node_key.clone());
         }
@@ -954,16 +1097,18 @@ pub async fn handle_native_interactions(
             }
             break;
         }
-        // A streaming turn may wait the full `header_timeout_ms` (180s by default, inherited from
-        // `gemini.pool.first_byte_timeout_ms`) for its first byte even past the 120s retry budget;
-        // non-streaming requests keep the request deadline.
+        // A streaming turn may wait the full effective `header_timeout_ms` (explicit override, or
+        // inherited from `gemini.pool.first_byte_timeout_ms`, default 180s) for its first byte
+        // even past the 120s retry budget; non-streaming requests keep the request deadline.
         let (eff_fb_timeout, dispatch_deadline) = streaming_first_byte_window(
             client_stream,
-            cfg.header_timeout_ms,
+            cfg.effective_header_timeout_ms(&routing_snap.raw),
             req_deadline,
             tokio::time::Instant::now(),
         );
-        let eff_idle_timeout = std::time::Duration::from_millis(cfg.stream_idle_timeout_ms);
+        let eff_idle_timeout = std::time::Duration::from_millis(
+            cfg.effective_stream_idle_timeout_ms(&routing_snap.raw),
+        );
         let dispatched = match tokio::time::timeout_at(
             dispatch_deadline,
             gap_client.dispatch_prewritten_native_interactions_with_timeouts(
@@ -986,6 +1131,11 @@ pub async fn handle_native_interactions(
 
         match dispatched {
             Ok(mut up_resp) => {
+                let mut prompt_mask = prompt_mask::NativePromptMask::new(
+                    mask_enabled,
+                    &cfg,
+                    caller_system.as_deref(),
+                );
                 if !up_resp.status.is_success() {
                     let mut err_buf = Vec::new();
                     while let Ok(Some(Ok(chunk))) =
@@ -1006,7 +1156,8 @@ pub async fn handle_native_interactions(
                         )
                     });
                     last_err_status = up_resp.status;
-                    last_err_msg = classified.message.clone();
+                    last_err_msg = prompt_mask.error_message(&classified.message);
+                    prompt_mask.error_body(&mut err_buf);
                     last_raw_err = Some((up_resp.status, up_resp.headers.clone(), err_buf.clone()));
 
                     let (error_class, cooldown_scope, retry_next_account) = match classified.kind {
@@ -1039,7 +1190,7 @@ pub async fn handle_native_interactions(
                     let fail_report = FailureReport {
                         http_status: up_resp.status.as_u16(),
                         error_class,
-                        error_message: Some(classified.message.clone()),
+                        error_message: Some(last_err_msg.clone()),
                         retry_after_sec: classified.retry_after_secs,
                         cooldown_scope,
                         ..FailureReport::default()
@@ -1075,7 +1226,7 @@ pub async fn handle_native_interactions(
 
                 // Success! If caller asked for non-streaming JSON (`stream: false`), aggregate cleanly
                 // under the request-level pre-commit deadline and 32 MiB size limit; otherwise stream
-                // SSE frames verbatim while preserving independent `stream_idle_timeout_ms`.
+                // SSE frames with an independent `stream_idle_timeout_ms`.
                 let lease_guard = active_lease.take().map(|(g, _)| g);
                 let dp_clone = dp.clone();
                 let api_key_clone = api_key.clone();
@@ -1088,28 +1239,34 @@ pub async fn handle_native_interactions(
 
                 if !client_stream {
                     const MAX_NATIVE_GAP_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
-                    let mut line_buf = String::new();
+                    let mut frames =
+                        gateway_proto::Utf8SseFrameDecoder::new(MAX_NATIVE_GAP_NON_STREAM_BYTES);
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut final_interaction: Option<Value> = None;
                     let mut stream_err: Option<(u16, String)> = None;
                     let mut total_bytes: usize = 0;
 
-                    let process_line =
-                        |line: &str,
+                    let process_frame =
+                        |frame: &Bytes,
                          usage_tuple: &mut (u64, u64, u64),
                          final_interaction: &mut Option<Value>,
                          stream_err: &mut Option<(u16, String)>| {
-                            let Some(data) = line.strip_prefix("data:") else {
+                            let Some((_, data)) = gateway_proto::parse_sse_frame_event(frame)
+                            else {
                                 return;
                             };
                             let trimmed = data.trim();
                             if trimmed.is_empty() || trimmed == "[DONE]" {
                                 return;
                             }
-                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            if let Ok(mut ev) = serde_json::from_str::<Value>(trimmed) {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
-                                        if let Some(inter) = ev.get("interaction") {
+                                        if let Some(inter) = ev.get_mut("interaction") {
+                                            // Prompt masking must also see injected text that
+                                            // matched a vendor redaction rule on the way out.
+                                            redaction.restore(inter);
+                                            prompt_mask.interaction(inter);
                                             *usage_tuple = extract_interactions_usage(inter);
                                             *final_interaction = Some(inter.clone());
                                         }
@@ -1131,7 +1288,7 @@ pub async fn handle_native_interactions(
                                             "too_many_requests" => 429,
                                             _ => 502,
                                         };
-                                        *stream_err = Some((st, msg));
+                                        *stream_err = Some((st, prompt_mask.error_message(&msg)));
                                     }
                                     _ => {}
                                 }
@@ -1152,12 +1309,16 @@ pub async fn handle_native_interactions(
                                     ));
                                     break;
                                 }
-                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                                while let Some(nl) = line_buf.find('\n') {
-                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
-                                    line_buf.drain(..=nl);
-                                    process_line(
-                                        &line,
+                                let Ok(batch) = frames.push(&chunk) else {
+                                    stream_err = Some((
+                                        502,
+                                        "Interactions frame exceeds response limit".into(),
+                                    ));
+                                    break;
+                                };
+                                for frame in batch {
+                                    process_frame(
+                                        &frame,
                                         &mut usage_tuple,
                                         &mut final_interaction,
                                         &mut stream_err,
@@ -1189,9 +1350,11 @@ pub async fn handle_native_interactions(
                             }
                         }
                     }
-                    if stream_err.is_none() && !line_buf.trim().is_empty() {
-                        process_line(
-                            line_buf.trim_end_matches('\r'),
+                    if stream_err.is_none()
+                        && let Some(frame) = frames.finish()
+                    {
+                        process_frame(
+                            &frame,
                             &mut usage_tuple,
                             &mut final_interaction,
                             &mut stream_err,
@@ -1333,87 +1496,75 @@ pub async fn handle_native_interactions(
                     return resp;
                 }
 
-                // Streaming SSE pass-through with background usage/completion tap + RAII retention.
+                // Tap the same transformed completion sent to the client, exactly once.
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
                 tokio::spawn(async move {
                     let _conc_permit = conc_permit;
                     let _inflight = inflight;
-                    let mut line_buf = String::new();
+                    let mut frames =
+                        gateway_proto::Utf8SseFrameDecoder::new(gateway_proto::MAX_BUFFER_BYTES);
                     let mut usage_tuple = (0u64, 0u64, 0u64);
                     let mut saw_completed_ok = false;
                     let mut saw_stream_error = false;
                     let mut upstream_chunk_err = false;
                     let mut downstream_closed = false;
 
-                    let tap_line =
-                        |line: &str,
-                         usage_tuple: &mut (u64, u64, u64),
-                         saw_completed_ok: &mut bool,
-                         saw_stream_error: &mut bool| {
-                            let Some(data) = line.strip_prefix("data:") else {
-                                return;
-                            };
-                            let trimmed = data.trim();
-                            if trimmed.is_empty() || trimmed == "[DONE]" {
-                                return;
+                    'stream: loop {
+                        // A silent upstream must not keep the lease of a client that left.
+                        let chunk = tokio::select! {
+                            biased;
+                            () = tx.closed() => {
+                                downstream_closed = true;
+                                break;
                             }
-                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                            chunk = up_resp.body.next_chunk() => chunk,
+                        };
+                        let eof = chunk.is_none();
+                        let batch = match chunk {
+                            Some(Ok(bytes)) => frames.push(&bytes),
+                            None => Ok(frames.finish().into_iter().collect()),
+                            Some(Err(_)) => {
+                                upstream_chunk_err = true;
+                                break;
+                            }
+                        };
+                        let Ok(batch) = batch else {
+                            upstream_chunk_err = true;
+                            break;
+                        };
+                        for frame in batch.into_iter().flat_map(|frame| redaction.frames(frame)) {
+                            let Ok(bytes) = prompt_mask.frame(frame, |ev| {
                                 match ev.get("event_type").and_then(Value::as_str) {
                                     Some("interaction.completed") => {
                                         if let Some(inter) = ev.get("interaction") {
-                                            *usage_tuple = extract_interactions_usage(inter);
+                                            usage_tuple = extract_interactions_usage(inter);
                                             if matches!(
                                                 inter.get("status").and_then(Value::as_str),
                                                 Some(
                                                     "completed" | "requires_action" | "incomplete"
                                                 )
                                             ) {
-                                                *saw_completed_ok = true;
+                                                saw_completed_ok = true;
                                             } else {
-                                                *saw_stream_error = true;
+                                                saw_stream_error = true;
                                             }
                                         }
                                     }
-                                    Some("error") => {
-                                        *saw_stream_error = true;
-                                    }
+                                    Some("error") => saw_stream_error = true,
                                     _ => {}
                                 }
-                            }
-                        };
-
-                    while let Some(chunk_res) = up_resp.body.next_chunk().await {
-                        match chunk_res {
-                            Ok(chunk) => {
-                                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                                while let Some(nl) = line_buf.find('\n') {
-                                    let line = line_buf[..nl].trim_end_matches('\r').to_owned();
-                                    line_buf.drain(..=nl);
-                                    tap_line(
-                                        &line,
-                                        &mut usage_tuple,
-                                        &mut saw_completed_ok,
-                                        &mut saw_stream_error,
-                                    );
-                                }
-                                if tx.send(chunk).await.is_err() {
-                                    downstream_closed = true;
-                                    break;
-                                }
-                            }
-                            Err(_) => {
+                            }) else {
                                 upstream_chunk_err = true;
-                                break;
+                                break 'stream;
+                            };
+                            if tx.send(bytes).await.is_err() {
+                                downstream_closed = true;
+                                break 'stream;
                             }
                         }
-                    }
-                    if !line_buf.trim().is_empty() {
-                        tap_line(
-                            line_buf.trim_end_matches('\r'),
-                            &mut usage_tuple,
-                            &mut saw_completed_ok,
-                            &mut saw_stream_error,
-                        );
+                        if eof {
+                            break;
+                        }
                     }
 
                     let stream_verified = saw_completed_ok
@@ -2137,35 +2288,28 @@ async fn handle_panel_put_config(
     // Serialize routing.json read-modify-write and target the authoritative `routing.json`
     // (`RuntimeViewStore::routing_file_path()` -> `KIN_ROUTING_FILE` -> `<project_root>/config/routing.json`,
     // falling back to legacy `<project_root>/src/config/routing.json` when only the legacy file exists).
-    let _write_guard = ROUTING_FILE_WRITE_LOCK.lock().await;
+    let _write_guard = ROUTING_FILE_WRITE_LOCK.lock();
     let routing_path = resolve_routing_file_path(state, dp);
-    let mut root = if routing_path.is_file() {
-        std::fs::read_to_string(&routing_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
-    } else {
-        let mem_raw = dp.fleet_store.routing().raw.clone();
-        if mem_raw.is_object() {
-            mem_raw
-        } else {
-            json!({})
+    let mut root = match read_routing_for_update(&routing_path) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            let mem_raw = dp.fleet_store.routing().raw.clone();
+            if mem_raw.is_object() {
+                mem_raw
+            } else {
+                json!({})
+            }
+        }
+        Err(e) => {
+            return panel_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("read routing.json failed: {e}"),
+            );
         }
     };
 
     let current = GoogleAiPlanConfig::from_routing_json(&root);
-    // `header_timeout_ms` follows `gemini.pool.first_byte_timeout_ms` until someone sets it;
-    // writing the inherited value back would silently pin it.
-    let header_timeout_explicit = patch.get("header_timeout_ms").is_some()
-        || root
-            .get("gemini")
-            .and_then(|g| g.get("official_forward"))
-            .and_then(|o| o.get("header_timeout_ms"))
-            .and_then(Value::as_u64)
-            .is_some_and(|v| {
-                v != gateway_platform::google_interactions::LEGACY_DEFAULT_HEADER_TIMEOUT_MS
-            });
     let updated = match current.apply_validated_patch(patch) {
         Ok(c) => c,
         Err(e) => return panel_error(StatusCode::BAD_REQUEST, "invalid_config", e),
@@ -2180,12 +2324,7 @@ async fn handle_panel_put_config(
         }
         if let Some(gemini_obj) = gemini_entry.as_object_mut() {
             match serde_json::to_value(&updated) {
-                Ok(mut v) => {
-                    if !header_timeout_explicit {
-                        if let Some(o) = v.as_object_mut() {
-                            o.remove("header_timeout_ms");
-                        }
-                    }
+                Ok(v) => {
                     gemini_obj.insert("official_forward".to_owned(), v);
                 }
                 Err(e) => {

@@ -7,6 +7,7 @@ import type {
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
+  ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -31,6 +32,7 @@ import {
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_MODE_LABELS,
   SYSTEM_PROMPT_PRESET_LABELS,
+  THINKING_SIGNATURE_REPLACE_MODE_LABELS,
 } from './pool-rules'
 import { TtlDurationInput } from './ttl-input'
 
@@ -176,7 +178,7 @@ export function PoolFormTail({
                 节点的请求生效，OpenAI / Google 节点恒定原样透传。
               </p>
             ) : null}
-            <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='grid gap-3 max-md:grid-cols-[minmax(0,1fr)] sm:grid-cols-2'>
               <div className='space-y-1.5'>
                 <S
                   id='pool-form-prompt-mode'
@@ -247,7 +249,30 @@ export function PoolFormTail({
               />
             </div>
             {draft.system_prompt_mode === 'zero_inject' ? (
-              <ZeroInjectNotice />
+              <div className='space-y-3'>
+                <ZeroInjectNotice />
+                <div className='space-y-1.5'>
+                  <S
+                    id='pool-form-thinking-sig-replace'
+                    label='0 注入思考签名替换（thinking_signature_replace_mode）'
+                    value={draft.thinking_signature_replace_mode}
+                    disabled={pending}
+                    options={MASK_MODES}
+                    labels={THINKING_SIGNATURE_REPLACE_MODE_LABELS}
+                    onValueChange={(v) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        thinking_signature_replace_mode:
+                          v as ThinkingSignatureReplaceMode,
+                      }))
+                    }
+                  />
+                  <p className='text-[11px] text-muted-foreground'>
+                    仅在 0 注入模式下生效，复用全局「设置 → Anthropic →
+                    思考指纹库」。选「本池开启」时即使全局开关关闭也会生效；选「本池关闭」时强制不替换。
+                  </p>
+                </div>
+              </div>
             ) : null}
             {draft.system_prompt_mode === 'override' ||
             draft.system_prompt_mode === 'append' ? (
@@ -305,7 +330,7 @@ export function PoolFormTail({
         <div className='text-sm font-medium'>
           粘性、溢出与成员独占参数（v4 锁定默认值）
         </div>
-        <div className='grid gap-3 sm:grid-cols-2'>
+        <div className='grid gap-3 max-md:grid-cols-[minmax(0,1fr)] sm:grid-cols-2'>
           <div className='space-y-1.5 sm:col-span-2'>
             <Label htmlFor='pool-form-machine-ttl'>
               设备粘性 TTL（默认 7 天）
@@ -354,43 +379,39 @@ export function PoolFormTail({
               }))
             }
           />
-          {draft.intra_tier_strategy === 'cache_first' ||
-          draft.intra_tier_strategy === 'inherit' ? (
-            <div className='space-y-1.5 sm:col-span-2'>
-              <Label htmlFor='pool-form-idle-first-window'>
-                无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局；仅在生效策略为
-                cache_first 时生效，未设全局时 Claude / Google / 混合池默认
-                300、其他池为 0；0 关闭）
-              </Label>
-              <Input
-                id='pool-form-idle-first-window'
-                type='number'
-                min={0}
-                max={86400}
-                step={60}
-                disabled={pending}
-                placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
-                value={
-                  draft.unbound_idle_first_window_seconds == null
-                    ? ''
-                    : String(draft.unbound_idle_first_window_seconds)
-                }
-                onChange={(e) => {
-                  const raw = e.target.value.trim()
-                  setDraft((prev) => ({
-                    ...prev,
-                    unbound_idle_first_window_seconds:
-                      raw === ''
-                        ? null
-                        : Math.min(
-                            86400,
-                            Math.max(0, Math.trunc(Number(raw) || 0))
-                          ),
-                  }))
-                }}
-              />
-            </div>
-          ) : null}
+          <div className='space-y-1.5 sm:col-span-2'>
+            <Label htmlFor='pool-form-idle-first-window'>
+              会话空闲窗口（秒，0–86400，0
+              关闭）。空闲会话不占执行位；缓存优先策略下，新会话会先避开窗口内刚用过的账号
+            </Label>
+            <Input
+              id='pool-form-idle-first-window'
+              type='number'
+              min={0}
+              max={86400}
+              step={1}
+              disabled={pending}
+              placeholder='留空跟随全局（默认 300 秒）'
+              value={
+                draft.unbound_idle_first_window_seconds == null
+                  ? ''
+                  : String(draft.unbound_idle_first_window_seconds)
+              }
+              onChange={(e) => {
+                const raw = e.target.value.trim()
+                setDraft((prev) => ({
+                  ...prev,
+                  unbound_idle_first_window_seconds:
+                    raw === ''
+                      ? null
+                      : Math.min(
+                          86400,
+                          Math.max(0, Math.trunc(Number(raw) || 0))
+                        ),
+                }))
+              }}
+            />
+          </div>
           <S
             id='pool-form-overflow'
             label='场景 C 单机占满溢出策略'

@@ -98,6 +98,7 @@ export function AllowedModelsCard({
       : []),
   ]
   const save = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: string[] | null) =>
       api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
         method: 'PATCH',
@@ -176,7 +177,10 @@ export function AllowedModelsCard({
             {items.map((m) => {
               const id = `slot-model-${m.id}`
               return (
-                <div key={m.id} className='flex items-center gap-2'>
+                <div
+                  key={m.id}
+                  className='flex items-center gap-2 max-md:min-h-11'
+                >
                   <Checkbox
                     id={id}
                     checked={isChecked(vm, m.id)}

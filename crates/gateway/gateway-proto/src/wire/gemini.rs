@@ -29,7 +29,7 @@ use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::openai_chat::OpenAiChatWireParser;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_gemini_inline_document_resource,
 };
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
@@ -1364,12 +1364,14 @@ fn extract_gemini_facts_streaming(
 
     let mut facts = RoutingFacts::new(WireProtocol::Gemini, model, stream);
     sf.preview.apply_to(&mut facts);
-    facts.client_origin =
-        if sf.saw_agy_cli_anchor || is_agy_cli_identity_text(&facts.system_preview) {
-            ClientOrigin::AgyCli { version: None }
-        } else {
-            detect_non_cc_client_origin(headers, &facts.system_preview)
-        };
+    let detected_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    facts.client_origin = if detected_origin.is_agy_cli() {
+        detected_origin
+    } else if sf.saw_agy_cli_anchor || is_agy_cli_identity_text(&facts.system_preview) {
+        ClientOrigin::AgyCli { version: None }
+    } else {
+        detected_origin
+    };
     facts.session_key = sf
         .session_key
         .or_else(|| extract_header_session_key(headers));
@@ -1543,6 +1545,14 @@ fn parse_gemini_full(
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_gemini_dom(parser, &body, headers)
+}
+
+pub(crate) fn parse_gemini_dom(
+    parser: &GeminiWireParser,
+    body: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let outer_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Gemini body must be a JSON object".into()))?;
@@ -1693,7 +1703,10 @@ fn parse_gemini_full(
     }
 
     preview.apply_to(&mut facts);
-    if saw_agy_cli_anchor
+    let detected_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+    if detected_origin.is_agy_cli() {
+        facts.client_origin = detected_origin;
+    } else if saw_agy_cli_anchor
         || is_agy_cli_identity_text(&facts.system_preview)
         || req.directives.iter().any(|d| {
             d.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity)
@@ -1701,7 +1714,7 @@ fn parse_gemini_full(
     {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     } else {
-        facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
+        facts.client_origin = detected_origin;
     }
     facts.has_media = req.items.iter().any(|item| match &item.block {
         FlatBlock::Media(_) => true,
@@ -1977,6 +1990,22 @@ fn parse_gemini_contents(
                 ))
             })?;
 
+            validate_gemini_media_part(pobj)?;
+
+            if let Some(media) = parse_gemini_inline_document_resource(pobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role: base_role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl: None,
+                    cache_scope: None,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+                continue;
+            }
+
             if let Some(fc_val) = pobj
                 .get("functionCall")
                 .or_else(|| pobj.get("function_call"))
@@ -2043,7 +2072,10 @@ fn parse_gemini_contents(
                 if let Some(fr_parts) = fr.get("parts").and_then(Value::as_array) {
                     for fp in fr_parts {
                         if let Some(fp_obj) = fp.as_object() {
-                            if let Some(media) = parse_gemini_media_part(fp_obj) {
+                            validate_gemini_media_part(fp_obj)?;
+                            if let Some(media) = parse_gemini_inline_document_resource(fp_obj)? {
+                                attachments.push(media);
+                            } else if let Some(media) = parse_gemini_media_part(fp_obj) {
                                 attachments.push(media);
                             }
                         }
@@ -2162,6 +2194,49 @@ fn parse_gemini_contents(
         }
     }
 
+    Ok(())
+}
+
+fn validate_gemini_media_part(pobj: &Map<String, Value>) -> Result<(), WireError> {
+    let Some(file_data_value) = pobj.get("fileData").or_else(|| pobj.get("file_data")) else {
+        return Ok(());
+    };
+    if let Some(raw) = file_data_value.as_str().map(str::trim) {
+        let looks_like_pdf = raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase()
+            .ends_with(".pdf");
+        if looks_like_pdf && gateway_ir::is_local_file_reference(raw) {
+            return Err(WireError::InvalidRequest(
+                "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    let Some(file_data) = file_data_value.as_object() else {
+        return Ok(());
+    };
+    let mime = file_data
+        .get("mimeType")
+        .or_else(|| file_data.get("mime_type"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let uri = file_data
+        .get("fileUri")
+        .or_else(|| file_data.get("file_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if mime.is_some_and(|value| value.eq_ignore_ascii_case("application/pdf"))
+        && uri.is_some_and(gateway_ir::is_local_file_reference)
+    {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local Gemini PDF fileData references are not allowed"
+                .to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -2691,10 +2766,6 @@ impl GeminiStreamEncoder {
         Self::new(false)
     }
 
-    pub fn is_alt_sse(&self) -> bool {
-        self.alt_sse
-    }
-
     fn effective_response_id(&mut self) -> String {
         if self.response_id.is_empty() {
             self.response_id = ResponseIds::default().synth("resp_", 0);
@@ -2849,7 +2920,9 @@ impl ClientStreamEncoder for GeminiStreamEncoder {
                     self.model = model;
                 }
             }
-            FlatStreamEvent::ThinkingStart { .. } | FlatStreamEvent::TextCitation { .. } => {}
+            FlatStreamEvent::ThinkingStart { .. }
+            | FlatStreamEvent::TextCitation { .. }
+            | FlatStreamEvent::ItemMeta { .. } => {}
             FlatStreamEvent::SealedThinking {
                 sealed:
                     SealedBlob::Opaque {
@@ -4620,5 +4693,68 @@ mod tests {
                 name: "lookup".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn agy_cli_official_detection_parses_160_ua_x_client_name_and_featured_plugins_header() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), true);
+        let body = serde_json::to_vec(&json!({
+            "systemInstruction": {
+                "parts": [{
+                    "text": "<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n</identity>\n<featured_plugins>\nCanva\n</featured_plugins>"
+                }]
+            },
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+
+        let mut ua_headers = HeaderMap::new();
+        ua_headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(
+                "antigravity/cli/1.6.0 (aidev_client; os_type=linux; arch=amd64; cl=1046865824)",
+            ),
+        );
+        let facts_ua = parser.extract_facts(&body, &ua_headers).unwrap();
+        assert_eq!(
+            facts_ua.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+        let norm_ua = parser.parse_normalized(&body, &ua_headers).unwrap();
+        assert_eq!(
+            norm_ua.facts.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+
+        let mut xclient_headers = HeaderMap::new();
+        xclient_headers.insert(
+            http::header::HeaderName::from_static("x-client-name"),
+            http::HeaderValue::from_static("antigravity-cli/1.6.0"),
+        );
+        let plain_body = serde_json::to_vec(&json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }]
+        }))
+        .unwrap();
+        let facts_xc = parser.extract_facts(&plain_body, &xclient_headers).unwrap();
+        assert_eq!(
+            facts_xc.client_origin,
+            ClientOrigin::AgyCli {
+                version: Some(CompactString::const_new("1.6.0")),
+            }
+        );
+
+        assert!(is_pure_agy_cli_header_block(concat!(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+            "<featured_plugins>\nGoogle Drive\n</featured_plugins>\n",
+            "<user_information>\nApp Data Directory: /home/u/.gemini/antigravity-cli\n</user_information>"
+        )));
+        assert!(!is_pure_agy_cli_header_block(concat!(
+            "<identity>\nYou are Antigravity, designed by Google Deepmind.\n</identity>\n",
+            "<USER_REQUEST>\nhi\n</USER_REQUEST>"
+        )));
     }
 }

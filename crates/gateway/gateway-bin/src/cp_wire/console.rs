@@ -11,6 +11,7 @@
 use crate::cp_wire::host::HostPlane;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use vm2_cluster::node_boot::AuthCragPush;
 use vm2_hostports::BoxFut;
 use vm2_panel::handlers::slots::credw::port::SlotCredRuntime;
 use vm2_slot::docker_engine::{Engine, UnixConnector};
@@ -21,6 +22,7 @@ pub struct VmConsoleSlot {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub engine: Arc<Engine<UnixConnector>>,
     pub host: Arc<HostPlane>,
+    pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     /// The credential single writer (vm2-oauth).
     pub refresh: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
     /// The slot runtime (its cluster half projects credentials to a node).
@@ -89,6 +91,7 @@ impl vm2_oauth::client_sync::ClientSyncHooks for ConsoleCredHooks<'_> {
 /// and `POST /vms/:id/credentials/sync`, panel-routes.mjs:6227).
 pub(crate) async fn reconcile_slot_client_credentials(
     host: &Arc<HostPlane>,
+    proxies: &vm2_panel::handlers::proxies::ProxyService,
     refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     runtime: Option<&Arc<crate::cp_wire::slotexec::EngineSlotRuntime>>,
     vm: &Value,
@@ -100,13 +103,12 @@ pub(crate) async fn reconcile_slot_client_credentials(
         refresh,
         vm,
         // The refresh leaves through the slot's own exit (fail closed without one).
-        slot: crate::cp_wire::refresh_record::oauth_slot_ref(&host.project_root, vm).unwrap_or(
-            vm2_oauth::refresh::SlotRef {
+        slot: crate::cp_wire::refresh_record::oauth_slot_ref(&host.project_root, vm, proxies)
+            .unwrap_or(vm2_oauth::refresh::SlotRef {
                 vm_id: id.to_owned(),
                 home_dir: home.clone().unwrap_or_default(),
                 egress: vm2_oauth::worker::EgressView::Unbound,
-            },
-        ),
+            }),
         host,
         node: runtime.and_then(|r| r.node.get().cloned()),
     };
@@ -168,6 +170,7 @@ pub(crate) fn mirror_refreshed_credential(
     vm_id: &str,
     home: &std::path::Path,
     mirror: &RefreshMirror,
+    refreshed: bool,
     now_ms: i64,
 ) -> Result<bool, String> {
     let Some(cred) = vm2_oauth::credfile::read_worker_credential_file(home) else {
@@ -179,6 +182,7 @@ pub(crate) fn mirror_refreshed_credential(
     }
     let mut calls = Vec::new();
     let opts = vm2_oauth::import::PersistOptions {
+        accept_live_grant: refreshed,
         machine_profile: mirror.machine_profile.clone(),
         ..Default::default()
     };
@@ -253,6 +257,7 @@ pub(crate) fn machine_profile_hook(
 ///    6a), preserving local UDS kernel sync, cluster-node SSH 2x 200ms retry, and custom-erofs KVM
 ///    `kin-slot-agent` NDJSON-over-UDS projection.
 pub(crate) struct MirroringRefreshPublisher {
+    pub on_resync: super::slots::ResyncCallback,
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
     pub mirror: RefreshMirror,
     pub delegate: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>>,
@@ -260,13 +265,43 @@ pub(crate) struct MirroringRefreshPublisher {
 
 #[async_trait::async_trait]
 impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
-    async fn after_refresh(&self, vm_id: &str, slot_dir: &std::path::Path) -> Result<(), String> {
+    fn publish_subscription(&self, vm_id: &str, profile: &Value) {
+        use vm2_oauth::probe_host::subscription_profile_update;
+        use vm2_slot::vm_file::Patch;
+
+        let mut changed = false;
+        let result = self.vm_store.patch(vm_id, |vm| {
+            let mut record = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+            if subscription_profile_update(&mut record, profile, false).is_none() {
+                return Patch::Skip;
+            }
+            let JsValue::Object(next) = vm2_slot::json_bridge::from_serde(&record) else {
+                return Patch::Skip;
+            };
+            *vm = next;
+            changed = true;
+            Patch::Mutated
+        });
+        if result.is_err() {
+            tracing::warn!(vm = %vm_id, "could not save subscription after OAuth refresh");
+        } else if changed {
+            (self.on_resync)("oauth_subscription");
+        }
+    }
+
+    async fn after_refresh(
+        &self,
+        vm_id: &str,
+        slot_dir: &std::path::Path,
+        refreshed: bool,
+    ) -> Result<(), String> {
         // slot-oauth.mjs:540-546: seal (done by the worker), mirror to vm.json, then project.
         mirror_refreshed_credential(
             &self.vm_store,
             vm_id,
             &slot_dir.join("cli-home"),
             &self.mirror,
+            refreshed,
             vm2_oauth::js::now_ms(),
         )?;
         let Some(delegate) = self.delegate.get() else {
@@ -276,7 +311,7 @@ impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
             );
             return Err("credential refresh publisher delegate not attached".into());
         };
-        delegate.after_refresh(vm_id, slot_dir).await
+        delegate.after_refresh(vm_id, slot_dir, refreshed).await
     }
 }
 
@@ -294,6 +329,10 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
 
     fn exec_user(&self, vm: &Value) -> String {
         vm2_hostports::slothost::exec_user(vm, &self.host.env)
+    }
+
+    fn ipv6_enabled(&self) -> bool {
+        crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&self.proxies))
     }
 
     fn cli_bin(&self, vm: &Value) -> String {
@@ -329,13 +368,29 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)> {
         let lic = self.host.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
         let ctx = vm2_hostports::materialize::LayoutCtx {
             project_root: &self.host.project_root,
             wrap: &self.host.wrap,
             package: &self.host.package,
             check_license: &check,
+            routing: &routing,
         };
         stage_auth_claude_with(&ctx, &self.host.env, vm)
+    }
+
+    fn push_remote_auth_cli<'a>(
+        &'a self,
+        vm: &'a Value,
+    ) -> BoxFut<'a, vm2_cluster::error::ClusterResult<AuthCragPush>> {
+        Box::pin(async move {
+            let node = self.runtime.as_ref().and_then(|r| r.node.get().cloned());
+            let (Some(node), JsValue::Object(obj)) = (node, vm2_slot::json_bridge::from_serde(vm))
+            else {
+                return Ok(AuthCragPush::Unsupported);
+            };
+            node.push_auth_crag_slot(&obj).await
+        })
     }
 
     /// `prepareClaudeClientCredentials(slotExec(projectRoot, vm))` (go-worker-client.mjs:3021):
@@ -351,6 +406,7 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
             };
             Ok(reconcile_slot_client_credentials(
                 &self.host,
+                &self.proxies,
                 refresh,
                 self.runtime.as_ref(),
                 vm,
@@ -410,6 +466,8 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
                     load_source: "native_login".into(),
                     attempt: None,
                     from_native_login: true,
+                    force_overwrite: true,
+                    allow_duplicate_refresh: false,
                 },
             )
             .await;
@@ -488,15 +546,55 @@ pub(crate) fn stage_auth_claude_with(
     }
     if let Some(installed) = env.installed_root(vm) {
         if installed.join("manifest.json").is_file() {
-            let mut opts = vm2_crag::package::VerifyOpts::new(&env.slot_arch(vm));
+            let arch = env.slot_arch(vm);
+            let mut opts = vm2_crag::package::VerifyOpts::new(&arch);
             opts.allow_previous_claude = true;
-            return vm2_crag::package::verify_crag_v2_tree(
-                &installed,
-                &opts,
-                ctx.package.digests(),
-            )
-            .map(|_| ())
-            .map_err(|e| (e.code.clone(), e.error.clone()));
+            if vm2_hostports::materialize::is_crag_inference_slot(env, vm, ctx.routing) {
+                return vm2_crag::package::verify_crag_v2_tree(
+                    &installed,
+                    &opts,
+                    ctx.package.digests(),
+                )
+                .map(|_| ())
+                .map_err(|e| (e.code.clone(), e.error.clone()));
+            }
+            let installed_ok =
+                vm2_crag::package::verify_crag_v2_tree(&installed, &opts, ctx.package.digests());
+            let pkg_root = env.package_root(&arch);
+            let needs_refresh = match (&installed_ok, &pkg_root) {
+                (Ok(_), Ok(Some(src))) => !vm2_hostports::materialize::files_equal(
+                    &src.join("manifest.json"),
+                    &installed.join("manifest.json"),
+                ),
+                (Ok(_), Ok(None) | Err(_)) => false,
+                (Err(_), _) => true,
+            };
+            if !needs_refresh {
+                return Ok(());
+            }
+            let (uid, gid) = owner_ids();
+            let r = vm2_hostports::materialize::materialize_crag_v2(ctx, vm, uid, gid, false);
+            // Verified again either way: a failed refresh may have touched the tree.
+            let now =
+                vm2_crag::package::verify_crag_v2_tree(&installed, &opts, ctx.package.digests())
+                    .map(|_| ())
+                    .map_err(|e| (e.code.clone(), e.error.clone()));
+            if r.get("ok") == Some(&Value::Bool(false)) {
+                let code = r["code"].as_str().unwrap_or("crag_stage_failed");
+                let error = r["error"].as_str().unwrap_or("");
+                if installed_ok.is_err() || now.is_err() {
+                    return Err((code.to_owned(), error.to_owned()));
+                }
+                // Outside the macro: `tracing` brings its own `Value` into scope there.
+                let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+                tracing::warn!(
+                    vm = vm_id,
+                    code,
+                    error = %vm2_cluster::migration::redact_secrets(error),
+                    "[slot-shell] CRAG auth CLI refresh failed; login goes on with the installed, still valid tree"
+                );
+            }
+            return now;
         }
     }
     let (uid, gid) = owner_ids();
@@ -527,6 +625,7 @@ pub fn consoles(
         vm_store: slots.vm_store.clone(),
         engine: slots.engine.clone(),
         host: host.clone(),
+        proxies: slots.proxies.clone(),
         refresh: Some(slots.refresh.clone()),
         runtime: Some(slots.runtime.clone()),
         cred: cred.map(|r| (r, slots.lifecycle.clone())),
@@ -566,6 +665,83 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn refresh_publisher_mirrors_plan_changes_and_preserves_verified_profile() {
+        use vm2_oauth::refresh::SlotRef;
+        use vm2_oauth::worker::{EgressView, NoPublish, RefreshPublisher};
+        use vm2_sched_helpers::panel::slots::quota::fable_plan_eligible;
+
+        let root = temp_root("refresh-plan");
+        let slot = SlotRef {
+            vm_id: "vm-1".into(),
+            home_dir: root.join("vms/vm-1/cli-home"),
+            egress: EgressView::Explicit(String::new()),
+        };
+        fs::create_dir_all(slot.home_dir.join(".claude")).unwrap();
+        fs::write(
+            vm2_oauth::credfile::slot_worker_credential_path(&slot.home_dir),
+            json!({"claudeAiOauth":{"accessToken":"test", "refreshToken":"test",
+                "accountUuid":"a", "orgUuid":"o", "subscriptionType":"pro"}})
+            .to_string(),
+        )
+        .unwrap();
+        let path = root.join("vms/vm-1.json");
+        fs::write(
+            &path,
+            json!({"id":"vm-1", "claude":{"account_uuid":"a", "org_uuid":"o",
+            "subscription_type":"pro"}})
+            .to_string(),
+        )
+        .unwrap();
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let count = syncs.clone();
+        let publisher = MirroringRefreshPublisher {
+            vm_store: Arc::new(vm2_slot::vm_file::VmStore::new(
+                root.to_string_lossy(),
+                Arc::new(vm2_slot::util::SystemClock),
+            )),
+            mirror: RefreshMirror {
+                lifecycle: Arc::new(vm2_oauth::lifecycle::NoLifecycle),
+                machine_profile: None,
+            },
+            delegate: Arc::new(std::sync::OnceLock::from(
+                Arc::new(NoPublish) as Arc<dyn vm2_oauth::worker::RefreshPublisher>
+            )),
+            on_resync: Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        };
+        let read = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        let mirror = || publisher.after_refresh(&slot.vm_id, slot.home_dir.parent().unwrap(), true);
+        assert!(!fable_plan_eligible(&read()));
+        mirror().await.unwrap();
+        let observed_at = vm2_oauth::js::now_ms();
+        let profile = vm2_oauth::usage_probe::oauth_subscription_from_profile(
+            &json!({"account":{"uuid":"a"},"organization":{"uuid":"o",
+                "organization_type":"claude_team","seat_tier":"team_premium"}}),
+            observed_at,
+        );
+        publisher.publish_subscription(&slot.vm_id, &profile);
+        assert!(fable_plan_eligible(&read()));
+        mirror().await.unwrap();
+        assert_eq!(read()["claude"]["subscription_type"], "team");
+        assert!(fable_plan_eligible(&read()));
+        mirror().await.unwrap();
+        let refreshed_at =
+            vm2_oauth::js::date_parse(read()["claude"]["refreshed_at"].as_str().unwrap()).unwrap();
+        let pro_observed_at = vm2_oauth::js::now_ms()
+            .max(refreshed_at)
+            .max(observed_at + 1);
+        publisher.publish_subscription(
+            &slot.vm_id,
+            &json!({"subscription_type":"pro",
+            "account_uuid":"a", "org_uuid":"o", "observed_at":pro_observed_at}),
+        );
+        assert!(!fable_plan_eligible(&read()));
+        assert_eq!(syncs.load(Ordering::Relaxed), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn fake_elf64(tag: &[u8]) -> Vec<u8> {
@@ -682,6 +858,7 @@ mod tests {
             wrap: &wrap,
             package: &package,
             check_license: &allow_license,
+            routing: &JsValue::Null,
         };
         let slot_env = vm2_slot::env::SlotEnv::empty();
         let vm = json!({
@@ -739,6 +916,356 @@ mod tests {
             }
         }
         make_writable_tree(&root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn seed_legacy_unsigned_crag_tree(dir: &Path) {
+        // Reproduce the legacy CRAG v2 layout where the encrypted payload and sha256 map are
+        // intact, but `officialClaude` is bundled without `sha256`/`signature` -> fails
+        // verification specifically with `crag_v2_auth_invalid`.
+        seed_signed_crag_pkg(dir);
+        let manifest_path = dir.join("manifest.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["software_version"] = json!("3.1.3");
+        if let Some(official) = manifest
+            .get_mut("officialClaude")
+            .and_then(Value::as_object_mut)
+        {
+            official.remove("sha256");
+            official.remove("signature");
+        }
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn stage_auth_claude_self_heals_legacy_unsigned_wrap_slot_without_touching_wrapper() {
+        let root = temp_root("wrap-self-heal");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+
+        let vm = json!({
+            "id": "slot-wrap-1",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+            // Left over from before the slot was switched back to `wrap`.
+            "kernel_installation": { "kernel": "crag" },
+        });
+        let kin_dir = root.join("vms/slot-wrap-1/cli-home/.kin");
+        let installed = kin_dir.join("crag-v2");
+        seed_legacy_unsigned_crag_tree(&installed);
+
+        let wrapper_path = kin_dir.join("kin-kernel");
+        let wrap_wrapper = vm2_kernelops::wrap::wrap_kernel_wrapper_script();
+        fs::write(&wrapper_path, &wrap_wrapper).unwrap();
+        fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kernel_json_path = root.join("vms/slot-wrap-1/run/kernel.json");
+        fs::create_dir_all(kernel_json_path.parent().unwrap()).unwrap();
+        let kernel_json_before = br#"{"dataplane":"wrap","kernel":"wrap"}"#;
+        fs::write(&kernel_json_path, kernel_json_before).unwrap();
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        let slot_env = vm2_slot::env::SlotEnv::empty();
+
+        stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect("wrap slot with legacy unsigned CRAG tree must self-heal");
+
+        assert_eq!(
+            fs::read_to_string(&wrapper_path).unwrap(),
+            wrap_wrapper,
+            "wrap kin-kernel wrapper must remain untouched (select=false)"
+        );
+        assert_eq!(
+            fs::read(&kernel_json_path).unwrap(),
+            kernel_json_before,
+            "run/kernel.json must remain byte-identical"
+        );
+        let mut opts = vm2_crag::package::VerifyOpts::new("amd64");
+        opts.allow_previous_claude = true;
+        let verified = vm2_crag::package::verify_crag_v2_tree(&installed, &opts, package.digests())
+            .expect("healed tree must verify cleanly");
+        assert_eq!(verified.manifest["software_version"], "5.0.3");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_auth_claude_refuses_overwrite_on_active_crag_inference_slot() {
+        let crag =
+            vm2_slot::json_bridge::from_serde(&json!({ "inference": { "dataplane": "crag" } }));
+        let unset = JsValue::Null;
+        for (tag, vm, routing, install_crag_wrapper) in [
+            (
+                "crag-inherited",
+                json!({
+                    "id": "slot-crag-inherited",
+                    "kernel": "ubuntu-24.04",
+                    "runtime_type": "docker",
+                }),
+                &crag,
+                false,
+            ),
+            (
+                "crag-dataplane",
+                json!({
+                    "id": "slot-crag-dp",
+                    "kernel": "ubuntu-24.04",
+                    "runtime_type": "docker",
+                    "dataplane": "crag",
+                }),
+                &unset,
+                false,
+            ),
+            // No dataplane anywhere: the last kernel install decides.
+            (
+                "crag-kernel-install",
+                json!({
+                    "id": "slot-crag-ki",
+                    "kernel": "ubuntu-24.04",
+                    "runtime_type": "docker",
+                    "kernel_installation": { "kernel": "crag" },
+                }),
+                &unset,
+                false,
+            ),
+            (
+                "crag-wrapper",
+                json!({
+                    "id": "slot-crag-wr",
+                    "kernel": "ubuntu-24.04",
+                    "runtime_type": "docker",
+                    "dataplane": "wrap",
+                }),
+                &unset,
+                true,
+            ),
+        ] {
+            let root = temp_root(tag);
+            let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+            seed_signed_crag_pkg(&pkg_dir);
+
+            let id = vm["id"].as_str().unwrap();
+            let kin_dir = root.join("vms").join(id).join("cli-home/.kin");
+            let installed = kin_dir.join("crag-v2");
+            seed_legacy_unsigned_crag_tree(&installed);
+            if install_crag_wrapper {
+                let wrapper = kin_dir.join("kin-kernel");
+                fs::write(
+                    &wrapper,
+                    vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+                )
+                .unwrap();
+                fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let manifest_before = fs::read(installed.join("manifest.json")).unwrap();
+
+            let (package, wrap) = make_pkg_and_wrap(&root);
+            let allow_license = |_: &Value| json!({ "ok": true });
+            let ctx = LayoutCtx {
+                project_root: &root,
+                wrap: &wrap,
+                package: &package,
+                check_license: &allow_license,
+                routing,
+            };
+            let slot_env = vm2_slot::env::SlotEnv::empty();
+
+            let err = stage_auth_claude_with(&ctx, &slot_env, &vm)
+                .expect_err("active CRAG inference slot must fail closed");
+            assert_eq!(err.0, "crag_v2_manifest_invalid", "case {tag}: {err:?}");
+            assert!(
+                err.1.contains("authorization is invalid"),
+                "case {tag}: {err:?}"
+            );
+            assert_eq!(
+                fs::read(installed.join("manifest.json")).unwrap(),
+                manifest_before,
+                "case {tag}: existing manifest must not be overwritten"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn stage_auth_claude_fails_closed_when_control_plane_package_tampered() {
+        let root = temp_root("wrap-tampered-src");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+        fs::write(pkg_dir.join("crag-v2"), fake_elf64(b"tampered")).unwrap();
+
+        let vm = json!({
+            "id": "slot-wrap-tampered",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+        let installed = root.join("vms/slot-wrap-tampered/cli-home/.kin/crag-v2");
+        seed_legacy_unsigned_crag_tree(&installed);
+        let manifest_before = fs::read(installed.join("manifest.json")).unwrap();
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        let slot_env = vm2_slot::env::SlotEnv::empty();
+
+        let err = stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect_err("tampered control-plane package must fail closed");
+        assert!(!err.0.is_empty());
+        assert_eq!(
+            fs::read(installed.join("manifest.json")).unwrap(),
+            manifest_before,
+            "existing slot tree must be preserved when control-plane source is invalid"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_auth_claude_keeps_valid_wrap_tree_when_control_plane_package_absent() {
+        let root = temp_root("wrap-offline-valid");
+        let vm = json!({
+            "id": "slot-wrap-offline",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+        let installed = root.join("vms/slot-wrap-offline/cli-home/.kin/crag-v2");
+        seed_signed_crag_pkg(&installed);
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        let slot_env = vm2_slot::env::SlotEnv::empty();
+
+        stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect("valid pre-staged wrap tree must succeed when control-plane package is absent");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_auth_claude_keeps_valid_wrap_tree_when_the_refresh_fails() {
+        let root = temp_root("wrap-valid-tampered-src");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+        fs::write(pkg_dir.join("crag-v2"), fake_elf64(b"tampered")).unwrap();
+        let vm = json!({
+            "id": "slot-wrap-keep",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+        let installed = root.join("vms/slot-wrap-keep/cli-home/.kin/crag-v2");
+        seed_signed_crag_pkg(&installed);
+        let manifest_path = installed.join("manifest.json");
+        let mut old: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        old["software_version"] = json!("5.0.2");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let before = fs::read(&manifest_path).unwrap();
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        stage_auth_claude_with(&ctx, &vm2_slot::env::SlotEnv::empty(), &vm)
+            .expect("a valid installed tree must survive a damaged control-plane package");
+        assert_eq!(fs::read(&manifest_path).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_auth_claude_syncs_valid_outdated_wrap_slot_without_touching_wrapper() {
+        let root = temp_root("wrap-valid-outdated");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+
+        let vm = json!({
+            "id": "slot-wrap-outdated",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "wrap",
+        });
+        let kin_dir = root.join("vms/slot-wrap-outdated/cli-home/.kin");
+        let installed = kin_dir.join("crag-v2");
+        seed_signed_crag_pkg(&installed);
+        let manifest_path = installed.join("manifest.json");
+        let mut old_manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        old_manifest["software_version"] = json!("5.0.2");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&old_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let wrapper_path = kin_dir.join("kin-kernel");
+        let wrap_wrapper = vm2_kernelops::wrap::wrap_kernel_wrapper_script();
+        fs::write(&wrapper_path, &wrap_wrapper).unwrap();
+        fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+            routing: &JsValue::Null,
+        };
+        let slot_env = vm2_slot::env::SlotEnv::empty();
+
+        // Precondition: the outdated slot tree itself passes verification.
+        let mut opts = vm2_crag::package::VerifyOpts::new("amd64");
+        opts.allow_previous_claude = true;
+        let before = vm2_crag::package::verify_crag_v2_tree(&installed, &opts, package.digests())
+            .expect("outdated slot tree must verify before sync");
+        assert_eq!(before.manifest["software_version"], "5.0.2");
+
+        stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect("valid outdated wrap slot must auto-sync to control-plane package");
+
+        let after = vm2_crag::package::verify_crag_v2_tree(&installed, &opts, package.digests())
+            .expect("synced slot tree must verify");
+        assert_eq!(after.manifest["software_version"], "5.0.3");
+        assert_eq!(
+            fs::read_to_string(&wrapper_path).unwrap(),
+            wrap_wrapper,
+            "wrap kin-kernel wrapper must remain untouched"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -89,6 +89,8 @@ pub struct ImageTokens {
     pub output: u64,
     pub image_output: u64,
     pub thoughts: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub image_usage_incomplete: bool,
 }
 
 fn modality(details: &Value, total: u64) -> Option<u64> {
@@ -156,27 +158,13 @@ impl ImageTokens {
             output,
             image_output,
             thoughts,
+            image_usage_incomplete: false,
         })
     }
 
     pub fn openai(u: &Value) -> Option<Self> {
-        let mut normalized = u.clone();
-        if let Some(details) = u.get("output_tokens_details")
-            && details.get("text_tokens").is_none()
-            && details["image_tokens"].is_u64()
-            && details["image_tokens"] == u["output_tokens"]
-        {
-            normalized["output_tokens_details"]["text_tokens"] = Value::from(0);
-        }
-        let usage = ImageUsageInput::from_usage_json(&normalized, None, true);
-        let split = match u["input_tokens_details"].get("cached_tokens_details") {
-            Some(value) => Some((
-                value["text_tokens"].as_u64()?,
-                value["image_tokens"].as_u64()?,
-            )),
-            None => None,
-        };
-        let (_, image, _, cached_image) = usage.checked_inputs_with_cache(split)?;
+        let usage = ImageUsageInput::from_usage_json(u, None, true);
+        let (_, image, _, cached_image) = usage.checked_inputs()?;
         Some(Self {
             input: usage.input_tokens,
             image_input: Some(image),
@@ -185,6 +173,7 @@ impl ImageTokens {
             output: usage.output_tokens,
             image_output: usage.output_tokens,
             thoughts: 0,
+            image_usage_incomplete: ImageUsageInput::cache_count_omitted(u),
         })
     }
 }
@@ -211,6 +200,49 @@ impl PriceCatalog {
         n: u32,
         at: i64,
     ) -> Option<ImageBillingQuote> {
+        self.quote_for_policy(key, key.image_billing.as_ref()?, spec, n, at)
+    }
+
+    /// Standard keys pay for the whole response's measured tokens, irrespective of image count.
+    pub fn standard_image_cost(
+        &self,
+        key: &ApiKeyAuthRecord,
+        model: &str,
+        usage: &Value,
+        at: i64,
+    ) -> Option<UnifiedCostBreakdown> {
+        let spec = gateway_ir::resolve_image_model(model)?;
+        let quote = self.quote_for_policy(key, &ImageBilling::Actual, spec, 1, at)?;
+        let tokens = if quote.google
+            && (usage.get("usageMetadata").is_some() || usage.get("promptTokenCount").is_some())
+        {
+            ImageTokens::google(usage.get("usageMetadata").unwrap_or(usage))?
+        } else {
+            ImageTokens::openai(usage)?
+        };
+        let amount = quote.settle(1, Some(tokens), false)?;
+        let total_cost = amount.base as f64 / SCALE as f64;
+        Some(UnifiedCostBreakdown {
+            known: true,
+            pricing_model: Some(spec.pricing_id.into()),
+            price_source: Some(quote.price_source),
+            price_version: quote.price_version,
+            image_cost: Some(total_cost),
+            total_cost,
+            actual_cost: amount.actual as f64 / SCALE as f64,
+            effective_rate_multiplier: quote.rate_multiplier,
+            ..Default::default()
+        })
+    }
+
+    fn quote_for_policy(
+        &self,
+        key: &ApiKeyAuthRecord,
+        policy: &ImageBilling,
+        spec: &ImageModelSpec,
+        n: u32,
+        at: i64,
+    ) -> Option<ImageBillingQuote> {
         if !(1..=4).contains(&n) {
             return None;
         }
@@ -220,7 +252,6 @@ impl PriceCatalog {
         } else {
             PricingPlatform::OpenAi
         };
-        let policy = key.image_billing.as_ref()?;
         let mut quote = ImageBillingQuote {
             mode: "actual",
             model: spec.id,
@@ -331,7 +362,8 @@ impl ImageBillingQuote {
         i64::try_from(sum.checked_add(500_000)? / 1_000_000).ok()
     }
 
-    /// Explicit failures bypass this calculator entirely. Only confirmed writes count.
+    /// Only confirmed writes count. A failure is priced only at a fixed price, and
+    /// only after a confirmed image.
     pub fn settle(
         &self,
         delivered: u32,
@@ -430,6 +462,57 @@ mod tests {
     }
 
     #[test]
+    fn omitted_image_cache_bills_full_inputs_without_claiming_a_reported_zero() {
+        let mut usage = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        let quote = quote("gpt-image-2.6-flare", json!({"mode":"actual"}));
+        for missing in [true, false] {
+            let tokens = ImageTokens::openai(&usage).unwrap();
+            assert_eq!(quote.settle(2, Some(tokens), false).unwrap().base, 665000);
+            assert_eq!(
+                json!(tokens)
+                    .get("image_usage_incomplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                missing
+            );
+            usage["cached_tokens"] = json!(0);
+        }
+    }
+
+    #[test]
+    fn official_image_cache_split_is_shared_by_tools_edits_and_multi_output_settlement() {
+        let cat = PriceCatalog::new();
+        for id in [
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+        ] {
+            let mut u = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
+            let q = quote(id, json!({"mode":"actual"}));
+            let tokens = ImageTokens::openai(&u).unwrap();
+            // 30*5 + 10*1.25 + 40*8 + 20*2 + 200*30, once per aggregate.
+            for (n, cancel) in [(1, false), (4, false), (2, true), (0, true)] {
+                let a = q.settle(n, Some(tokens), cancel).unwrap();
+                assert_eq!((a.base, a.actual), (652250, 782700));
+            }
+            let tool = |value: &Value| {
+                cat.image_cost_from_usage(
+                    &ImageUsageInput::from_usage_json(value, Some(id.into()), false),
+                    0,
+                )
+            };
+            assert_eq!(tool(&u).image_cost, Some(0.0065225));
+            u["cached_tokens_details"]["cached_text_tokens"] = json!(11);
+            assert!(!tool(&u).known && ImageTokens::openai(&u).is_none());
+            u.as_object_mut().unwrap().remove("cached_tokens_details");
+            assert!(!tool(&u).known && ImageTokens::openai(&u).is_none());
+            u["input_tokens_details"] = json!({"text_tokens":100,"image_tokens":0});
+            assert_eq!(tool(&u).image_cost, Some(0.0063875));
+        }
+    }
+
+    #[test]
     fn image_actual_requires_verified_modalities_and_cancel_never_counts_an_attempt() {
         let mut u = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50,"cached_tokens":100},"output_tokens_details":{"image_tokens":200}});
         for id in ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"] {
@@ -458,8 +541,19 @@ mod tests {
             let amount = |v: &Value| q.settle(1, ImageTokens::google(v), false);
             assert_eq!(amount(&u).unwrap().base, expected);
             assert_eq!(amount(&u).unwrap().actual, expected * 12 / 10);
+            let key = ApiKeyAuthRecord {
+                rate_multiplier: 1.2,
+                ..Default::default()
+            };
+            let catalog = PriceCatalog::new();
+            let standard = catalog.standard_image_cost(&key, id, &u, 0).unwrap();
+            assert_eq!(
+                standard.actual_cost,
+                amount(&u).unwrap().actual as f64 / 1e8
+            );
             u["thoughtsTokenCount"] = json!(20);
             assert!(amount(&u).is_none());
+            assert!(catalog.standard_image_cost(&key, id, &u, 0).is_none());
             u["candidatesTokenCount"] = json!(1270);
             u["candidatesTokensDetails"][0]["tokenCount"] = json!(1270);
             assert_ne!(amount(&u).unwrap().base, expected);

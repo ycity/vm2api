@@ -142,6 +142,9 @@ impl ExitPort for StubExit {
     ) -> Result<Option<ExitAudit>, ControlError> {
         Ok(None)
     }
+    fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+        Ok(())
+    }
     fn create_exit(
         &self,
         _vm_id: &str,
@@ -630,7 +633,7 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
         vhost_vsock_usable: false,
         vsock_device: false,
         lxcfs_files: false,
-        worker_bin: false,
+        sys_dmi_id: false,
         kernel_bin: false,
         oauth_helper: false,
     };

@@ -18,6 +18,153 @@ pub(super) const MAX_PREV_RESPONSES_PER_SESSION: usize = 2;
 
 pub(super) const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
 
+pub(super) const MAX_SESSION_HOME_PATHS: usize = 8_192;
+
+pub(super) const SESSION_HOME_PATH_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Debug)]
+struct SessionHomePathEntry {
+    state: Arc<gateway_ir::HomePathSessionState>,
+    updated_at: Instant,
+}
+
+/// Bounded in-memory store of per-session + per-slot home-path unification bindings so
+/// multi-turn and incremental (`previous_response_id`) requests keep identical 2-layer home
+/// mappings and restore responses even when a follow-up delta carries no paths.
+#[derive(Debug, Default)]
+pub struct SessionHomePathStore {
+    inner: Mutex<HashMap<String, SessionHomePathEntry>>,
+}
+
+impl SessionHomePathStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(
+        &self,
+        key: &str,
+        target_slot_home: &str,
+    ) -> Option<Arc<gateway_ir::HomePathSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || target_slot_home.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        if entry.state.target_slot_home != target_slot_home {
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record(&self, key: String, state: gateway_ir::HomePathSessionState) {
+        self.record_shared(key, Arc::new(state));
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::HomePathSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || state.target_slot_home.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionHomePathEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SessionBrandEntry {
+    state: Arc<gateway_ir::BrandSessionState>,
+    updated_at: Instant,
+}
+
+/// Bounded in-memory store of per-session + per-slot reversible brand aliasing state so
+/// multi-turn conversations and prefix-cache hits keep identical numbered brand aliases and 100%
+/// lossless response restoration.
+#[derive(Debug, Default)]
+pub struct SessionBrandStore {
+    inner: Mutex<HashMap<String, SessionBrandEntry>>,
+}
+
+impl SessionBrandStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<Arc<gateway_ir::BrandSessionState>> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let now = Instant::now();
+        let entry = guard.get(trimmed)?;
+        if now.duration_since(entry.updated_at) > SESSION_HOME_PATH_TTL {
+            guard.remove(trimmed);
+            return None;
+        }
+        Some(Arc::clone(&entry.state))
+    }
+
+    pub fn record_shared(&self, key: String, state: Arc<gateway_ir::BrandSessionState>) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !guard.contains_key(trimmed) && guard.len() >= MAX_SESSION_HOME_PATHS {
+            guard.retain(|_, v| now.duration_since(v.updated_at) <= SESSION_HOME_PATH_TTL);
+            if guard.len() >= MAX_SESSION_HOME_PATHS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            trimmed.to_owned(),
+            SessionBrandEntry {
+                state,
+                updated_at: now,
+            },
+        );
+    }
+}
+
 struct CountingWriter(usize);
 
 impl std::io::Write for CountingWriter {
@@ -66,6 +213,9 @@ pub struct CodexResponseOwner {
 pub struct ResponseMetadata {
     pub api_key_id: CompactString,
     pub root_session_id: Option<CompactString>,
+    /// Root session of a child thread whose own key is `root_session_id`. Continuations that
+    /// drop the child markers restore the child key, `subagent` source and this parent.
+    pub subagent_parent: Option<CompactString>,
     pub codex_owner: Option<CodexResponseOwner>,
     pub input_audio: bool,
 }
@@ -136,7 +286,21 @@ impl Default for PreviousResponseStoreState {
 }
 
 impl PreviousResponseStoreState {
+    // Per-session eviction and direct expiry can remove an entry in the middle
+    // of the FIFO. Leaving its id behind both retains memory behind a fresh
+    // head and makes a later insertion of that id inherit the old position.
     fn remove_id(&mut self, id: &str) -> bool {
+        if !self.remove_turn(id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().rposition(|x| x == id) {
+            self.order.remove(pos);
+        }
+        true
+    }
+
+    // FIFO consumers already popped the id and need no linear scan.
+    fn remove_turn(&mut self, id: &str) -> bool {
         let Some(prev) = self.map.remove(id) else {
             return false;
         };
@@ -191,7 +355,7 @@ impl PreviousResponseStoreState {
                     let Some(oldest) = self.order.pop_front() else {
                         break;
                     };
-                    if self.remove_id(&oldest) {
+                    if self.remove_turn(&oldest) {
                         removed += 1;
                     }
                     if self
@@ -394,11 +558,7 @@ impl PreviousResponseStore {
         let now = Instant::now();
         guard.prune_expired(now);
         guard.record_metadata(&id, &metadata, now);
-        if guard.remove_id(&id) {
-            if let Some(pos) = guard.order.iter().position(|x| x == &id) {
-                guard.order.remove(pos);
-            }
-        }
+        guard.remove_id(&id);
 
         // A delta following a raw upstream ID is never a complete replay snapshot.
         let Some(estimated_bytes) =
@@ -428,7 +588,7 @@ impl PreviousResponseStore {
             let Some(oldest) = guard.order.pop_front() else {
                 break;
             };
-            guard.remove_id(&oldest);
+            guard.remove_turn(&oldest);
         }
 
         if let Some(ref sid) = metadata.root_session_id {
@@ -1019,6 +1179,9 @@ pub struct GeminiToolContinuationEntry {
     pub session_id: Option<CompactString>,
     pub parent_request_id: String,
     pub pending_tool_calls: Vec<GeminiObservedToolCall>,
+    /// Calls this live conversation already received results for. Some proxies merge those
+    /// earlier results into the next batch, which CRAGGemini accepts.
+    pub resolved_call_ids: Arc<HashSet<String>>,
     pub updated_at: Instant,
 }
 
@@ -1193,7 +1356,16 @@ impl GeminiToolContinuationStore {
             return;
         }
         let now = Instant::now();
+        let mut resolved_call_ids = Arc::default();
         if let Some(prev) = guard.by_conv_id.get(conv).cloned() {
+            resolved_call_ids = prev.entry.resolved_call_ids;
+            let delivered = consumed_call_ids.iter().map(|id| id.trim()).filter(|id| {
+                prev.entry
+                    .pending_tool_calls
+                    .iter()
+                    .any(|tc| tool_call_has_id(tc, id))
+            });
+            Arc::make_mut(&mut resolved_call_ids).extend(delivered.map(str::to_owned));
             for prev_tc in &prev.entry.pending_tool_calls {
                 let cid = prev_tc.call_id.trim();
                 if !cid.is_empty() {
@@ -1215,6 +1387,7 @@ impl GeminiToolContinuationStore {
                 .map(CompactString::from),
             parent_request_id: parent_request_id.trim().to_owned(),
             pending_tool_calls: tool_calls.to_vec(),
+            resolved_call_ids,
             updated_at: now,
         };
         let conv_seq = guard.bump_seq();
@@ -1692,6 +1865,10 @@ pub(super) struct GeminiToolContinuationPlan {
     pub(super) store_update: GeminiToolContinuationStoreUpdate,
 }
 
+fn tool_call_has_id(tc: &GeminiObservedToolCall, id: &str) -> bool {
+    tc.call_id.trim() == id || tc.raw_call_id.as_deref().map(str::trim) == Some(id)
+}
+
 /// Verifies whether an inbound trailing tool-result batch actually matches a
 /// candidate `by_conv_id` continuation entry so unrelated tabs/branches sharing
 /// the same `X-Session-Id` never bind to or fold into another turn's pending tools.
@@ -1706,9 +1883,7 @@ pub(super) fn continuation_binding_matches_inbound(
     if continuation_call_ids.is_empty() {
         return trailing_tool_result_count == binding.pending_tool_calls.len();
     }
-    if trailing_tool_result_count != binding.pending_tool_calls.len()
-        || continuation_call_ids.len() != binding.pending_tool_calls.len()
-    {
+    if trailing_tool_result_count != continuation_call_ids.len() {
         return false;
     }
     let mut used = vec![false; binding.pending_tool_calls.len()];
@@ -1717,21 +1892,18 @@ pub(super) fn continuation_binding_matches_inbound(
         if cid.is_empty() {
             return false;
         }
-        let Some(pos) = binding
+        let pending = binding
             .pending_tool_calls
             .iter()
             .enumerate()
-            .position(|(idx, tc)| {
-                !used[idx]
-                    && (tc.call_id.trim() == cid
-                        || tc.raw_call_id.as_deref().map(str::trim) == Some(cid))
-            })
-        else {
-            return false;
-        };
-        used[pos] = true;
+            .position(|(idx, tc)| !used[idx] && tool_call_has_id(tc, cid));
+        match pending {
+            Some(pos) => used[pos] = true,
+            None if binding.resolved_call_ids.contains(cid) => {}
+            None => return false,
+        }
     }
-    true
+    used.into_iter().all(|matched| matched)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1751,6 +1923,22 @@ impl DraftToolHistoryValidation {
             Self::CleanNoTools | Self::StrictlyPairedWithExplicitIds
         )
     }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanNoTools => "clean_no_tools",
+            Self::StrictlyPairedWithExplicitIds => "strictly_paired",
+            Self::ContainsIdlessOrSyntheticToolIds => "idless_or_synthetic",
+            Self::UnresolvedPreviousResponseId => "unresolved_prev_resp",
+            Self::BrokenToolPairing => "broken_pairing",
+        }
+    }
+}
+
+pub(crate) fn short_hash_12(raw: &str) -> String {
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
+    digest[..12].to_owned()
 }
 
 fn validate_raw_anthropic_tool_history(body: &Value) -> DraftToolHistoryValidation {
@@ -2605,6 +2793,93 @@ pub(crate) fn derive_branched_gemini_conversation_id(
     format!("cs_{}", &digest[..24])
 }
 
+/// Derives a deterministic `call_<32hex>` ID scoped to an isolated branch `conversation_id`
+/// so cold-seeded trailing tool batches never collide with a suspended sibling conversation's
+/// `call_id` ownership table on the same CRAGGemini account.
+pub(crate) fn derive_isolated_branch_tool_call_id(
+    branch_conv_id: &str,
+    orig_call_id: &str,
+) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"vm2_gem_branch_tc_v1\0");
+    hasher.update(branch_conv_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(orig_call_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("call_{}", &digest[..32])
+}
+
+/// Rewrites ONLY the trailing 1:1-paired `(Assistant ToolCall <-> User ToolResult)` batch
+/// onto `branch_conv_id`-scoped `call_<32hex>` IDs without touching `draft.id_map`, so newly
+/// emitted `functionCall`s in the branch response keep normal client-ID mapping.
+///
+/// Strictly fail-open (returns `0` and leaves `draft` untouched) unless the trailing batch
+/// forms an exact bijection of unique, non-empty, non-synthetic call IDs.
+pub(crate) fn isolate_trailing_branch_tool_call_ids(
+    draft: &mut AttemptDraft,
+    branch_conv_id: &str,
+) -> usize {
+    let branch = branch_conv_id.trim();
+    if !is_valid_gemini_conversation_id(branch) {
+        return 0;
+    }
+    let items = draft.items();
+    let Some(last_assistant_idx) = items
+        .iter()
+        .rposition(|item| item.role == FlatRole::Assistant)
+    else {
+        return 0;
+    };
+    let mut asst_start = last_assistant_idx;
+    while asst_start > 0 && items[asst_start - 1].role == FlatRole::Assistant {
+        asst_start -= 1;
+    }
+
+    let mut call_edits: Vec<(usize, String)> = Vec::new();
+    let mut call_set: HashSet<&str> = HashSet::new();
+    for (offset, item) in items[asst_start..=last_assistant_idx].iter().enumerate() {
+        if let FlatBlock::ToolCall { call_id, .. } = &item.block {
+            let cid = call_id.trim();
+            if is_idless_or_synthetic_gemini_call_id(cid) || !call_set.insert(cid) {
+                return 0;
+            }
+            call_edits.push((asst_start + offset, cid.to_owned()));
+        }
+    }
+    if call_edits.is_empty() {
+        return 0;
+    }
+
+    let mut result_edits: Vec<(usize, String)> = Vec::new();
+    let mut result_set: HashSet<&str> = HashSet::new();
+    for (idx, item) in items.iter().enumerate().skip(last_assistant_idx + 1) {
+        if let FlatBlock::ToolResult { call_id, .. } = &item.block {
+            let cid = call_id.trim();
+            if is_idless_or_synthetic_gemini_call_id(cid) || !result_set.insert(cid) {
+                return 0;
+            }
+            result_edits.push((idx, cid.to_owned()));
+        }
+    }
+    if call_edits.len() != result_edits.len() || call_set != result_set {
+        return 0;
+    }
+
+    let isolated_count = call_edits.len();
+    let items_mut = draft.items_mut();
+    for (idx, orig) in call_edits.into_iter().chain(result_edits) {
+        let isolated = derive_isolated_branch_tool_call_id(branch, &orig);
+        match &mut items_mut[idx].block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                *call_id = isolated;
+            }
+            _ => {}
+        }
+    }
+    isolated_count
+}
+
 pub(super) const GEMINI_LINEAGE_INFLIGHT_SAFETY_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug)]
@@ -2633,6 +2908,7 @@ impl Drop for GeminiLineageInflightGuard {
 pub(crate) struct GeminiLineageResolution {
     pub(crate) routed_conv_id: String,
     pub(crate) branched: bool,
+    pub(crate) fresh_branch: bool,
     pub(crate) inflight_guard: Option<GeminiLineageInflightGuard>,
 }
 
@@ -2779,6 +3055,78 @@ fn reserve_inflight_locked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn allocate_unique_branch_conv_id(
+    inner: &Arc<Mutex<GeminiConversationLineageInner>>,
+    guard: &mut GeminiConversationLineageInner,
+    acct: &CompactString,
+    base: &str,
+    full_digest: &str,
+    salt: u8,
+    avoid: Option<&str>,
+    now: Instant,
+) -> GeminiLineageResolution {
+    for _ in 0..64 {
+        let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
+        let cand = derive_branched_gemini_conversation_id(base, &unique_seed, salt);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    for _ in 0..16 {
+        let cand = format!("cs_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    let sweep_limit = guard
+        .head_by_conv
+        .len()
+        .saturating_add(guard.inflight_by_conv.len())
+        .saturating_add(2);
+    let raw_uuid = *uuid::Uuid::new_v4().as_bytes();
+    let rand_suffix = u32::from_be_bytes([raw_uuid[0], raw_uuid[1], raw_uuid[2], raw_uuid[3]]);
+    for _ in 0..sweep_limit {
+        let cand = format!("cs_{:016x}{:08x}", guard.bump_seq(), rand_suffix);
+        if avoid == Some(cand.as_str()) {
+            continue;
+        }
+        let cand_key = (acct.clone(), cand.clone());
+        if !guard.is_conv_inflight(&cand_key, now) && !guard.head_by_conv.contains_key(&cand_key) {
+            let lease = reserve_inflight_locked(inner, guard, cand_key, now);
+            return GeminiLineageResolution {
+                routed_conv_id: cand,
+                branched: true,
+                fresh_branch: true,
+                inflight_guard: Some(lease),
+            };
+        }
+    }
+    unreachable!(
+        "pigeonhole sweep over head_by_conv + inflight_by_conv + 2 strictly distinct seq IDs must yield a free non-avoid candidate"
+    )
+}
+
 #[derive(Default)]
 pub struct GeminiConversationLineageStore {
     inner: Arc<Mutex<GeminiConversationLineageInner>>,
@@ -2809,6 +3157,37 @@ impl GeminiConversationLineageStore {
         ))
     }
 
+    pub(crate) fn lookup_prefix_route_conv_id(
+        &self,
+        account_id: &str,
+        base_conv_id: &str,
+        shared_items: &[FlatItem],
+    ) -> Option<String> {
+        let acct = CompactString::new(account_id.trim());
+        let base = base_conv_id.trim();
+        if acct.is_empty() || !is_valid_gemini_conversation_id(base) {
+            return None;
+        }
+        let prefix_digest = compute_gemini_prefix_through_last_assistant_digest(shared_items)?;
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        guard.prune_heads(now);
+        guard.prune_routes(now);
+        let route_key = (acct.clone(), base.to_owned(), prefix_digest);
+        let active_conv_id = guard
+            .route_by_prefix
+            .get(&route_key)
+            .map(|r| r.active_conv_id.clone())?;
+        if guard
+            .head_by_conv
+            .get(&(acct, active_conv_id.clone()))
+            .is_some_and(|h| h.conflicted)
+        {
+            return None;
+        }
+        Some(active_conv_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve_conversation_id(
         &self,
@@ -2820,7 +3199,9 @@ impl GeminiConversationLineageStore {
         continuation_call_ids: &[String],
         trailing_tool_result_count: usize,
         force_branch_salt: Option<u8>,
+        avoid_conv_id: Option<&str>,
     ) -> GeminiLineageResolution {
+        let avoid = avoid_conv_id.map(str::trim).filter(|s| !s.is_empty());
         let head_pending_compatible = |h: &StoredConvHead| -> bool {
             if h.pending_tool_calls.is_empty() {
                 return trailing_tool_result_count == 0;
@@ -2862,6 +3243,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         }
@@ -2872,6 +3254,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         };
@@ -2882,8 +3265,12 @@ impl GeminiConversationLineageStore {
         if let Some(salt) = force_branch_salt {
             for s in salt..=salt.saturating_add(32) {
                 let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+                if avoid == Some(cand.as_str()) {
+                    continue;
+                }
                 let cand_key = (acct.clone(), cand.clone());
                 let inflight = guard.is_conv_inflight(&cand_key, now);
+                let is_fresh = !guard.head_by_conv.contains_key(&cand_key);
                 let usable = !inflight
                     && match guard.head_by_conv.get(&cand_key) {
                         None => true,
@@ -2899,45 +3286,51 @@ impl GeminiConversationLineageStore {
                     return GeminiLineageResolution {
                         routed_conv_id: cand,
                         branched: true,
+                        fresh_branch: is_fresh,
                         inflight_guard: Some(lease),
                     };
                 }
             }
-            let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
-            let cand = derive_branched_gemini_conversation_id(base, &unique_seed, salt);
-            let cand_key = (acct.clone(), cand.clone());
-            let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
-            return GeminiLineageResolution {
-                routed_conv_id: cand,
-                branched: true,
-                inflight_guard: Some(lease),
-            };
+            return allocate_unique_branch_conv_id(
+                &self.inner,
+                &mut guard,
+                &acct,
+                base,
+                &full_digest,
+                salt,
+                avoid,
+                now,
+            );
         }
 
         if let Some(ref pd) = prefix_digest {
             let route_key = (acct.clone(), base.to_owned(), pd.clone());
             if let Some(route) = guard.route_by_prefix.get(&route_key).cloned() {
-                let head_key = (acct.clone(), route.active_conv_id.clone());
-                let inflight = guard.is_conv_inflight(&head_key, now);
-                let head_ok = !inflight
-                    && guard.head_by_conv.get(&head_key).is_some_and(|h| {
-                        !h.conflicted
-                            && h.head_digest.as_deref() == Some(pd.as_str())
-                            && head_pending_compatible(h)
-                            && (route.active_conv_id != base || !base_has_unmatched_pending_tools)
-                    });
-                if head_ok {
-                    if let Some(existing_head) = guard.head_by_conv.get(&head_key).cloned() {
-                        guard.upsert_head(head_key.clone(), existing_head, now);
+                if avoid != Some(route.active_conv_id.as_str()) {
+                    let head_key = (acct.clone(), route.active_conv_id.clone());
+                    let inflight = guard.is_conv_inflight(&head_key, now);
+                    let head_ok = !inflight
+                        && guard.head_by_conv.get(&head_key).is_some_and(|h| {
+                            !h.conflicted
+                                && h.head_digest.as_deref() == Some(pd.as_str())
+                                && head_pending_compatible(h)
+                                && (route.active_conv_id != base
+                                    || !base_has_unmatched_pending_tools)
+                        });
+                    if head_ok {
+                        if let Some(existing_head) = guard.head_by_conv.get(&head_key).cloned() {
+                            guard.upsert_head(head_key.clone(), existing_head, now);
+                        }
+                        let branched = route.active_conv_id != base;
+                        guard.upsert_route(route_key, route.active_conv_id.clone(), now);
+                        let lease = reserve_inflight_locked(&self.inner, &mut guard, head_key, now);
+                        return GeminiLineageResolution {
+                            routed_conv_id: route.active_conv_id,
+                            branched,
+                            fresh_branch: false,
+                            inflight_guard: Some(lease),
+                        };
                     }
-                    let branched = route.active_conv_id != base;
-                    guard.upsert_route(route_key, route.active_conv_id.clone(), now);
-                    let lease = reserve_inflight_locked(&self.inner, &mut guard, head_key, now);
-                    return GeminiLineageResolution {
-                        routed_conv_id: route.active_conv_id,
-                        branched,
-                        inflight_guard: Some(lease),
-                    };
                 }
             }
         }
@@ -2946,6 +3339,7 @@ impl GeminiConversationLineageStore {
         let base_inflight = guard.is_conv_inflight(&base_key, now);
         let base_occupied_or_conflicted = base_has_unmatched_pending_tools
             || base_inflight
+            || avoid == Some(base)
             || guard
                 .head_by_conv
                 .get(&base_key)
@@ -2956,6 +3350,7 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -2964,14 +3359,19 @@ impl GeminiConversationLineageStore {
             return GeminiLineageResolution {
                 routed_conv_id: base.to_owned(),
                 branched: false,
+                fresh_branch: false,
                 inflight_guard: None,
             };
         }
 
         for s in 0..=32u8 {
             let cand = derive_branched_gemini_conversation_id(base, &full_digest, s);
+            if avoid == Some(cand.as_str()) {
+                continue;
+            }
             let cand_key = (acct.clone(), cand.clone());
             let inflight = guard.is_conv_inflight(&cand_key, now);
+            let is_fresh = !guard.head_by_conv.contains_key(&cand_key);
             let usable = !inflight
                 && match guard.head_by_conv.get(&cand_key) {
                     None => true,
@@ -2987,20 +3387,22 @@ impl GeminiConversationLineageStore {
                 return GeminiLineageResolution {
                     routed_conv_id: cand,
                     branched: true,
+                    fresh_branch: is_fresh,
                     inflight_guard: Some(lease),
                 };
             }
         }
 
-        let unique_seed = format!("{full_digest}:seq{}", guard.bump_seq());
-        let cand = derive_branched_gemini_conversation_id(base, &unique_seed, 0);
-        let cand_key = (acct.clone(), cand.clone());
-        let lease = reserve_inflight_locked(&self.inner, &mut guard, cand_key, now);
-        GeminiLineageResolution {
-            routed_conv_id: cand,
-            branched: true,
-            inflight_guard: Some(lease),
-        }
+        allocate_unique_branch_conv_id(
+            &self.inner,
+            &mut guard,
+            &acct,
+            base,
+            &full_digest,
+            0,
+            avoid,
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3440,12 +3842,766 @@ pub(super) fn lookup_session_last_message_id(
     })
 }
 
+const GEMINI_SYSTEM_PREFIX_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
+const GEMINI_SYSTEM_PREFIX_AFFINITY_MAX: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct GeminiSystemPrefixEntry {
+    session_id: CompactString,
+    updated_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct GeminiSystemPrefixAffinityInner {
+    entries: HashMap<(CompactString, CompactString, CompactString), GeminiSystemPrefixEntry>,
+    order: VecDeque<((CompactString, CompactString, CompactString), u64)>,
+    next_seq: u64,
+}
+
+impl GeminiSystemPrefixAffinityInner {
+    fn prune(&mut self, now: Instant, ttl: Duration, max_entries: usize) {
+        while let Some((key, seq)) = self.order.front() {
+            match self.entries.get(key) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(stored) if stored.seq != *seq => {
+                    self.order.pop_front();
+                }
+                Some(stored)
+                    if now.duration_since(stored.updated_at) > ttl
+                        || self.entries.len() > max_entries =>
+                {
+                    let (k, _) = self.order.pop_front().unwrap();
+                    self.entries.remove(&k);
+                }
+                Some(_) => break,
+            }
+        }
+    }
+}
+
+/// Bounded in-memory affinity ledger mapping `(api_key_id, canonical_model, system_prefix_fp)`
+/// to the most recently committed Gemini scheduler `session_id`.
+///
+/// Used as a secondary `legacy_session_id` sticky hint for rolling-window or varied-first-user
+/// Gemini traffic that shares a long static `systemInstruction` (>= 2048 chars) without an
+/// explicit caller session ID. Keeping distinct primary `session_id`s preserves concurrent
+/// `SessionGate` parallelism while steering requests onto the warm Gemini account.
+pub struct GeminiSystemPrefixAffinityStore {
+    inner: Mutex<GeminiSystemPrefixAffinityInner>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl Default for GeminiSystemPrefixAffinityStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeminiSystemPrefixAffinityStore {
+    pub fn new() -> Self {
+        Self::with_limits(
+            GEMINI_SYSTEM_PREFIX_AFFINITY_TTL,
+            GEMINI_SYSTEM_PREFIX_AFFINITY_MAX,
+        )
+    }
+
+    pub(crate) fn with_limits(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(GeminiSystemPrefixAffinityInner::default()),
+            ttl,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        api_key_id: &str,
+        canonical_model: &str,
+        system_prefix_fp: &str,
+    ) -> Option<CompactString> {
+        let key_id = api_key_id.trim();
+        let model = canonical_model.trim();
+        let fp = system_prefix_fp.trim();
+        if key_id.is_empty() || model.is_empty() || fp.is_empty() {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let now = Instant::now();
+        guard.prune(now, self.ttl, self.max_entries);
+        let lookup_key = (
+            CompactString::new(key_id),
+            CompactString::new(model),
+            CompactString::new(fp),
+        );
+        guard.entries.get(&lookup_key).and_then(|entry| {
+            (now.duration_since(entry.updated_at) <= self.ttl).then(|| entry.session_id.clone())
+        })
+    }
+
+    pub(crate) fn record(
+        &self,
+        api_key_id: &str,
+        canonical_model: &str,
+        system_prefix_fp: &str,
+        session_id: &str,
+    ) {
+        let key_id = api_key_id.trim();
+        let model = canonical_model.trim();
+        let fp = system_prefix_fp.trim();
+        let sid = session_id.trim();
+        if key_id.is_empty() || model.is_empty() || fp.is_empty() || sid.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let seq = guard.next_seq;
+        let key = (
+            CompactString::new(key_id),
+            CompactString::new(model),
+            CompactString::new(fp),
+        );
+        guard.entries.insert(
+            key.clone(),
+            GeminiSystemPrefixEntry {
+                session_id: CompactString::new(sid),
+                updated_at: now,
+                seq,
+            },
+        );
+        guard.order.push_back((key, seq));
+        guard.prune(now, self.ttl, self.max_entries);
+    }
+}
+
+const NON_RESUMABLE_TOOL_ID_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_NON_RESUMABLE_TOOL_IDS: usize = 16_384;
+const MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN: usize = 64;
+const TOOL_CONTINUATION_BREAKER_WINDOW: Duration = Duration::from_secs(5 * 60);
+const TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD: u32 = 2;
+const MAX_TOOL_CONTINUATION_BREAKER_SESSIONS: usize = 4_096;
+
+/// Why a client tool-continuation request (`messages` ending in `tool_result`) was short-circuited
+/// locally before reaching CRAG / Anthropic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ToolContinuationBlockReason {
+    NonResumableToolId { tool_use_id: String },
+    SessionCircuitOpen { retry_after_sec: u64 },
+}
+
+#[derive(Clone, Debug)]
+struct SessionContinuationStrike {
+    strikes: u32,
+    first_strike_at: Instant,
+    blocked_until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct NonResumableToolContinuationState {
+    blocked_tool_ids: HashMap<String, Instant>,
+    tool_id_order: VecDeque<String>,
+    session_strikes: HashMap<String, SessionContinuationStrike>,
+    session_order: VecDeque<String>,
+    tool_id_ttl: Duration,
+    max_tool_ids: usize,
+    breaker_window: Duration,
+    max_sessions: usize,
+}
+
+impl Default for NonResumableToolContinuationState {
+    fn default() -> Self {
+        Self {
+            blocked_tool_ids: HashMap::new(),
+            tool_id_order: VecDeque::new(),
+            session_strikes: HashMap::new(),
+            session_order: VecDeque::new(),
+            tool_id_ttl: NON_RESUMABLE_TOOL_ID_TTL,
+            max_tool_ids: MAX_NON_RESUMABLE_TOOL_IDS,
+            breaker_window: TOOL_CONTINUATION_BREAKER_WINDOW,
+            max_sessions: MAX_TOOL_CONTINUATION_BREAKER_SESSIONS,
+        }
+    }
+}
+
+/// True when a `tool_use_id` carries enough random entropy (e.g. Anthropic `toolu_01...`,
+/// OpenAI `call_<random24>`, UUIDs) that it will not collide across unrelated users sharing
+/// the same relay API key. Short or sequential IDs (`call_1`, `toolu_1`, `tool_call_0001`)
+/// return `false` and are therefore scoped to `(api_key_id, session_scope)`.
+fn is_high_entropy_tool_id(id: &str) -> bool {
+    if id.len() < 16 {
+        return false;
+    }
+    let tail = id.rsplit_once('_').map_or(id, |(_, t)| t);
+    if tail.len() < 10 || tail.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut seen = [false; 128];
+    let mut distinct = 0u8;
+    for b in tail.bytes() {
+        if b.is_ascii() && !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct = distinct.saturating_add(1);
+            if distinct >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scoped_tool_id_key(
+    api_key_id: &str,
+    session_scope: Option<&str>,
+    raw_id: &str,
+) -> Option<String> {
+    let id = raw_id.trim();
+    if id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    let key = api_key_id.trim();
+    let tenant = if key.is_empty() { "anon" } else { key };
+    if is_high_entropy_tool_id(id) {
+        return Some(format!("{tenant}\0{id}"));
+    }
+    // Short / deterministic IDs (`call_1`, `toolu_1`) MUST be bound to a session scope so
+    // unrelated users sharing a multi-user relay API key never block each other's tool calls.
+    let scope = session_scope.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{tenant}\0s:{scope}\0{id}"))
+}
+
+impl NonResumableToolContinuationState {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.tool_id_order.front() {
+            match self.blocked_tool_ids.get(front) {
+                None => {
+                    self.tool_id_order.pop_front();
+                }
+                Some(&stored_at) if now.duration_since(stored_at) > self.tool_id_ttl => {
+                    if let Some(oldest) = self.tool_id_order.pop_front() {
+                        self.blocked_tool_ids.remove(&oldest);
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        while let Some(front) = self.session_order.front() {
+            match self.session_strikes.get(front) {
+                None => {
+                    self.session_order.pop_front();
+                }
+                Some(entry) => {
+                    let window_expired =
+                        now.duration_since(entry.first_strike_at) > self.breaker_window;
+                    let block_expired = entry.blocked_until.is_none_or(|until| now >= until);
+                    if window_expired && block_expired {
+                        if let Some(oldest) = self.session_order.pop_front() {
+                            self.session_strikes.remove(&oldest);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_tool_id(
+        &mut self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        raw_id: &str,
+        now: Instant,
+    ) {
+        let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, raw_id) else {
+            return;
+        };
+        if let Some(ts) = self.blocked_tool_ids.get_mut(&scoped_key) {
+            *ts = now;
+            return;
+        }
+        while self.blocked_tool_ids.len() >= self.max_tool_ids {
+            let Some(oldest) = self.tool_id_order.pop_front() else {
+                break;
+            };
+            self.blocked_tool_ids.remove(&oldest);
+        }
+        self.tool_id_order.push_back(scoped_key.clone());
+        self.blocked_tool_ids.insert(scoped_key, now);
+    }
+}
+
+/// Bounded in-memory circuit-breaker stopping client tool-continuation retry loops after an
+/// upstream Claude refusal / non-tool stop or a `"provider stop did not authorize tool continuation"`
+/// HTTP 400 (Cloudify audit: 16/16 occurrences hit confirmed banned accounts).
+#[derive(Debug, Default)]
+pub struct NonResumableToolContinuationStore {
+    inner: parking_lot::Mutex<NonResumableToolContinuationState>,
+}
+
+impl NonResumableToolContinuationStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        tool_id_ttl: Duration,
+        max_tool_ids: usize,
+        breaker_window: Duration,
+        max_sessions: usize,
+    ) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(NonResumableToolContinuationState {
+                tool_id_ttl,
+                max_tool_ids: max_tool_ids.max(1),
+                breaker_window,
+                max_sessions: max_sessions.max(1),
+                ..NonResumableToolContinuationState::default()
+            }),
+        }
+    }
+
+    /// Proactively records `tool_use` IDs emitted by a Claude turn whose terminal `stop_reason`
+    /// did not authorize tool continuation (e.g. `refusal`, `max_tokens`, `end_turn`).
+    /// High-entropy IDs are scoped to `api_key_id`; short/deterministic IDs (`call_1`, `toolu_1`)
+    /// are scoped to `(api_key_id, session_scope)` so shared multi-user relay API keys never
+    /// collide across users.
+    pub fn record_non_resumable_tool_ids<I, S>(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        tool_ids: I,
+    ) where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut iter = tool_ids
+            .into_iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+            .peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in iter {
+            state.insert_tool_id(api_key_id, session_scope, id.as_ref(), now);
+        }
+    }
+
+    /// Reactively records a `"provider stop did not authorize tool continuation"` HTTP 400:
+    /// immediately blocks all trailing `tool_use_id`s from this request (scoped to `api_key_id`,
+    /// plus `session_scope` for short/deterministic IDs) and tracks per-session strikes (opening
+    /// a 5-minute session tool-continuation circuit breaker on the 2nd strike). Returns `true`
+    /// when the session-level breaker is now open.
+    pub fn record_unauthorized_continuation_400(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> bool {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in trailing_tool_ids
+            .iter()
+            .take(MAX_NON_RESUMABLE_TOOL_IDS_PER_TURN)
+        {
+            state.insert_tool_id(api_key_id, session_scope, id, now);
+        }
+        let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let breaker_window = state.breaker_window;
+        if let Some(entry) = state.session_strikes.get_mut(scope) {
+            if now.duration_since(entry.first_strike_at) > breaker_window
+                && entry.blocked_until.is_none_or(|u| now >= u)
+            {
+                entry.strikes = 1;
+                entry.first_strike_at = now;
+                entry.blocked_until = None;
+            } else {
+                entry.strikes = entry.strikes.saturating_add(1);
+                if entry.strikes >= TOOL_CONTINUATION_BREAKER_STRIKE_THRESHOLD {
+                    entry.blocked_until = Some(now + breaker_window);
+                }
+            }
+            return entry.blocked_until.is_some_and(|u| u > now);
+        }
+        while state.session_strikes.len() >= state.max_sessions {
+            let Some(oldest) = state.session_order.pop_front() else {
+                break;
+            };
+            state.session_strikes.remove(&oldest);
+        }
+        let entry = SessionContinuationStrike {
+            strikes: 1,
+            first_strike_at: now,
+            blocked_until: None,
+        };
+        state.session_order.push_back(scope.to_owned());
+        state.session_strikes.insert(scope.to_owned(), entry);
+        false
+    }
+
+    /// Checks whether an inbound Claude tool-continuation request (`has_trailing_tool_results`)
+    /// must be rejected locally before reaching CRAG / Anthropic.
+    pub fn check_blocked(
+        &self,
+        api_key_id: &str,
+        session_scope: Option<&str>,
+        trailing_tool_ids: &[String],
+    ) -> Option<ToolContinuationBlockReason> {
+        let now = Instant::now();
+        let mut state = self.inner.lock();
+        state.prune_expired(now);
+        for id in trailing_tool_ids {
+            let trimmed = id.trim();
+            if let Some(scoped_key) = scoped_tool_id_key(api_key_id, session_scope, trimmed)
+                && let Some(&stored_at) = state.blocked_tool_ids.get(&scoped_key)
+                && now.duration_since(stored_at) <= state.tool_id_ttl
+            {
+                return Some(ToolContinuationBlockReason::NonResumableToolId {
+                    tool_use_id: trimmed.to_owned(),
+                });
+            }
+        }
+        if let Some(scope) = session_scope.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(entry) = state.session_strikes.get(scope)
+            && let Some(until) = entry.blocked_until
+            && until > now
+        {
+            let retry_after_sec = until.duration_since(now).as_secs().max(1);
+            return Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec });
+        }
+        None
+    }
+}
+
+/// Scopes the tool-continuation circuit breaker to `(api_key_id, session_id)` without Device ID.
+pub(crate) fn tool_continuation_session_scope(
+    api_key_id: &str,
+    effective_pre_session_id: Option<&str>,
+    facts_session_key: Option<&str>,
+) -> Option<String> {
+    let sid = effective_pre_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| facts_session_key.map(str::trim).filter(|s| !s.is_empty()))?;
+    let key = api_key_id.trim();
+    if key.is_empty() {
+        Some(sid.to_owned())
+    } else {
+        Some(format!("{key}:{sid}"))
+    }
+}
+
+/// True when an upstream HTTP 4xx error indicates a non-authorized tool continuation
+/// (e.g. CRAG `crag-runtime/src/runtime/tools.rs:1058` `"provider stop did not authorize tool continuation"`).
+pub(crate) fn is_unauthorized_tool_continuation_error(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
+    if !matches!(status, 400 | 409 | 422) {
+        return false;
+    }
+    if let Some(c) = code {
+        let cl = c.trim().to_ascii_lowercase();
+        if cl == "tool_continuation_not_authorized" || cl.contains("did_not_authorize_tool") {
+            return true;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("did not authorize tool continuation")
+        || lower.contains("tool continuation not authorized")
+        || lower.contains("tool_continuation_not_authorized")
+        || (lower.contains("tool") && lower.contains("not resumable"))
+}
+
+/// True when a completed Claude turn's terminal `stop_reason` does NOT authorize the client to
+/// reply with `tool_result` blocks for any `tool_use` emitted in that turn.
+pub(crate) fn stop_reason_denies_tool_continuation(
+    stop_reason: Option<&str>,
+    ended_as_refusal: bool,
+) -> bool {
+    if ended_as_refusal {
+        return true;
+    }
+    let Some(sr) = stop_reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !sr.eq_ignore_ascii_case("tool_use") && !sr.eq_ignore_ascii_case("tool_calls")
+}
+
+#[cfg(test)]
+mod non_resumable_tool_continuation_tests {
+    use super::*;
+
+    #[test]
+    fn proactive_and_reactive_continuation_breaker_blocks_retries_without_locking_normal_turns() {
+        let store = NonResumableToolContinuationStore::with_limits(
+            Duration::from_secs(60),
+            8,
+            Duration::from_secs(60),
+            4,
+        );
+
+        // Valid `tool_use` stop authorizes continuation; refusal / end_turn / max_tokens deny it.
+        assert!(!stop_reason_denies_tool_continuation(
+            Some("tool_use"),
+            false
+        ));
+        assert!(!stop_reason_denies_tool_continuation(None, false));
+        assert!(stop_reason_denies_tool_continuation(Some("refusal"), false));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("end_turn"),
+            false
+        ));
+        assert!(stop_reason_denies_tool_continuation(
+            Some("max_tokens"),
+            false
+        ));
+        assert!(stop_reason_denies_tool_continuation(Some("tool_use"), true));
+
+        // Exact CRAG error classifier.
+        assert!(is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"provider stop did not authorize tool continuation"}}"#
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            500,
+            Some("internal_error"),
+            "provider stop did not authorize tool continuation"
+        ));
+        assert!(!is_unauthorized_tool_continuation_error(
+            400,
+            Some("invalid_request_error"),
+            "messages.0.content: field required"
+        ));
+
+        // Proactive capture blocks immediate retry with a short/deterministic tool_use_id ONLY
+        // for the same `(api_key_id, session_scope)` — unrelated users sharing a multi-user relay
+        // API key (`key1` with `sess2`) must NOT be blocked by `sess1`'s refused `"call_1"`.
+        store.record_non_resumable_tool_ids("key1", Some("key1:sess1"), ["call_1"]);
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["call_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "call_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_1".to_owned()]),
+            None,
+            "short deterministic tool IDs must be isolated per session on shared relay API keys"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess1"), &["call_1".to_owned()]),
+            None,
+            "blocked tool_use_ids must be isolated per API key"
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess1"), &["toolu_other_ok".to_owned()]),
+            None
+        );
+
+        // Short/deterministic IDs without a session scope must NEVER poison an API key globally.
+        store.record_non_resumable_tool_ids("key1", None, ["call_9"]);
+        assert_eq!(
+            store.check_blocked("key1", None, &["call_9".to_owned()]),
+            None
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &["call_9".to_owned()]),
+            None
+        );
+
+        // High-entropy random tool IDs block retries on the same API key even without session scope,
+        // while staying strictly isolated from other API keys.
+        let high_entropy_id = "toolu_01AbCdEfGhIjKlMnOpQrSt";
+        store.record_non_resumable_tool_ids("key1", None, [high_entropy_id]);
+        assert_eq!(
+            store.check_blocked("key1", None, &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess2"), &[high_entropy_id.to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: high_entropy_id.to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess2"), &[high_entropy_id.to_owned()]),
+            None
+        );
+
+        // Reactive 400: 1st strike blocks those tool_use_ids immediately; 2nd strike opens session breaker.
+        assert!(!store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_1".to_owned()]
+        ));
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_spam_1".to_owned()]),
+            Some(ToolContinuationBlockReason::NonResumableToolId {
+                tool_use_id: "toolu_spam_1".to_owned()
+            })
+        );
+        assert_eq!(
+            store.check_blocked(
+                "key1",
+                Some("key1:sess_other"),
+                &["toolu_spam_1".to_owned()]
+            ),
+            None,
+            "reactive short tool_use_id must not leak across sessions on the same shared API key"
+        );
+        assert_eq!(
+            store.check_blocked("key2", Some("key2:sess_spam"), &["toolu_spam_1".to_owned()]),
+            None
+        );
+        assert!(store.record_unauthorized_continuation_400(
+            "key1",
+            Some("key1:sess_spam"),
+            &["toolu_spam_2".to_owned()]
+        ));
+        assert!(matches!(
+            store.check_blocked("key1", Some("key1:sess_spam"), &["toolu_mutated_3".to_owned()]),
+            Some(ToolContinuationBlockReason::SessionCircuitOpen { retry_after_sec })
+                if retry_after_sec >= 1
+        ));
+        // Other API key with same session ID is isolated.
+        assert_eq!(
+            store.check_blocked(
+                "key2",
+                Some("key2:sess_spam"),
+                &["toolu_mutated_3".to_owned()]
+            ),
+            None
+        );
+
+        // Capacity bound evicts oldest tool_use_ids cleanly.
+        for i in 0..12 {
+            store.record_non_resumable_tool_ids(
+                "key1",
+                Some("key1:sess_cap"),
+                [format!("toolu_cap_{i}")],
+            );
+        }
+        assert_eq!(
+            store.check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_0".to_owned()]),
+            None
+        );
+        assert!(
+            store
+                .check_blocked("key1", Some("key1:sess_cap"), &["toolu_cap_11".to_owned()])
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod gemini_system_prefix_affinity_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_and_record_isolate_by_key_model_prefix_and_bound_capacity() {
+        let store = GeminiSystemPrefixAffinityStore::with_limits(Duration::from_secs(60), 2);
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
+
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_1");
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
+            Some("sess_1")
+        );
+        assert_eq!(store.lookup("key_2", "gemini-4-carbon", "fp_a"), None);
+        assert_eq!(store.lookup("key_1", "gemini-4-neon", "fp_a"), None);
+
+        // Overwriting advances to the latest warm session ID without inflating capacity.
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_2");
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_a").as_deref(),
+            Some("sess_2")
+        );
+
+        // Exceeding max_entries (2) evicts the oldest entry.
+        store.record("key_1", "gemini-4-carbon", "fp_b", "sess_b");
+        store.record("key_1", "gemini-4-carbon", "fp_c", "sess_c");
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_b").as_deref(),
+            Some("sess_b")
+        );
+        assert_eq!(
+            store.lookup("key_1", "gemini-4-carbon", "fp_c").as_deref(),
+            Some("sess_c")
+        );
+    }
+
+    #[test]
+    fn expired_entries_are_not_returned() {
+        let store = GeminiSystemPrefixAffinityStore::with_limits(Duration::from_millis(5), 8);
+        store.record("key_1", "gemini-4-carbon", "fp_a", "sess_old");
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(store.lookup("key_1", "gemini-4-carbon", "fp_a"), None);
+    }
+}
+
 #[cfg(test)]
 mod prev_response_store_memory_tests {
     use super::*;
 
     fn make_text_item(text: &str) -> FlatItem {
         FlatItem::user_text(0, text)
+    }
+
+    #[test]
+    fn session_eviction_bounds_fifo_even_with_a_live_head() {
+        let store = PreviousResponseStore::with_limits(8, 16384, 4096, 2);
+        store.record("quiet", vec![], vec![make_text_item("anchor")]);
+        for i in 0..256 {
+            store.record_with_session(
+                format!("busy-{i}"),
+                vec![],
+                vec![make_text_item("data")],
+                Some("busy".into()),
+            );
+        }
+        let guard = store.inner.lock().unwrap();
+        assert_eq!(guard.map.len(), 3);
+        assert_eq!(guard.order.len(), guard.map.len());
+        assert_eq!(guard.order, ["quiet", "busy-254", "busy-255"]);
+    }
+
+    #[test]
+    fn reused_response_id_keeps_its_new_fifo_position() {
+        let store = PreviousResponseStore::with_limits(3, 16384, 4096, 1);
+        let record = |id: &str, session: &str| {
+            store.record_with_session(
+                id,
+                vec![],
+                vec![make_text_item("data")],
+                Some(session.into()),
+            );
+        };
+        record("anchor", "quiet");
+        record("reuse", "busy");
+        record("first", "busy"); // evicts the original reuse entry
+        record("reuse", "other");
+        record("next", "next"); // evicts anchor
+        record("last", "last"); // must evict first, not the reinserted reuse
+        assert!(store.contains_fresh("reuse"));
+        assert!(!store.contains_fresh("first"));
     }
 
     #[test]

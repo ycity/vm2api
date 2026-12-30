@@ -22,7 +22,9 @@ pub trait ImageKeys: Send + Sync {
 pub(crate) fn admin(auth: &AuthContext) -> bool {
     matches!(
         auth.kind,
-        crate::auth::AuthKind::Session | crate::auth::AuthKind::Master
+        crate::auth::AuthKind::Session
+            | crate::auth::AuthKind::Master
+            | crate::auth::AuthKind::Integration
     ) && auth.identity().role.as_str() == "admin"
 }
 
@@ -56,6 +58,25 @@ fn editor(state: &PanelState) -> Result<&dyn ImageKeys, KeyError> {
             )
             .with_status(503)
         })
+}
+
+pub(super) fn check_version(
+    state: &PanelState,
+    auth: &AuthContext,
+    version: &str,
+    header: Option<&str>,
+) -> Result<(), KeyError> {
+    if header != Some(version) && header != Some(format!("\"{version}\"").as_str()) {
+        return Err(KeyError::new(
+            "image_config_conflict",
+            "密钥配置已更新，请刷新并重新打开编辑器",
+        )
+        .with_status(409));
+    }
+    if is_delegated(auth) {
+        editor(state)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn read_body(body: Body) -> Result<Value, KeyError> {
@@ -100,8 +121,16 @@ pub(super) fn add_policy(view: &mut Map<String, Value>, record: &ApiKeyRecord, p
 fn invalid_scope() -> KeyError {
     KeyError::new(
         "invalid_image_scope",
-        "生图密钥仅允许严格账号池、指定模型与专属计费",
+        "生图密钥仅允许全部可用资源或严格账号池、指定模型与专属计费",
     )
+}
+
+fn binding_mode(value: &Value) -> Option<&'static str> {
+    match value.as_str()? {
+        "strict_pool" => Some("strict_pool"),
+        gateway_store::IMAGE_ALL_RESOURCES => Some(gateway_store::IMAGE_ALL_RESOURCES),
+        _ => None,
+    }
 }
 
 fn canonical(raw: &str) -> Result<&'static str, KeyError> {
@@ -211,6 +240,11 @@ pub(crate) async fn candidates(
         if pools.len() > 200 || pools.iter().any(|id| !ks::valid_image_pool_id(id)) {
             return Err(invalid_scope());
         }
+        let mode = binding_mode(&json!(
+            param("pool_binding_mode").unwrap_or_else(|| "strict_pool".into())
+        ))
+        .filter(|m| *m == "strict_pool" || pools.is_empty())
+        .ok_or_else(invalid_scope)?;
         let mut rec = ApiKeyRecord {
             permission_tier: Some(param("permission_tier").unwrap_or_else(|| "platform".into())),
             owner_id: param("owner_id"),
@@ -220,6 +254,7 @@ pub(crate) async fn candidates(
                     .parse()
                     .map_err(|_| invalid_scope())?,
             ),
+            pool_binding_mode: Some(mode.into()),
             default_pool_id: pools.first().cloned(),
             ..Default::default()
         };
@@ -255,7 +290,7 @@ fn check_fields(body: &Value) -> Result<(), KeyError> {
             "key_mode" => value == "image_only",
             "category" => value == "oauth",
             "group_type" => value == "all",
-            "pool_binding_mode" => value == "strict_pool",
+            "pool_binding_mode" => binding_mode(value).is_some(),
             "vm_pool_id" | "api_endpoint_id" => value.is_null(),
             "allowed_vms" | "allowed_endpoints" | "allowed_gemini_envs" => {
                 value.as_array().is_some_and(Vec::is_empty)
@@ -290,6 +325,7 @@ pub(super) async fn save(
     require_admin(auth)?;
     let repo = data.store.api_keys();
     if let Some((id, _)) = edit
+        && !is_delegated(auth)
         && body == json!({"status":"disabled"})
     {
         let Some(record) = repo
@@ -306,6 +342,13 @@ pub(super) async fn save(
             add_policy(&mut view, &record, &pools);
         }
         return Ok(json(StatusCode::OK, &json!({"ok":true,"item":view})));
+    }
+    if edit.is_some()
+        && is_delegated(auth)
+        && let Some(map) = body.as_object_mut()
+        && let Some(quota) = map.remove("quota")
+    {
+        map.entry("quota_usd").or_insert(quota);
     }
     check_fields(&body)?;
     if let Some(days) = body.get("expires_in_days") {
@@ -331,12 +374,12 @@ pub(super) async fn save(
             return Ok(not_found());
         };
         let version = old.image_config_version(&pools);
-        if header != Some(version.as_str()) && header != Some(format!("\"{version}\"").as_str()) {
-            return Err(KeyError::new(
-                "image_config_conflict",
-                "密钥配置已更新，请刷新并重新打开编辑器",
-            )
-            .with_status(409));
+        check_version(state, auth, &version, header)?;
+        // An exact list replay is a versioned read. Avoid changing updated_at or billing.
+        if is_delegated(auth) && body.as_object().is_some_and(|m| m.is_empty()) {
+            let mut item = public_key_view(&rec_json(&old), false, data);
+            add_policy(&mut item, &old, &pools);
+            return Ok(json(StatusCode::OK, &json!({"ok":true,"item":item})));
         }
         if let Some(name) = body["name"]
             .as_str()
@@ -364,9 +407,8 @@ pub(super) async fn save(
         old.rate_limit_7d = body["rate_limit_7d"].as_f64().or(old.rate_limit_7d);
         (old, pools, Some(version), None)
     } else {
-        if body["pool_binding_mode"] != "strict_pool"
-            || body.get("status").is_some_and(|s| s != "active")
-        {
+        let mode = binding_mode(&body["pool_binding_mode"]).ok_or_else(invalid_scope)?;
+        if body.get("status").is_some_and(|s| s != "active") {
             return Err(invalid_scope());
         }
         let mut input = normalize_panel_api_key_input(&body, auth, true);
@@ -377,9 +419,12 @@ pub(super) async fn save(
         input["allowed_models"] = json!(models(&body["allowed_models"])?);
         let (mut rec, plain) = build_record(state, data, &input)?;
         rec.key_mode = "image_only".into();
-        rec.pool_binding_mode = Some("strict_pool".into());
+        rec.pool_binding_mode = Some(mode.into());
         (rec, Vec::new(), None, Some(plain))
     };
+    if let Some(mode) = body.get("pool_binding_mode").and_then(binding_mode) {
+        rec.pool_binding_mode = Some(mode.into());
+    }
     if let Some(ids) = body.get("allowed_pool_ids") {
         pools = serde_json::from_value(ids.clone()).map_err(|_| invalid_scope())?;
     }
@@ -387,10 +432,20 @@ pub(super) async fn save(
         return Err(invalid_scope());
     }
     if let Some(id) = body.get("default_pool_id") {
-        rec.default_pool_id = Some(id.as_str().ok_or_else(invalid_scope)?.into());
+        rec.default_pool_id = match id {
+            Value::Null
+                if rec.pool_binding_mode.as_deref() == Some(gateway_store::IMAGE_ALL_RESOURCES) =>
+            {
+                None
+            }
+            _ => Some(id.as_str().ok_or_else(invalid_scope)?.into()),
+        };
     }
-    let binding =
-        ks::image_pool_binding(rec.default_pool_id.as_deref().unwrap_or_default(), &pools)?;
+    let binding = ks::image_pool_binding(
+        rec.pool_binding_mode.as_deref(),
+        rec.default_pool_id.as_deref(),
+        &pools,
+    )?;
     let pools = binding.allowed_pool_ids;
     let ids = match body.get("allowed_models") {
         Some(value) => models(value)?,
@@ -440,9 +495,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_direct_admin_can_manage_image_policies() {
+    fn delegated_integration_and_direct_admin_can_manage_image_policies() {
         assert!(admin(&AuthContext::master()));
-        assert!(!admin(&AuthContext::integration()));
+        assert!(admin(&AuthContext::integration()));
         let mut session = AuthContext::master();
         session.kind = crate::auth::AuthKind::Session;
         assert!(admin(&session));

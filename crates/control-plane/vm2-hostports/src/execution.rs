@@ -125,11 +125,13 @@ impl ExecDeps {
     fn layout(&self, vm: &Value, dataplane: &str, uid: Option<u32>, gid: Option<u32>) -> Value {
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = self.routing_js();
         let ctx = LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         materialize_dataplane(&ctx, vm, dataplane, uid, gid)
     }
@@ -146,11 +148,12 @@ impl ExecDeps {
         self.clone()
     }
 
-    fn kernel_ctx_write_routing(
+    /// The host facts `kernel.json` of `vm` is planned with.
+    fn with_kernel_ctx<T>(
         &self,
         vm: &Value,
-        routing: JsValue,
-    ) -> Result<(String, String, bool), String> {
+        f: impl FnOnce(&vm2_slot::kernel_config::KernelCtx<'_>) -> T,
+    ) -> T {
         let root = self.project_root.to_string_lossy().to_string();
         let models = self.model_policy_models.get();
         let ctx = vm2_slot::kernel_config::KernelCtx {
@@ -164,7 +167,9 @@ impl ExecDeps {
                 "x64"
             },
             dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
-            vhost_vsock_usable: false,
+            // Node slots are reached through their agent, not this host's vsock.
+            vhost_vsock_usable: node_id(vm).is_none()
+                && vm2_slot::kernel_config::host_vhost_vsock_usable(),
             crag_claude_version: crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: if node_id(vm).is_some() {
                 vm2_cluster::node_boot::node_host_shape()
@@ -173,25 +178,52 @@ impl ExecDeps {
             },
             privilege: vm2_slot::runfiles::Privilege::current(),
         };
+        f(&ctx)
+    }
+
+    /// Whose identity this slot's telemetry would report (`KernelPlan::guest_identity`).
+    pub fn guest_identity(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> vm2_slot::kernel_config::GuestIdentity {
+        let js = from_serde(vm);
+        let opts = vm2_slot::kernel_config::KernelOpts {
+            routing: Some(from_serde(routing)),
+            ..Default::default()
+        };
+        self.with_kernel_ctx(vm, |ctx| {
+            vm2_slot::kernel_config::plan_kernel_config(ctx, &js, &js, &JsObject::new(), "", &opts)
+                .guest_identity
+        })
+    }
+
+    fn kernel_ctx_write_routing(
+        &self,
+        vm: &Value,
+        routing: JsValue,
+    ) -> Result<(String, String, bool), String> {
         let js = from_serde(vm);
         let owner = vm2_slot::owner::runtime_file_owner(&js, &self.env);
         let tz = vm
             .get("timezone")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        vm2_slot::kernel_config::write_kernel_config(
-            &ctx,
-            &js,
-            None,
-            &vm2_slot::kernel_config::KernelOpts {
-                timezone: tz,
-                routing: Some(routing),
-                publish: false,
-                ..Default::default()
-            },
-            owner,
-            &vm2_slot::util::SystemClock,
-        )
+        self.with_kernel_ctx(vm, |ctx| {
+            vm2_slot::kernel_config::write_kernel_config(
+                ctx,
+                &js,
+                None,
+                &vm2_slot::kernel_config::KernelOpts {
+                    timezone: tz,
+                    routing: Some(routing),
+                    publish: false,
+                    ..Default::default()
+                },
+                owner,
+                &vm2_slot::util::SystemClock,
+            )
+        })
         .map(|k| (k.config_path, k.run_dir, k.changed))
         .map_err(|e| e.to_string())
     }
@@ -299,11 +331,13 @@ impl ExecDeps {
         let (u, g) = self.owner_of(vm);
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = self.routing_js();
         let ctx = LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         let kvm = vm2_slot::kind::is_kvm_runtime(&js);
         if preinstall_both {
@@ -486,6 +520,7 @@ impl InstallOps for HostInstallOps {
             &self.deps.project_root,
             &self.deps.package,
             vm,
+            &self.deps.routing_js(),
             &check,
         )
     }
@@ -1066,11 +1101,13 @@ impl vm2_slot::fleet::FleetOps for HostFleetOps {
             // `inspectKernelChanges(projectRoot, [vm], { routing })` (wrap-cli-runtime.mjs:2385).
             let lic = self.deps.license.clone();
             let check = move |v: &Value| lic.check_license(v, "crag", false);
+            let routing = self.deps.routing_js();
             let ctx = LayoutCtx {
                 project_root: &self.deps.project_root,
                 wrap: &self.deps.wrap,
                 package: &self.deps.package,
                 check_license: &check,
+                routing: &routing,
             };
             obj(&crate::materialize::inspect_kernel_change(
                 &ctx,
@@ -1144,19 +1181,30 @@ pub fn format_memory_limit(n: f64) -> Option<String> {
     })
 }
 
-/// `stopHostPidFile(pidFile)`: TERM the recorded pid when alive, remove the file.
-fn stop_host_pid_file(p: &std::path::Path) {
+/// A recorded pid can belong to another process after a restart, so require the resident
+/// subcommand and this slot's container as whole arguments. An unreadable `/proc` entry counts as
+/// not ours.
+fn is_slot_helper(pid: libc::pid_t, container: &str) -> bool {
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let has = |want: &str| cmdline.split(|b| *b == 0).any(|arg| arg == want.as_bytes());
+    !container.is_empty() && has(crate::official_cc::RESIDENT_SUBCOMMAND) && has(container)
+}
+
+/// `stopHostPidFile(pidFile)`: TERM the recorded pid when it is still this slot's helper, remove
+/// the file.
+fn stop_host_pid_file(p: &std::path::Path, vm: &Value) {
     let pid = std::fs::read_to_string(p)
         .ok()
         .and_then(|t| t.trim().parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n > 1.0 && n.fract() == 0.0 && *n <= f64::from(i32::MAX));
-    if let Some(pid) = pid {
-        // SAFETY: signal 0 then TERM to the recorded helper pid (Node `process.kill`).
-        unsafe {
-            if libc::kill(pid as libc::pid_t, 0) == 0 {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-        }
+    if let Some(pid) = pid.map(|n| n as libc::pid_t)
+        && is_slot_helper(
+            pid,
+            &vm2_slot::slot_exec::slot_exec_container(&from_serde(vm)),
+        )
+    {
+        // SAFETY: TERM to the helper pid verified above (Node `process.kill`).
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     let _ = std::fs::remove_file(p);
 }
@@ -1164,21 +1212,37 @@ fn stop_host_pid_file(p: &std::path::Path) {
 /// `officialCcMarkedPidsScript('kill "${d#/proc/}" 2>/dev/null')` (marker `KIN_OFFICIAL_CC=1`).
 pub const OFFICIAL_CC_KILL_LEFTOVERS: &str = r#"for d in /proc/[0-9]*; do tr '\0' '\n' < "$d/environ" 2>/dev/null | grep -qx 'KIN_OFFICIAL_CC=1' || continue; kill "${d#/proc/}" 2>/dev/null; done; exit 0"#;
 
+/// The exec that kills marked official-CC processes in a slot.
+fn official_cc_leftover_spec(
+    vm: &Value,
+    env: &vm2_slot::env::SlotEnv,
+) -> vm2_slot::docker_engine::ExecSpec {
+    let argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        OFFICIAL_CC_KILL_LEFTOVERS.to_owned(),
+    ];
+    let js = from_serde(vm);
+    // Docker slots run with `cap_drop: ALL`, so their root cannot read or signal the CLI
+    // user's processes; a KVM guest's root can.
+    let user = if vm2_slot::kind::is_kvm_runtime(&js) {
+        "0".to_owned()
+    } else {
+        crate::official_cc::official_cc_exec_user(vm, env)
+    };
+    let opts = vm2_slot::slot_exec::SlotExecOpts {
+        user: Some(user),
+        ..Default::default()
+    };
+    vm2_slot::slot_exec::slot_exec_spec(&js, &argv, &opts)
+}
+
 impl HostOfficialCc {
-    /// `stopOfficialCcLeftovers(vmId, vm)`: `docker exec -u 0 <slot> sh -c <kill marked pids>`
+    /// `stopOfficialCcLeftovers(vmId, vm)`: `docker exec <slot> sh -c <kill marked pids>`
     /// (10 s, result ignored like Node's callers).
     async fn stop_leftovers(&self, vm: &Value) {
         let js = from_serde(vm);
-        let argv = vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            OFFICIAL_CC_KILL_LEFTOVERS.to_owned(),
-        ];
-        let opts = vm2_slot::slot_exec::SlotExecOpts {
-            user: Some("0".into()),
-            ..Default::default()
-        };
-        let spec = vm2_slot::slot_exec::slot_exec_spec(&js, &argv, &opts);
+        let spec = official_cc_leftover_spec(vm, &self.deps.env);
         let container = vm2_slot::slot_exec::slot_exec_container(&js);
         if let Ok(d) = self.deps.docker.docker_for(vm).await {
             let _ = d
@@ -1278,6 +1342,7 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                         .join(&id)
                         .join("run")
                         .join(format!("official-cc-{name}.pid")),
+                    &v,
                 );
             }
             // `stopOfficialCcLeftovers(vmId)` — Node passes only the id here (`{ id }`).
@@ -1342,13 +1407,38 @@ impl vm2_slot::official_cc::OfficialCcExec for HostOfficialCc {
                 let (u, g) = self.deps.owner_of(&v);
                 let lic = self.deps.license.clone();
                 let check = move |r: &Value| lic.check_license(r, "crag", false);
+                let routing = self.deps.routing_js();
                 let ctx = LayoutCtx {
                     project_root: &self.deps.project_root,
                     wrap: &self.deps.wrap,
                     package: &self.deps.package,
                     check_license: &check,
+                    routing: &routing,
                 };
-                let _ = crate::materialize::materialize_crag_v2(&ctx, &v, u, g, false);
+                let protected = crate::materialize::protects_installed_crag(
+                    self.deps.package.env(),
+                    &v,
+                    &routing,
+                );
+                let vm_id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                if protected {
+                    tracing::warn!(
+                        vm = %vm_id,
+                        "[official-cc] native Claude missing on an active CRAG slot; its kernel files were left alone"
+                    );
+                } else {
+                    let r = crate::materialize::materialize_crag_v2(&ctx, &v, u, g, false);
+                    if r.get("ok") != Some(&Value::Bool(true)) {
+                        tracing::warn!(
+                            vm = %vm_id,
+                            code = r["code"].as_str().unwrap_or(""),
+                            error = %vm2_cluster::migration::redact_secrets(
+                                r["error"].as_str().unwrap_or("")
+                            ),
+                            "[official-cc] staging the CRAG native Claude failed"
+                        );
+                    }
+                }
                 staged = crate::official_cc::official_cc_native_cli(
                     &self.deps.project_root,
                     &v,
@@ -1676,5 +1766,96 @@ impl KernelExecution for HostKernelExecution {
                 _ => node.refresh_payload(&rec, true).await,
             }
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::stop_host_pid_file;
+    use crate::official_cc::build_official_cc_resident_argv;
+    use serde_json::{Value, json};
+    use std::io::Read as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{Child, Command, Stdio};
+
+    /// A process blocked on stdin that carries `args` on its command line. Returns once it has
+    /// printed, so `/proc` already describes the new program.
+    fn process(args: &[String]) -> Child {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo; read line", "kin-gateway"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        child
+    }
+
+    #[test]
+    fn stale_pid_file_only_stops_the_slot_own_helper() {
+        let dir = std::env::temp_dir().join(format!("kin-pidfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("official-cc-resident.pid");
+        let env = vm2_slot::env::SlotEnv::default();
+        let launch = |vm: &Value| build_official_cc_resident_argv(&dir, vm, &env);
+        let terminated = |args: &[String], vm: &Value| {
+            let mut child = process(args);
+            std::fs::write(&file, child.id().to_string()).unwrap();
+            stop_host_pid_file(&file, vm);
+            assert!(!file.exists());
+            // Ours is SIGKILL; a TERM from the call above comes first and is what gets reported.
+            child.kill().unwrap();
+            child.wait().unwrap().signal() == Some(libc::SIGTERM)
+        };
+
+        let one = json!({ "id": "vm-1" });
+        let ten = json!({ "id": "vm-10" });
+        assert!(!terminated(&["unrelated".to_owned()], &one));
+        // Names the container without being the helper: the `docker exec` the helper runs.
+        assert!(!terminated(&launch(&one)[1..], &one));
+        assert!(!terminated(&launch(&ten), &one));
+        assert!(!terminated(&launch(&one), &ten));
+        for vm in [
+            one,
+            ten,
+            json!({ "id": "vm-1", "runtime": { "type": "kvm" } }),
+            json!({ "id": "vm-1", "runtime": { "container": "custom-slot" } }),
+        ] {
+            assert!(terminated(&launch(&vm), &vm), "{vm}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    // Slot containers drop every capability: in-container root can neither read the CLI
+    // user's `environ` nor signal it, so the cleanup has to run as that user.
+    #[test]
+    fn docker_slot_cleanup_runs_as_the_cli_user() {
+        let env = vm2_slot::env::SlotEnv::default();
+        let spec = official_cc_leftover_spec(&json!({ "id": "vm-07" }), &env);
+        assert_eq!(spec.user, "10007:987");
+    }
+
+    #[test]
+    fn kvm_slot_cleanup_stays_guest_root() {
+        let env = vm2_slot::env::SlotEnv::default();
+        let vm = json!({ "id": "vm-07", "runtime": { "type": "kvm" } });
+        let spec = official_cc_leftover_spec(&vm, &env);
+        assert!(
+            spec.cmd.windows(2).any(|w| w == ["-u", "0"]),
+            "{:?}",
+            spec.cmd
+        );
     }
 }

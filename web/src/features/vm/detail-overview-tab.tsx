@@ -21,6 +21,7 @@ import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
+import { codexWindowMode } from '@/features/vm/vm-rack-model'
 
 type VmOverviewTabProps = {
   vm: Vm
@@ -55,7 +56,7 @@ export function periodOf(
   }
 }
 
-export function OpenaiWindowStats({
+function OpenaiWindowStats({
   billing,
   vm,
   lifecycle,
@@ -64,42 +65,42 @@ export function OpenaiWindowStats({
   vm: Vm
   lifecycle?: CredentialLifecycleSummary | null
 }) {
+  const weeklyOnly = codexWindowMode(vm) === 'weekly_only'
   const windows = [
-    ['5h', periodOf(billing, 'window_5h')],
-    ['7d', periodOf(billing, 'window_7d')],
-    ['今日', periodOf(billing, 'today')],
-  ] as const
+    { label: '7d', row: periodOf(billing, 'window_7d') },
+    { label: '今日', row: periodOf(billing, 'today') },
+  ]
+  if (!weeklyOnly) {
+    windows.unshift({ label: '5h', row: periodOf(billing, 'window_5h') })
+  }
   return (
     <Card>
       <CardHeader className='pb-2'>
         <CardTitle className='text-sm'>计费窗口</CardTitle>
         <p className='text-xs text-muted-foreground'>
-          官方价 · 5 小时、7 天、今日和全生命周期
+          实扣 · {weeklyOnly ? null : '5 小时、'}7 天、今日和全生命周期
         </p>
       </CardHeader>
-      <CardContent className='grid gap-3 sm:grid-cols-4'>
-        {windows.map(([label, row]) => (
+      <CardContent
+        className={
+          weeklyOnly ? 'grid gap-3 sm:grid-cols-3' : 'grid gap-3 sm:grid-cols-4'
+        }
+      >
+        {windows.map(({ label, row }) => (
           <div key={label} className='rounded-md border px-3 py-2'>
             <div className='text-xs text-muted-foreground'>{label}</div>
-            {row ? (
-              <>
-                {' '}
-                <div className='mt-1 text-lg font-semibold tabular-nums'>
-                  {fmtUsd(row.cost, 2)}
-                </div>
-                <div className='mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-                  <div>{fmtNum(row.requests)} req</div>
-                  <div>
-                    入 {fmtNum(row.input)} · 出 {fmtNum(row.output)}
-                  </div>
-                  <div>
-                    缓存 {fmtNum(row.read)} / {fmtNum(row.write)}
-                  </div>
-                </div>
-              </>
-            ) : (
-              <div className='mt-1 text-sm text-muted-foreground'>未提供</div>
-            )}
+            <div className='mt-1 text-lg font-semibold tabular-nums'>
+              {fmtUsd(row?.cost || 0, 2)}
+            </div>
+            <div className='mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
+              <div>{fmtNum(row?.requests || 0)} req</div>
+              <div>
+                入 {fmtNum(row?.input || 0)} · 出 {fmtNum(row?.output || 0)}
+              </div>
+              <div>
+                缓存 {fmtNum(row?.read || 0)} / {fmtNum(row?.write || 0)}
+              </div>
+            </div>
           </div>
         ))}
         <VmLifetimeMetric

@@ -189,6 +189,46 @@ fn codex_uds_runner(
     Arc<MockAuthStore>,
     Arc<MockLogSink>,
 ) {
+    let idle_ms = FailoverConfig::default().stream_idle_timeout_ms;
+    codex_uds_runner_for_slot(tmp_dir, sock_path, routing_raw, "cvm-cancel-1", idle_ms)
+}
+
+/// Same runner for a chosen slot. Stall counts are process-wide per node, so a test that checks
+/// them needs a slot of its own.
+pub(super) fn codex_uds_runner_for_slot(
+    tmp_dir: &Path,
+    sock_path: &Path,
+    routing_raw: serde_json::Value,
+    vm_id: &str,
+    stream_idle_timeout_ms: u64,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
+    codex_uds_runner_for_slots(
+        tmp_dir,
+        &[(vm_id, sock_path)],
+        routing_raw,
+        stream_idle_timeout_ms,
+    )
+}
+
+/// Same runner for several slots, preferred in the given order.
+pub(super) fn codex_uds_runner_for_slots(
+    tmp_dir: &Path,
+    slots: &[(&str, &Path)],
+    routing_raw: serde_json::Value,
+    stream_idle_timeout_ms: u64,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
+    let node_key = |vm_id: &str| CompactString::from(format!("codex_vm:{vm_id}"));
+    let ranked = || slots.iter().map(|(vm_id, _)| *vm_id).zip(0u16..);
     let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
     engine.bootstrap(BootstrapRequest {
@@ -197,47 +237,51 @@ fn codex_uds_runner(
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
             config_version: 1,
-            nodes: vec![BackendNodeConfig {
-                node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
-                node_type: NodeType::CodexVm,
-                node_id: CompactString::const_new("cvm-cancel-1"),
-                provider: Provider::Openai,
-                protocol: None,
-                owner_id: None,
-                plan_tier: Some(CompactString::const_new("plus")),
-                weight_tier_mode: WeightTierMode::Manual,
-                weight_tier: 9,
-                auto_weight_tier: None,
-                sub_weight: 10,
-                supported_models: vec![],
-                capacity: NodeCapacityConfig {
-                    max_concurrency: 4,
-                    ..Default::default()
-                },
-                enabled: true,
-                temp_unschedulable_until_ms: None,
-                temp_unschedulable_reason: None,
-                quota_override: None,
-                model_allowlist: vec![],
-                active_hours_window: None,
-                account_session_key: None,
-                has_spendable_credits: None,
-                codex_credits_expires_at_ms: None,
-                codex_credits_balance: None,
-            }],
+            nodes: ranked()
+                .map(|(vm_id, rank)| BackendNodeConfig {
+                    node_key: node_key(vm_id),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::from(vm_id),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: Some(CompactString::const_new("plus")),
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9 - rank,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                })
+                .collect(),
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
-                members: vec![PoolMemberConfig {
-                    node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
-                    node_type: NodeType::CodexVm,
-                    node_id: CompactString::const_new("cvm-cancel-1"),
-                    enabled: true,
-                    member_role: MemberRole::Active,
-                    weight_tier_override: None,
-                    sub_weight_override: None,
-                    prompt_mask_override: None,
-                    member_order: 1,
-                }],
+                members: ranked()
+                    .map(|(vm_id, _)| PoolMemberConfig {
+                        node_key: node_key(vm_id),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::from(vm_id),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    })
+                    .collect(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -249,19 +293,25 @@ fn codex_uds_runner(
         routing_raw,
         ..Default::default()
     };
-    fleet_inner.vms.insert(
-        "cvm-cancel-1".to_owned(),
-        Arc::new(VmRuntimeRecord {
-            vm_id: CompactString::const_new("cvm-cancel-1"),
-            node_key: CompactString::const_new("codex_vm:cvm-cancel-1"),
-            status: CompactString::const_new("running"),
-            dataplane: CompactString::const_new("codex_uds"),
-            account_id: Some("workspace-one".into()),
-            kernel_socket: Some(sock_path.to_path_buf()),
-            schedulable: true,
-            ..Default::default()
-        }),
-    );
+    for (rank, &(vm_id, sock_path)) in slots.iter().enumerate() {
+        fleet_inner.vms.insert(
+            vm_id.to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::from(vm_id),
+                node_key: node_key(vm_id),
+                status: CompactString::const_new("running"),
+                dataplane: CompactString::const_new("codex_uds"),
+                account_id: Some(if rank == 0 {
+                    "workspace-one".into()
+                } else {
+                    CompactString::from(format!("workspace-{vm_id}"))
+                }),
+                kernel_socket: Some(sock_path.to_path_buf()),
+                schedulable: true,
+                ..Default::default()
+            }),
+        );
+    }
     let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_inner);
     let auth = Arc::new(MockAuthStore::default());
     let logs = Arc::new(MockLogSink::default());
@@ -286,8 +336,9 @@ fn codex_uds_runner(
         api_direct,
         FailoverConfig {
             delivery_mode: SseMode::Realtime,
-            max_accounts_per_request: 1,
+            max_accounts_per_request: slots.len(),
             max_same_account_retries: 0,
+            stream_idle_timeout_ms,
             ..Default::default()
         },
     )
@@ -296,7 +347,7 @@ fn codex_uds_runner(
     (runner, engine, auth, logs)
 }
 
-fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
+pub(super) fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
     UnifiedRequestContext {
         request_id: CompactString::from(request_id),
         endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
@@ -311,7 +362,6 @@ fn responses_sse_request(request_id: &str) -> UnifiedRequestContext {
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     }
 }
 
@@ -415,6 +465,14 @@ async fn check_shared_continuation(cases: &[(u16, &'static str, bool)]) {
     }
 }
 
+/// The slot is released before the final usage arrives, so billing has its own signal.
+async fn wait_for_usage_row(logs: &MockLogSink, timeout_ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while logs.usage.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
     let tmp_dir = std::env::temp_dir().join(format!("codex-cancel-http-{}", uuid::Uuid::new_v4()));
@@ -448,6 +506,7 @@ async fn codex_uds_http_sse_disconnect_interrupts_and_bills_terminal_usage() {
     // Simulate HTTP SSE client disconnect.
     drop(stream_resp);
     wait_until_zero_leases(&engine, 3000).await;
+    wait_for_usage_row(&logs, 3000).await;
 
     let calls = interrupts.lock().unwrap().clone();
     assert_eq!(
@@ -508,6 +567,12 @@ async fn codex_uds_http_sse_disconnect_timeout_falls_back_without_fabricating_us
     let started = Instant::now();
     drop(stream_resp);
     wait_until_zero_leases(&engine, 2000).await;
+    assert_eq!(engine.health().active_leases, 0);
+    assert!(
+        logs.usage.lock().unwrap().is_empty(),
+        "the slot must be free while the final usage is still awaited"
+    );
+    wait_for_usage_row(&logs, 2000).await;
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "drain must respect cancel_drain_timeout_ms"
@@ -563,6 +628,7 @@ async fn codex_uds_http_sse_disconnect_interrupt_unavailable_returns_fast() {
     let started = Instant::now();
     drop(stream_resp);
     wait_until_zero_leases(&engine, 1000).await;
+    wait_for_usage_row(&logs, 1000).await;
     assert!(
         started.elapsed() < Duration::from_millis(800),
         "unavailable interrupt must not wait for drain timeout"

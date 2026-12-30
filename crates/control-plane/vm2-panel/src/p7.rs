@@ -24,22 +24,44 @@ pub trait GeminiInventory: Send + Sync {
 }
 
 /// Scheduler side effects of pool writes.
+#[async_trait]
 pub trait SchedulerHooks: Send + Sync {
     /// `notifySchedulerConfigChanged(reason)` (vm-pools routes).
     fn config_changed(&self, reason: &str);
+
+    /// Clear the live binding and flush its routing update before returning.
+    async fn delete_sticky(
+        &self,
+        query: scheduler_proto::StickyQuery,
+    ) -> Result<usize, &'static str>;
 }
 
 /// Values that depend on the live routing config.
+#[async_trait]
 pub trait RoutingView: Send + Sync {
     /// `buildOutboundProfile(ctx.routingConfig)` (`admin/outbound-profile.mjs`): preset, CLI
     /// version, entrypoint, user agent, default beta header. vm2d computes it with vm2-slot
     /// `kernel_config` + vm2-dataplane (`official_claude_cli_ua`, spec default betas).
     fn outbound_profile(&self) -> Value;
+
+    /// `GET /api/panel/client-releases`: cached official Claude CLI & Desktop latest releases
+    /// combined with the effective `routing.compatibility.client_version_gate` config.
+    async fn client_releases(&self) -> Value {
+        let now_ms = vm2_jscompat::time::now_millis() as i64;
+        vm2_admission::build_client_releases_payload(None, &Value::Null, now_ms)
+    }
+
+    /// `POST /api/panel/client-releases/refresh`: trigger an immediate upstream release check
+    /// and return the refreshed payload.
+    async fn refresh_client_releases(&self) -> Value {
+        self.client_releases().await
+    }
 }
 
 /// Routing not wired: the Node defaults for an empty routing config.
 pub struct DefaultRouting;
 
+#[async_trait]
 impl RoutingView for DefaultRouting {
     fn outbound_profile(&self) -> Value {
         Value::Null
@@ -60,6 +82,8 @@ pub struct P7Deps {
     pub cluster: Option<Arc<dyn crate::handlers::cluster::ClusterApi>>,
     /// The cluster routes' read cache (`cachedRead`, container TTY cache).
     pub cluster_cache: Arc<crate::handlers::cluster::ClusterCache>,
+    /// Plain machines (`/api/panel/machines/*`).
+    pub machines: Option<Arc<vm2_cluster::machines::Machines>>,
 }
 
 /// No slots.
@@ -85,8 +109,13 @@ impl GeminiInventory for NoGemini {
 /// Scheduler hooks that do nothing.
 pub struct NoSchedulerHooks;
 
+#[async_trait]
 impl SchedulerHooks for NoSchedulerHooks {
     fn config_changed(&self, _reason: &str) {}
+
+    async fn delete_sticky(&self, _: scheduler_proto::StickyQuery) -> Result<usize, &'static str> {
+        Err("scheduler_unavailable")
+    }
 }
 
 /// The panel was built without P7 deps: Node's generic 500.

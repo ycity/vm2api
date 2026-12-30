@@ -1,4 +1,4 @@
-import { queryOptions } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
   TestModelsPayload,
@@ -10,6 +10,7 @@ import type {
 } from '@/types/panel-vm'
 import type { VmKernelSwitchJob } from '@/lib/api'
 import { ApiError, api, getVmCragLicense, getVmKernelSwitch } from '@/lib/api'
+import { type ReadState, untilNextPoll } from '@/lib/query-poll'
 
 /** 创建表单默认规格 + 本机 KVM 能力。ACL 与 POST /vms/create 相同，租户可读。 */
 export function vmCreateOptionsQueryOptions() {
@@ -31,10 +32,15 @@ export function vmsListQueryOptions(refetchInterval?: number) {
         items: data.items || [],
         pool_queue: data.pool_queue,
         main_pools: data.main_pools,
+        viewer_usage: data.viewer_usage ?? null,
       }
     },
     ...(refetchInterval
-      ? { refetchInterval, refetchOnWindowFocus: false }
+      ? {
+          refetchInterval: ({ state }: { state: ReadState }) =>
+            untilNextPoll(state, refetchInterval),
+          refetchOnWindowFocus: false,
+        }
       : {}),
   })
 }
@@ -78,7 +84,7 @@ export type CragHostStatus = {
   /** 本机的设备标识，面板展示用。授权协议里走的仍是它派生出的 64 位 host id；
    * 这个 UUID 是同一标识的可读形式，供运维复制、报障时引用。
    *
-   * 缺失表示这台机器的原始标识来源已不在（见 crag-subscription.mjs 的
+   * 缺失表示这台机器的原始标识来源已不在（见 `vm2-crag/src/subscription` 的
    * `storedUuid`），此时不编一个出来 —— 编出来的 UUID 推不回本机 host id。 */
   device_uuid?: string
   /** 标识取自哪里：已保存的绑定、环境覆盖、网卡、挂载或 machine-id。
@@ -112,7 +118,7 @@ export type CragHostStatus = {
    * no `code_id`.
    *
    * Only present when it reconciles with the signed aggregate (see
-   * `quotaGrants` in crag-subscription.mjs), and absent once the subscription
+   * `quotaGrants` in `vm2-crag/src/subscription/rights.rs`), and absent once the subscription
    * has lapsed. Note `expires_at` on the subscription is where the *soonest*
    * window ends, i.e. when the entitlement is re-signed -- not when access
    * stops: the remaining windows stay valid, the seat total just drops. */
@@ -123,6 +129,14 @@ export type CragHostStatus = {
     slot_limit?: number
   }>
   reclaim_pending_count?: number
+  /** Running local KVM slots whose guest is not confirmed on the current host grant: the
+   * guest may still hold the old grant behind a `sync-pending` fence, where the kernel
+   * refuses requests. Retried every 15 s until a delivery is confirmed. */
+  kvm_sync_pending?: Array<{
+    vm_id: string
+    state: 'unverified' | 'failed' | 'blocked'
+    code: string
+  }>
   reclaim_supported?: boolean
   upgrade_available?: boolean
   runtime?: CragRuntime
@@ -366,5 +380,57 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
+  })
+}
+
+export type VmHealthRange = '24h' | '7d'
+
+export type VmHealthPayload = {
+  range: VmHealthRange
+  slot_min: number
+  start: string
+  buckets: Array<[number, number]> | null
+  top_errors: Array<{
+    code: string
+    status: number | null
+    count: number
+    last_at: string
+  }>
+}
+
+/** 展开明细的请求健康：按需取，30 秒内复用。 */
+export function vmHealthQueryOptions(
+  id: string,
+  range: VmHealthRange,
+  isGemini = false
+) {
+  return queryOptions({
+    queryKey: [
+      'panel',
+      isGemini ? 'gemini' : 'vm',
+      id,
+      'health',
+      range,
+    ] as const,
+    queryFn: () =>
+      api<VmHealthPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/health?range=${range}`
+          : `/api/panel/vms/${encodeURIComponent(id)}/health?range=${range}`
+      ),
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
+  })
+}
+
+export function vmStatsDetailQueryOptions(id: string, isGemini = false) {
+  return queryOptions({
+    queryKey: ['panel', isGemini ? 'gemini-stats' : 'vm', id] as const,
+    queryFn: () =>
+      api<VmDetailPayload>(
+        isGemini
+          ? `/api/panel/gemini/environments/${encodeURIComponent(id)}/stats`
+          : `/api/panel/vms/${encodeURIComponent(id)}`
+      ),
   })
 }

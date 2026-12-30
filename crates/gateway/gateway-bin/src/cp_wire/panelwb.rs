@@ -6,8 +6,7 @@
 //!   (single shared catalog with the data plane; zero `vm2-dataplane` dependency);
 //! - [`OutboundProfile`]: backed by `gateway_proto::spec::SpecRegistry`;
 //! - [`PersonaPreviewVars`]: backed by `vm2_sched_helpers::dataplane::persona_preview`;
-//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters;
-//! - [`slot_engine`]: Codex-aware (`"codex"` for Codex slots, `"rust"` otherwise).
+//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters.
 
 use gateway_proto::spec::SpecRegistry;
 use gateway_store::GatewayStore;
@@ -386,11 +385,19 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
     fn resolve(&self, id: &str) -> Option<Value> {
         let now = vm2_jscompat::time::now_millis() as i64;
         let r = self.prices.resolve_panel_price(id, now)?;
+        let oauth_multiplier = gateway_upstream::pricing::channel_billing_multiplier(
+            &r.id,
+            &PricingChannelContext {
+                auth_method: Some("oauth".into()),
+                via: None,
+            },
+        );
         Some(json!({
             "id": r.id,
             "platform": r.platform.as_str(),
             "source": r.source,
             "version": r.version,
+            "oauth_multiplier": oauth_multiplier,
             "price": serde_json::to_value(&r.price).unwrap_or(Value::Null),
         }))
     }
@@ -728,6 +735,42 @@ impl PriceEngine for GatewayPriceEngine {
 
 // ------------------------------------------------------------------------------ scope slots
 
+fn is_gemini_slot(raw: &Value) -> bool {
+    raw.get("gemini").is_some()
+        || raw.get("node_type").and_then(Value::as_str) == Some("gemini_env")
+        || ["platform", "family"].iter().any(|k| {
+            raw.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "gemini" | "google"))
+        })
+}
+
+/// A slot file as the risk scope reads it: the panel summary plus account id, platform and quota.
+/// The panel inventory and the data plane both use it, so they agree on platform and plan.
+pub fn scope_slot(raw: &Value, unified: Option<&Value>, now: f64) -> Value {
+    let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(raw, now);
+    if let Value::Object(m) = &mut summary {
+        let account_id = if is_gemini_slot(raw) {
+            m.insert("platform".into(), "google".into());
+            m.insert("family".into(), "gemini".into());
+            raw.pointer("/gemini/account_id")
+                .or_else(|| raw.pointer("/gemini/email"))
+        } else {
+            raw.pointer("/codex/chatgpt_account_id")
+                .or_else(|| raw.pointer("/claude/account_uuid"))
+        };
+        m.insert(
+            "account_id".into(),
+            account_id
+                .or_else(|| raw.get("account_id"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        m.insert("quota".into(), unified.cloned().unwrap_or(Value::Null));
+    }
+    summary
+}
+
 /// The risk page's scope inventory slots (`jevScopeInventory`).
 pub struct ScopeSlots {
     pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
@@ -742,6 +785,8 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
             None => Value::Object(Map::new()),
         };
         let now = vm2_jscompat::time::now_millis();
+        // The environment list knows the plan of a Gemini slot; its slot file does not.
+        let envs = self.gemini_envs().await;
         vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
             .0
             .iter()
@@ -749,28 +794,35 @@ impl vm2_panel::p5::ScopeVms for ScopeSlots {
                 let full = vm2_slot::json_bridge::to_serde(
                     &vm2_slot::jscompat_local::json::JsValue::Object(vm.clone()),
                 );
-                let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(&full, now);
+                let summary = vm2_panel::handlers::slots::summary::summarize_vm(&full, now);
                 let quota = vm2_panel::p10::pools::find_account_in(&snap, &summary)
                     .and_then(|a| a.get("unified"))
-                    .filter(|u| vm2_panel::handlers::slots::js::truthy(Some(u)))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if let Value::Object(m) = &mut summary {
-                    m.insert("quota".into(), quota);
-                }
-                summary
+                    .filter(|u| vm2_panel::handlers::slots::js::truthy(Some(u)));
+                scope_slot(&full, quota, now)
+            })
+            .filter(|slot| {
+                slot["platform"] != "google" || !envs.iter().any(|env| env["id"] == slot["id"])
             })
             .collect()
+    }
+
+    async fn gemini_envs(&self) -> Vec<Value> {
+        self.state
+            .get()
+            .and_then(|s| s.p10.clone())
+            .map(|d| d.pool_live.gemini_envs())
+            .unwrap_or_default()
     }
 }
 
 // ------------------------------------------------------------------------------ outbound profile
 
 /// P7's `RoutingView` = `buildOutboundProfile(ctx.routingConfig)` backed by `gateway-proto`'s
-/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency).
+/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency), plus cached client release views.
 pub struct OutboundProfile {
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
 }
 
 const SAMPLE_MODEL: &str = "claude-opus-5-5";
@@ -780,6 +832,7 @@ fn is_legacy_haiku(model: &str) -> bool {
     lower.contains("haiku-3") || lower.contains("3-5-haiku") || lower.contains("3-haiku")
 }
 
+#[async_trait::async_trait]
 impl vm2_panel::p7::RoutingView for OutboundProfile {
     fn outbound_profile(&self) -> Value {
         let routing = (self.routing)();
@@ -813,14 +866,36 @@ impl vm2_panel::p7::RoutingView for OutboundProfile {
             "beta_sample_model": SAMPLE_MODEL,
         })
     }
-}
 
-/// `slotEngine(vm, routing)`: Codex slots answer `"codex"`, Claude slots answer `"rust"`.
-pub fn slot_engine(vm: &Value, _routing: &Value) -> &'static str {
-    if vm2_schedcfg::codex::is_codex_vm(vm) {
-        "codex"
-    } else {
-        "rust"
+    async fn client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => tracker.panel_payload(&routing),
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
+    }
+
+    async fn refresh_client_releases(&self) -> Value {
+        let routing = (self.routing)();
+        match &self.client_releases {
+            Some(tracker) => {
+                let snap = tracker.refresh().await;
+                gateway_risk::client_release_guard::build_client_releases_payload(
+                    Some(&snap),
+                    &routing,
+                    vm2_jscompat::time::now_millis() as i64,
+                )
+            }
+            None => gateway_risk::client_release_guard::build_client_releases_payload(
+                None,
+                &routing,
+                vm2_jscompat::time::now_millis() as i64,
+            ),
+        }
     }
 }
 
@@ -850,26 +925,52 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
     vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
-/// Per-slot active lifecycle summaries for `/api/panel/vms`.
+/// Per-slot active lifecycle summaries for `/api/panel/vms`, and the slots whose billing restarted
+/// with a change of tenant and when that was (`None`: the change is not recorded yet). A lifecycle
+/// that still names another owner is not shown as the slot's.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
-) -> Option<std::collections::HashMap<String, Value>> {
+) -> Option<(
+    std::collections::HashMap<String, Value>,
+    std::collections::HashMap<String, Option<i64>>,
+)> {
+    use vm2_panel::handlers::slots::js::date_parse;
     let mut ids: Vec<String> = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for r in records {
         if let Some(id) = clean(r.get("id")) {
             if !ids.contains(&id) {
+                slots.insert(id.clone(), r);
                 ids.push(id);
             }
         }
     }
-    let found = store
-        .credential_lifecycles()
-        .list_active_by_slots(&ids)
-        .await
-        .ok()?;
+    let repo = store.credential_lifecycles();
+    let mut found = repo.list_active_by_slots(&ids).await.ok()?;
+    let changes = repo.owner_changes_by_slot(&ids).await.ok()?;
+    let mut restarted = std::collections::HashMap::new();
+    for (id, slot) in slots {
+        let owner = clean(slot.get("owner_user_id"));
+        let foreign = found.get(&id).is_some_and(|l| {
+            super::owner_change::owned_by_another(l.owner_user_id.as_deref(), owner.as_deref())
+        });
+        if foreign {
+            found.remove(&id);
+        }
+        // Slot ids are reused: a change from before this slot was created is not about it.
+        let created = clean(slot.get("created_at")).and_then(|at| date_parse(&at));
+        let changed = changes
+            .get(&id)
+            .map(|at| date_parse(at))
+            .filter(|at| *at >= created);
+        if foreign || changed.is_some() {
+            let at = changed.flatten().filter(|_| !foreign);
+            restarted.insert(id, at.map(|ms| ms as i64));
+        }
+    }
     let now = vm2_jscompat::time::now_millis();
-    Some(
+    Some((
         ids.into_iter()
             .map(|id| {
                 let v = found
@@ -884,7 +985,8 @@ pub async fn slot_lifecycles(
                 (id, v)
             })
             .collect(),
-    )
+        restarted,
+    ))
 }
 
 /// Slot drawer lifecycle detail (`credential_lifecycle` / `credential_aggregate` / `credential_history`).
@@ -1035,7 +1137,7 @@ mod tests {
     use vm2_store::jscompat_local::json_stringify;
 
     async fn with_price_store(test: impl AsyncFnOnce(&PanelPrices)) {
-        let base = std::env::var("TEST_PG_URL").unwrap();
+        let base = gateway_store::test_pg_url().unwrap();
         let schema = format!(
             "prices_{}_{}",
             std::process::id(),
@@ -1075,9 +1177,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_rejects_invalid_override_keys_but_allows_legacy_deletion() {
         with_price_store(async |panel| {
+            let carbon = panel.resolve("gemini-4-carbon-high").unwrap();
+            assert_eq!(carbon["oauth_multiplier"], 3.0);
+            assert_eq!(panel.resolve("gpt-5.4").unwrap()["oauth_multiplier"], 1.0);
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
             for key in ["fake-model", "openai/FAKE", "*/*"] {
                 assert!(panel.set_override(key, &price).is_err(), "{key}");
@@ -1107,7 +1212,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_override_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1144,7 +1249,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_failed_models_dev_keeps_committed_snapshot() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(
@@ -1190,7 +1295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_unavailable_blocking_bridge_cannot_publish() {
         with_price_store(async |panel| {
             let price = json!({"input": 1, "output": 2, "cache_read": 0.1});
@@ -1201,7 +1306,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires TEST_PG_URL"]
+    #[ignore = "requires VM2API_TEST_PG_URL"]
     async fn price_pg_concurrent_updates_preserve_both_layers() {
         with_price_store(async |panel| {
             let apply = models_dev_apply(

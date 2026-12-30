@@ -8,9 +8,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test, vi } from 'vitest'
 import { api } from '@/lib/api'
-import { geminiBatchProxyIds } from './gemini-batch-proxy'
 import { GeminiEnvironments } from './gemini-environments'
 import {
+  geminiBatchProxyIds,
   geminiProxyHasSeat,
   geminiSeats,
   geminiSeatsOf,
@@ -169,6 +169,10 @@ test('batch import gives each account its own seat, chosen row first, and marks 
       geminiSeats(1, [env('gemini-x', 'px-2')])
     )
   ).toEqual(['px-1', 'px-3'])
+  // A row kept for degraded accounts is used only when it was chosen.
+  expect(geminiBatchProxyIds('px-1', rows, 2, empty, ['px-1', 'px-2'])).toEqual(
+    ['px-1', 'px-3']
+  )
   // Unknown seats: every account on the chosen row, as before.
   expect(geminiBatchProxyIds('px-1', rows, 3, null)).toEqual([
     'px-1',
@@ -181,7 +185,7 @@ function client(
   proxies: GeminiProxy[],
   environments: { id: string; name: string; proxy_id: string }[],
   /** null = an older server that does not report the cap */
-  bindLimitGemini: number | null = 1
+  bindLimit: number | null = 1
 ) {
   const c = new QueryClient()
   c.setQueryData(['panel', 'me'], { role: 'admin' })
@@ -197,8 +201,8 @@ function client(
   })
   c.setQueryData(['panel', 'proxies'], {
     proxies,
-    ...(bindLimitGemini != null
-      ? { config: { bind_limit_gemini: bindLimitGemini } }
+    ...(bindLimit != null
+      ? { config: { bind_limit: bindLimit, bind_limit_gemini: 1 } }
       : {}),
   })
   return c
@@ -227,6 +231,11 @@ test('the create form only offers rows with a free Gemini seat', () => {
   expect(allTaken).toContain(
     '每条代理的 Gemini 环境名额都已占用（每条 1 个）。'
   )
+
+  const shared = renderCreateForm(
+    client([row('px-shared')], [env('gemini-a', 'px-shared')], 5)
+  )
+  expect(shared).toContain('value="px-shared"')
 
   // An older server without the cap keeps every row and shows no seat note.
   const oldServer = renderCreateForm(

@@ -904,15 +904,15 @@ pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on
     let _ = collect_rx_bytes(resp.body_rx).await;
     wait_until_zero_leases(&engine, 1000).await;
 
-    // claude-sonnet-4-6: 1k in ($0.003) + 500 out ($0.0075) + 2k cache_read ($0.0006) + 1k cache_1h ($0.006) = $0.0171
-    // rate_multiplier = 2.0 -> actual_cost = $0.0342; quota_used(0.04) + 0.0342 >= 0.05 -> force_sync_flush = true!
+    // claude-sonnet-4-6: 1k in ($0.003) + 500 out ($0.0075) + 2k cache_read ($0.0006) + 1k unsplit cache write at the official 5m default ($0.00375) = $0.01485
+    // rate_multiplier = 2.0 -> actual_cost = $0.0297; quota_used(0.04) + 0.0297 >= 0.05 -> force_sync_flush = true!
     let deltas = auth_store.deltas.lock().unwrap();
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].tokens_in, 1000);
     assert_eq!(deltas[0].tokens_out, 500);
     assert_eq!(deltas[0].cache_read, 2000);
     assert_eq!(deltas[0].cache_write, 1000);
-    assert!((deltas[0].cost_usd - 0.0342).abs() < 1e-6);
+    assert!((deltas[0].cost_usd - 0.0297).abs() < 1e-6);
     assert!(deltas[0].force_sync_flush);
 
     let usage_rows = log_sink.usage.lock().unwrap();
@@ -926,8 +926,8 @@ pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on
         usage_rows[0].price_version.as_deref(),
         Some(BUILTIN_PRICE_VERSION)
     );
-    assert!((usage_rows[0].total_cost.unwrap() - 0.0171).abs() < 1e-6);
-    assert!((usage_rows[0].actual_cost.unwrap() - 0.0342).abs() < 1e-6);
+    assert!((usage_rows[0].total_cost.unwrap() - 0.01485).abs() < 1e-6);
+    assert!((usage_rows[0].actual_cost.unwrap() - 0.0297).abs() < 1e-6);
     assert!(usage_rows[0].input_cost.unwrap() > 0.0);
     assert!(usage_rows[0].output_cost.unwrap() > 0.0);
     assert!(usage_rows[0].cache_read_cost.unwrap() > 0.0);
@@ -964,10 +964,22 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
                             .to_owned();
                         beta_store.lock().unwrap().push(beta_hdr);
 
-                        if hit_no == 1 {
-                            let err_body = Bytes::from_static(
-                                br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header."}}"#,
-                            );
+                        let error = match hit_no {
+                            1 => Some(
+                                "Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header.\nMissing required anthropic-beta header: inline-tools-2026-09-15, structured-outputs-2025-12-15",
+                            ),
+                            4 => Some(
+                                "messages.3.content.1.tool_addition.tool: a `tool_definition` requires anthropic-beta: inline-tools-2026-09-15",
+                            ),
+                            6 => Some(
+                                "tools.0.strict requires anthropic-beta: structured-outputs-2025-12-15, advanced-tool-use-2025-11-20 is invalid for the anthropic-beta header",
+                            ),
+                            _ => None,
+                        };
+                        if let Some(message) = error {
+                            let err_body = Bytes::from(serde_json::json!({
+                                "type": "error", "error": {"type": "invalid_request_error", "message": message}
+                            }).to_string());
                             let frames = vec![Ok::<_, Infallible>(Frame::data(err_body))];
                             Ok::<_, Infallible>(
                                 Response::builder()
@@ -1054,12 +1066,9 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     };
     assert_eq!(resp1.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert!(
-        runner
-            .sticky_rejected_betas_for("acc-beta-1")
-            .iter()
-            .any(|b| b == "advanced-tool-use-2025-11-20"),
-        "sticky cache must remember rejected beta for acc-beta-1"
+    assert_eq!(
+        runner.sticky_rejected_betas_for("acc-beta-1"),
+        ["advanced-tool-use-2025-11-20"]
     );
 
     // 2. Subsequent request reuses sticky cache and strips the rejected beta on attempt 1!
@@ -1073,12 +1082,77 @@ pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account
     assert_eq!(resp2.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    let captured = seen_betas.lock().unwrap();
-    assert_eq!(captured.len(), 3);
+    // A missing requirement must reach the caller without a strip-and-retry on this account.
+    let resume = |id: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        headers.insert(
+            "x-claude-code-session-id",
+            HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        let body = serde_json::json!({
+            "model": "claude-opus-5-5", "max_tokens": 128,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "Previous conversation summary"},
+                {"role": "assistant", "content": "Acknowledged"},
+                {"role": "user", "content": "Check notes"},
+                {"role": "system", "content": [
+                    {"type": "text", "text": "A tool was added."},
+                    {"type": "tool_addition", "tool": {"type": "tool_definition",
+                        "definition": {"name": "lookup_note", "input_schema": {"type": "object"}}}}
+                ]},
+                {"role": "assistant", "content": "Ready"},
+                {"role": "user", "content": "Continue"}
+            ]
+        });
+        sample_unified_ctx(id, Bytes::from(body.to_string()), headers)
+    };
+    for (id, expected) in [
+        ("req-beta-3", StatusCode::BAD_REQUEST),
+        ("req-beta-4", StatusCode::OK),
+    ] {
+        let UnifiedExecutionOutcome::Immediate(resp) =
+            runner.execute_unified(resume(id)).await.unwrap()
+        else {
+            panic!("expected immediate response");
+        };
+        assert_eq!(resp.status, expected);
+        assert_eq!(
+            runner.sticky_rejected_betas_for("acc-beta-1"),
+            ["advanced-tool-use-2025-11-20"]
+        );
+    }
+    let captured = seen_betas.lock().unwrap().clone();
+    assert_eq!(captured.len(), 5);
+    assert!(
+        captured[3..]
+            .iter()
+            .all(|hdr| hdr.contains("inline-tools-2026-09-15"))
+    );
     assert!(captured[0].contains("advanced-tool-use-2025-11-20"));
     assert!(!captured[1].contains("advanced-tool-use-2025-11-20"));
     assert!(!captured[2].contains("advanced-tool-use-2025-11-20"));
     assert_eq!(engine.health().active_leases, 0);
+
+    // A rejection after a comma must survive removal of the preceding requirement.
+    runner.clear_sticky_rejected_betas("acc-beta-1");
+    let UnifiedExecutionOutcome::Immediate(resp) = runner
+        .execute_unified(make_beta_req("req-beta-5"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected immediate response after same-account retry");
+    };
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(
+        runner.sticky_rejected_betas_for("acc-beta-1"),
+        ["advanced-tool-use-2025-11-20"]
+    );
+    let captured = seen_betas.lock().unwrap();
+    assert_eq!(captured.len(), 7);
+    assert!(captured[5].contains("advanced-tool-use-2025-11-20"));
+    assert!(!captured[6].contains("advanced-tool-use-2025-11-20"));
 
     server_task.abort();
 }
@@ -1177,6 +1251,12 @@ pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
 }
 
 pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+    for veto in [false, true] {
+        anthropic_sub_key_auth_error(veto).await;
+    }
+}
+
+async fn anthropic_sub_key_auth_error(veto: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1193,8 +1273,13 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             if idx == 0 {
                 assert!(req_str.contains("x-api-key: sk-bad"));
                 let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+                let header = if veto {
+                    "x-should-failover: false\r\n"
+                } else {
+                    ""
+                };
                 let resp = format!(
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 401 Unauthorized\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1264,13 +1349,131 @@ pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_swi
             HeaderMap::new(),
         ))
         .await
-        .expect("should succeed on second sub-key");
+        .expect("expected an upstream response");
     let UnifiedExecutionOutcome::Immediate(resp) = out else {
-        panic!("expected Immediate non-streaming 200, got {out:?}");
+        panic!("expected non-streaming response, got {out:?}");
     };
+    if veto {
+        srv.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!resp.status.is_success());
+        return;
+    }
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert!(String::from_utf8_lossy(&resp.body).contains("subkey-ok"));
     assert!(api_client.sub_key_cooldown_until("k1").is_some());
     srv.await.unwrap();
+}
+
+/// The only key's proxy was deleted: a clear error, no upstream request, no penalty. With a second
+/// channel in the pool the request moves on, also for a session that lives on the broken one.
+pub(super) async fn api_endpoint_with_no_usable_key_proxy_sends_nothing_and_is_not_penalized() {
+    let ok_body: &[u8] = br#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+    let hits = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let mut urls = Vec::new();
+    let mut servers = Vec::new();
+    for h in &hits {
+        let (url, task) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "application/json")],
+            vec![ok_body],
+            Arc::clone(h),
+        )
+        .await;
+        urls.push(url);
+        servers.push(task);
+    }
+    let endpoint = |idx: usize, gone: bool| {
+        Arc::new(ApiEndpointRecord {
+            id: CompactString::from(format!("ep{}", idx + 1)),
+            node_key: CompactString::from(format!("api_endpoint:ep{}", idx + 1)),
+            base_url: urls[idx].clone(),
+            protocol: CompactString::const_new("anthropic"),
+            enabled: true,
+            api_key_entries: vec![gateway_store::ApiEndpointKeyRecord {
+                id: CompactString::from(format!("k{}", idx + 1)),
+                api_key: "sk-test".to_owned(),
+                proxy_unavailable: gone.then_some(gateway_store::ProxyUnavailable::Deleted),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    };
+    let run = async |req: &str, engine: &Arc<SchedulerEngine>, eps: Vec<Arc<ApiEndpointRecord>>| {
+        let mut fleet = MockFleetStore {
+            routing_raw: serde_json::json!({ "failover": { "keep_session_home": true } }),
+            ..Default::default()
+        };
+        for ep in eps {
+            fleet.endpoints.insert(ep.id.to_string(), ep);
+        }
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let client = Arc::new(ApiDirectClient::default());
+        let runner = FailoverRunner::with_config(
+            Arc::clone(engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::clone(&client),
+            FailoverConfig::default(),
+        );
+        let raw = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"},{"role":"user","content":"three"}],"metadata":{"user_id":"550e8400-e29b-41d4-a716-446655440999"}}"#,
+        );
+        let headers = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-session-id"),
+            HeaderValue::from_static("550e8400-e29b-41d4-a716-446655440999"),
+        )]);
+        let out = runner
+            .execute_unified(sample_unified_ctx(req, raw, headers))
+            .await
+            .expect("an answer, not a scheduling error");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate, got {out:?}");
+        };
+        assert!(client.sub_key_cooldown_until("k1").is_none());
+        resp
+    };
+
+    let engine = engine_with_api_endpoints(&["ep1"]);
+    let resp = run("req-only", &engine, vec![endpoint(0, true)]).await;
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains("api_key_proxy_unavailable"), "{body}");
+    assert!(body.contains("代理已删除"), "{body}");
+    assert_eq!(hits[0].load(Ordering::SeqCst), 0);
+    let live = engine.live_snapshot();
+    assert_eq!(live.nodes[0].node_cooldown_until_ms, 0);
+    assert!(!live.nodes[0].restricted);
+    assert_eq!(live.nodes[0].sink_seq, 0);
+
+    // ep1 is preferred and holds the session after the first request.
+    let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
+    let resp = run(
+        "req-home",
+        &engine,
+        vec![endpoint(0, false), endpoint(1, false)],
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+    let resp = run(
+        "req-moved",
+        &engine,
+        vec![endpoint(0, true), endpoint(1, false)],
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(hits[0].load(Ordering::SeqCst), 1);
+    assert_eq!(hits[1].load(Ordering::SeqCst), 1);
+    for s in servers {
+        s.abort();
+    }
 }

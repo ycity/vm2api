@@ -5,6 +5,27 @@ use crate::db::test_pg::IsolatedPgSchema;
 use crate::traits::AuthStore;
 
 #[tokio::test]
+async fn billing_ledger_rejects_a_conflicting_type_and_can_retry() {
+    let Some(pg) = IsolatedPgSchema::open("auth_ledger_type", 2).await else {
+        return;
+    };
+    let client = pg.pool.get().await.unwrap();
+    let ready = AtomicBool::new(false);
+    client
+        .batch_execute("CREATE TYPE billing_applied_ops AS ENUM ('conflict')")
+        .await
+        .unwrap();
+    assert!(ensure_billing_ops_table_pg(&client, &ready).await.is_err());
+    assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+    client
+        .batch_execute("DROP TYPE billing_applied_ops")
+        .await
+        .unwrap();
+    ensure_billing_ops_table_pg(&client, &ready).await.unwrap();
+    assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[tokio::test]
 async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_rolls_windows_atomically()
  {
     let Some(pg) = IsolatedPgSchema::open("auth_atomic", 8).await else {
@@ -119,6 +140,16 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
     for h in handles {
         h.await.unwrap();
     }
+    let ops: i64 = pg
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one("SELECT count(*) FROM billing_applied_ops", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ops, 40);
 
     // Verify 40 concurrent dual-instance writes produced ZERO lost updates!
     let check_row = |pool: deadpool_postgres::Pool| async move {
@@ -176,6 +207,7 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
         &before_5h_iso,
         true,
         &tbl_ready_before,
+        None,
     )
     .await
     .unwrap();
@@ -204,6 +236,7 @@ async fn redisless_dual_process_concurrent_pg_billing_preserves_every_cent_and_r
         &at_5h_iso,
         true,
         &tbl_ready,
+        None,
     )
     .await
     .unwrap();
@@ -1439,7 +1472,6 @@ async fn p1_2_foreign_flusher_retires_originating_overlay_via_pubsub_and_mvcc_pg
                 "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, role TEXT, status TEXT, concurrency INTEGER DEFAULT 5, deleted_at TEXT);
                  CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
                  CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
-                 CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
                  INSERT INTO users (id, role, status, concurrency) VALUES ('u_p12', 'user', 'active', 5);
                  INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
             )
@@ -1804,6 +1836,7 @@ async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() 
                  CREATE TABLE IF NOT EXISTS groups (id BIGINT PRIMARY KEY, rate_multiplier DOUBLE PRECISION DEFAULT 1.0, deleted_at TEXT);
                  CREATE TABLE IF NOT EXISTS api_keys (id TEXT PRIMARY KEY, name TEXT, key TEXT, key_hash TEXT, key_prefix TEXT, key_suffix TEXT, status TEXT, user_id TEXT, group_id BIGINT, max_concurrency INTEGER, quota DOUBLE PRECISION, quota_used DOUBLE PRECISION, rate_limit_5h DOUBLE PRECISION, rate_limit_1d DOUBLE PRECISION, rate_limit_7d DOUBLE PRECISION, usage_5h DOUBLE PRECISION, usage_1d DOUBLE PRECISION, usage_7d DOUBLE PRECISION, window_5h_start TEXT, window_1d_start TEXT, window_7d_start TEXT, deleted_at TEXT, category TEXT, group_type TEXT, allowed_vms TEXT, vm_pool_id TEXT, allowed_models TEXT, expires_at TEXT, quota_requests BIGINT, quota_requests_used BIGINT, rpm INTEGER, requests BIGINT DEFAULT 0, tokens_in BIGINT DEFAULT 0, tokens_out BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0, owner_id TEXT, permission_tier TEXT, pool_binding_mode TEXT, default_pool_id TEXT, api_endpoint_id TEXT, allowed_endpoints TEXT, allowed_gemini_envs TEXT, created_at TEXT, updated_at TEXT, last_used_at TEXT);
                  CREATE TABLE IF NOT EXISTS api_key_pool_bindings (api_key_id TEXT, pool_id TEXT, is_default INTEGER);
+                 INSERT INTO api_key_pool_bindings VALUES ('k-direct-pg-mvcc', '__virtual_claude__', 1);
                  INSERT INTO users (id, role, status, concurrency) VALUES ('u_direct_mvcc', 'user', 'active', 5);
                  INSERT INTO groups (id, rate_multiplier) VALUES (1, 1.0);",
             )
@@ -1854,6 +1887,11 @@ async fn direct_pg_flush_marks_ops_in_flight_so_mvcc_auth_never_double_counts() 
 
     // 3. Cold auth read between PG commit and overlay retirement must reconcile via MVCC and read 1 (not 2!).
     let rec = auth.authenticate_api_key(raw_key).await.unwrap().unwrap();
+    // The binding survives even when the legacy schema has no scheduler_pools.
+    assert_eq!(
+        rec.policy_str("default_pool_id"),
+        Some("__virtual_claude__")
+    );
     assert_eq!(rec.effective_quota_requests_used(), 1);
     assert!((rec.quota_used - 0.25).abs() < 1e-9);
     assert!(auth.pending_overlay.get(key_id).is_none());
@@ -1963,6 +2001,1151 @@ async fn check_and_incr_rpm_atomic_limit_and_rollback_with_optional_redis() {
         .unwrap();
     assert!(r3.allowed && r3.current == 1);
     auth.rollback_rpm("ak_atomic_rpm", r3.reset_at_ms).await;
+}
+
+async fn rpm_test_store(url: &str, prefix: String) -> (Arc<GatewayAuthStore>, Arc<GatewayCache>) {
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+        key_prefix: prefix,
+        ..GatewayCacheConfig::default()
+    }));
+    cache.connect_state_redis(url).await.unwrap();
+    let db = StoreDatabase::Postgres(
+        build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+    );
+    let auth = GatewayAuthStore::new(db, Arc::clone(&cache), AuthStoreConfig::default());
+    (auth, cache)
+}
+
+#[tokio::test]
+async fn redis_slot_release_retries_after_disconnect_and_preserves_other_tokens() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("release_retry_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(2),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let (_, pair) = auth
+        .admit_ingress(&key, current_time_ms(), "pair")
+        .await
+        .unwrap();
+    let single = auth
+        .acquire_key_and_user_concurrency("a", 2, None, 0)
+        .await
+        .unwrap();
+    let survivor = single.slot_token.to_string();
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut observer = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut slots = redis::pipe();
+    slots
+        .cmd("ZRANGE")
+        .arg(cache.redis_key("conc:slot:key:a"))
+        .arg(0)
+        .arg(-1)
+        .cmd("ZCARD")
+        .arg(cache.redis_key("conc:slot:user:u"));
+
+    for (permit, remaining) in [(pair.unwrap(), vec![survivor]), (single, vec![])] {
+        // QUIT closes only this manager's socket. The first release discovers the
+        // disconnect and triggers reconnection. Observe from a separate socket.
+        let errors = cache.state_l2_error_count();
+        redis::cmd("QUIT")
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (tokens, users): (Vec<String>, usize) =
+                    slots.query_async(&mut observer).await.unwrap();
+                if tokens == remaining && users == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release after reconnect");
+        assert!(cache.state_l2_error_count() > errors);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_unconfirmed_requires_exact_live_pair_and_original_minute() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (_, cache) = rpm_test_store(&url, format!("recover_{}:", uuid::Uuid::new_v4())).await;
+    let mut c = cache.state_redis_connection().unwrap();
+    let (now, _): (u64, u64) = redis::cmd("TIME").query_async(&mut c).await.unwrap();
+    let slots = ["key", "user"].map(|k| cache.redis_key(k));
+    let buckets = ["prev", "current"].map(|k| cache.redis_key(k));
+    let prev = now / 60 - 1;
+    let _: () = redis::pipe()
+        .cmd("SET")
+        .arg(&buckets[1])
+        .arg(1)
+        .arg("EX")
+        .arg(180)
+        .ignore()
+        .cmd("ZADD")
+        .arg(&slots[0])
+        .arg(now)
+        .arg("ours")
+        .ignore()
+        .cmd("EXPIRE")
+        .arg(&slots[0])
+        .arg(360)
+        .ignore()
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    for (stamp, expected) in [(now - 300, false), (now - 1, false), (now, true)] {
+        let _: () = redis::pipe()
+            .cmd("ZADD")
+            .arg(&slots[1])
+            .arg(stamp)
+            .arg("ours")
+            .ignore()
+            .cmd("EXPIRE")
+            .arg(&slots[1])
+            .arg(360)
+            .ignore()
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        let found = admission::recover_admission(&mut c, &buckets, &slots, "ours", 300, prev)
+            .await
+            .unwrap();
+        assert_eq!(found, expected.then_some((1, 1, now, 0, 0)));
+        assert!(
+            admission::recover_admission(&mut c, &buckets, &slots, "other", 300, prev)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(&buckets[1])
+            .query_async::<i32>(&mut c)
+            .await
+            .unwrap(),
+        1
+    );
+    let stalled = std::future::pending::<redis::RedisResult<(i32, u32, u64, i32, u64)>>();
+    let proof = admission::recover_admission(&mut c, &buckets, &slots, "ours", 300, prev);
+    let (reply, confirmed) = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::cache::confirm_redis_write(Duration::from_millis(50), stalled, proof),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(confirmed);
+    assert_eq!(reply, (1, 1, now, 0, 0));
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(&buckets[1])
+            .query_async::<i32>(&mut c)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_timeout_charges_local_rpm_and_releases_both_slots() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("p13_timeout_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+
+    // Stall only this multiplexed connection, past both the admission and the
+    // read that settles its nonce. Redis can still run the queued admission
+    // after the caller gave up, before SlotLease's release.
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut observer = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut block = redis::cmd("BLPOP");
+    block
+        .arg(cache.redis_key("empty"))
+        .arg(cache.command_timeout().as_secs_f64() * 2.0 + 0.3);
+    let (blocked, admission) = tokio::join!(
+        biased;
+        block.query_async::<()>(&mut conn),
+        auth.admit_ingress(&key, current_time_ms(), "timeout"),
+    );
+    assert!(blocked.unwrap_err().is_timeout());
+    let (rpm, permit) = admission.unwrap();
+    assert!(rpm.allowed);
+    assert_eq!(rpm.current, 1);
+    assert_eq!(rpm.reservation.unwrap().backend, RpmChargeBackend::Local);
+    // A missing permit would make the gateway issue a second token.
+    let permit = permit.expect("unknown fate keeps the original token");
+    let held = vec![permit.slot_token.to_string()];
+    for scope in ["key:a", "user:u"] {
+        assert_eq!(local_tokens(&auth, scope), held);
+    }
+
+    // The original lands late. It must be the only token in either scope.
+    let mut slots = redis::pipe();
+    for scope in ["key:a", "user:u"] {
+        slots
+            .cmd("ZRANGE")
+            .arg(cache.redis_key(&format!("conc:slot:{scope}")))
+            .arg(0)
+            .arg(-1);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (a, b): (Vec<String>, Vec<String>) =
+                slots.query_async(&mut observer).await.unwrap();
+            if !a.is_empty() || !b.is_empty() {
+                assert_eq!((a, b), (held.clone(), held.clone()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the late original grant was observed");
+
+    drop(permit);
+    for scope in ["key:a", "user:u"] {
+        assert!(local_tokens(&auth, scope).is_empty());
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (a, b): (Vec<String>, Vec<String>) =
+                slots.query_async(&mut observer).await.unwrap();
+            if a.is_empty() && b.is_empty() {
+                break;
+            }
+            assert!(a.iter().chain(&b).all(|token| *token == held[0]));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ingress slots released after Redis recovery");
+}
+
+fn local_tokens(auth: &GatewayAuthStore, scope: &str) -> Vec<String> {
+    auth.local_slots
+        .get(scope)
+        .map(|held| held.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn unconfirmed_admission_respects_a_full_local_scope_and_refunds_local_rpm() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("p1t_full_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let occupied = auth
+        .try_local_scopes(&["user:u".to_string()], [1, 0], "held")
+        .unwrap_or_else(|_| panic!("empty scope"));
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut observer = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut block = redis::cmd("BLPOP");
+    block
+        .arg(cache.redis_key("empty"))
+        .arg(cache.command_timeout().as_secs_f64() * 2.0 + 0.3);
+    let (_, admission) = tokio::join!(
+        biased;
+        block.query_async::<()>(&mut conn),
+        auth.admit_ingress(&key, current_time_ms(), "full"),
+    );
+    assert!(matches!(
+        admission,
+        Err(StoreError::UserConcurrencyLimitExceeded { max: 1, .. })
+    ));
+    assert!(local_tokens(&auth, "key:a").is_empty());
+    assert_eq!(local_tokens(&auth, "user:u"), ["held"]);
+    assert!(auth.local_rpm.iter().all(|bucket| bucket.value().0 == 0));
+    drop(occupied);
+
+    let mut counts = redis::pipe();
+    for scope in ["key:a", "user:u"] {
+        counts
+            .cmd("ZCARD")
+            .arg(cache.redis_key(&format!("conc:slot:{scope}")));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while counts
+            .query_async::<(u32, u32)>(&mut observer)
+            .await
+            .unwrap()
+            != (0, 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a refused request releases its late grant");
+}
+
+#[tokio::test]
+async fn local_scopes_are_all_or_nothing_and_reclaimed_on_drop() {
+    let db = StoreDatabase::Postgres(
+        build_pg_pool("postgresql://postgres:postgres@127.0.0.1:1/vm2api", 2).unwrap(),
+    );
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let auth = GatewayAuthStore::new(db, cache, AuthStoreConfig::default());
+    let pair = |key: &str| [format!("key:{key}"), "user:u".to_string()];
+
+    let first = auth
+        .try_local_scopes(&pair("a"), [1, 2], "first")
+        .unwrap_or_else(|_| panic!("empty scopes"));
+    assert_eq!(local_tokens(&auth, "key:a"), ["first"]);
+    assert_eq!(local_tokens(&auth, "user:u"), ["first"]);
+    // The index names the full scope. A full user scope gives the key back.
+    assert_eq!(
+        auth.try_local_scopes(&pair("a"), [1, 2], "second").err(),
+        Some(0)
+    );
+    assert_eq!(
+        auth.try_local_scopes(&pair("b"), [1, 1], "second").err(),
+        Some(1)
+    );
+    assert!(local_tokens(&auth, "key:b").is_empty());
+    assert_eq!(local_tokens(&auth, "user:u"), ["first"]);
+
+    // A waiter takes the slot as soon as the holder is dropped.
+    let scopes = pair("a");
+    let (next, ()) = tokio::join!(
+        auth.acquire_local_scopes(&scopes, [1, 1], "second"),
+        async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(first);
+        },
+    );
+    let next = next.unwrap_or_else(|_| panic!("released scopes"));
+    assert_eq!(local_tokens(&auth, "key:a"), ["second"]);
+    assert_eq!(local_tokens(&auth, "user:u"), ["second"]);
+    drop(next);
+    assert!(local_tokens(&auth, "key:a").is_empty());
+    assert!(local_tokens(&auth, "user:u").is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_timeout_adopts_the_original_grant_without_a_second_permit() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("p1t_adopt_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 10,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let mut conn = cache.state_redis_connection().unwrap();
+    let mut observer = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // Load the script first. A NOSCRIPT reply after the timeout runs nothing.
+    let warm = ApiKeyAuthRecord {
+        id: "warm".into(),
+        rpm: 10,
+        max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let (_, primed) = auth
+        .admit_ingress(&warm, current_time_ms(), "warm")
+        .await
+        .unwrap();
+    assert!(primed.is_some());
+    // The admission times out, then runs before the read that settles it.
+    let mut block = redis::cmd("BLPOP");
+    block
+        .arg(cache.redis_key("empty"))
+        .arg(cache.command_timeout().as_secs_f64() * 1.5);
+    let started = Instant::now();
+    let (_, admission) = tokio::join!(
+        biased;
+        block.query_async::<()>(&mut conn),
+        auth.admit_ingress(&key, current_time_ms(), "adopted"),
+    );
+    assert!(started.elapsed() > cache.command_timeout());
+    let (rpm, permit) = admission.unwrap();
+    let permit = permit.expect("original grant must be adopted");
+    let charge = rpm.reservation.unwrap();
+    assert_eq!((rpm.current, charge.backend), (1, RpmChargeBackend::Redis));
+    let mut state = redis::pipe();
+    for scope in ["key:a", "user:u"] {
+        state
+            .cmd("ZRANGE")
+            .arg(cache.redis_key(&format!("conc:slot:{scope}")))
+            .arg(0)
+            .arg(-1);
+    }
+    state
+        .cmd("GET")
+        .arg(cache.redis_key(&format!("rpm:key:a:{}", charge.bucket)));
+    let held = vec![permit.slot_token.to_string()];
+    let live: (Vec<String>, Vec<String>, Option<u32>) =
+        state.query_async(&mut observer).await.unwrap();
+    assert_eq!(live, (held.clone(), held, Some(1)));
+    drop(permit);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (a, b, _): (Vec<String>, Vec<String>, Option<u32>) =
+                state.query_async(&mut observer).await.unwrap();
+            if a.is_empty() && b.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adopted grant is released once");
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn voided_admission_refuses_its_late_original_without_writes() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (_, cache) = rpm_test_store(&url, format!("p1t_void_{}:", uuid::Uuid::new_v4())).await;
+    let mut c = cache.state_redis_connection().unwrap();
+    let (now, _): (u64, u64) = redis::cmd("TIME").query_async(&mut c).await.unwrap();
+    let bucket = now / 60;
+    let slots = ["key", "user"].map(|k| cache.redis_key(k));
+    let buckets = ["current", "next"].map(|k| cache.redis_key(k));
+    let (active, hint) = (cache.redis_key("active"), cache.redis_key("hint"));
+    type Reply = (i32, u32, u64, i32, u64);
+    let admit = |token: &'static str| {
+        let mut call = admission::ADMIT_SCRIPT.prepare_invoke();
+        call.key(&buckets[0])
+            .key(&slots[0])
+            .key(&slots[1])
+            .key(&active)
+            .key(&hint)
+            .key(&buckets[1])
+            .arg(bucket)
+            .arg(10)
+            .arg(300)
+            .arg(2)
+            .arg(2)
+            .arg(token)
+            .arg("key")
+            .arg("user");
+        call
+    };
+    let gone = admission::resolve_admission(&mut c, &buckets, &slots, "late", 300, bucket)
+        .await
+        .unwrap();
+    assert_eq!(gone.0, -3);
+    let refused: Reply = admit("late").invoke_async(&mut c).await.unwrap();
+    assert_eq!(refused.0, -1);
+    let untouched: usize = redis::cmd("EXISTS")
+        .arg(&buckets[..])
+        .arg(&slots[..])
+        .arg(&active)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(untouched, 0);
+    // Voiding one nonce affects nobody else, and a grant is never voided.
+    let other: Reply = admit("other").invoke_async(&mut c).await.unwrap();
+    assert_eq!((other.0, other.1), (1, 1));
+    for _ in 0..2 {
+        let kept = admission::resolve_admission(&mut c, &buckets, &slots, "other", 300, bucket)
+            .await
+            .unwrap();
+        assert_eq!((kept.0, kept.1, kept.2), (1, 1, other.2));
+    }
+    let voids: (bool, bool) = redis::pipe()
+        .cmd("EXISTS")
+        .arg(format!("{}:void:late", slots[0]))
+        .cmd("EXISTS")
+        .arg(format!("{}:void:other", slots[0]))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(voids, (true, false));
+    // A partial or mismatched pair is no grant, but it still occupies a slot.
+    // -3 must remove it before the caller may use another token.
+    for (token, stamps) in [("partial", vec![now]), ("mismatched", vec![now, now - 1])] {
+        for (slot, stamp) in slots.iter().zip(stamps) {
+            let _: i32 = redis::cmd("ZADD")
+                .arg(slot)
+                .arg(stamp)
+                .arg(token)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+        }
+        let gone = admission::resolve_admission(&mut c, &buckets, &slots, token, 300, bucket)
+            .await
+            .unwrap();
+        assert_eq!(gone.0, -3);
+        let refused: Reply = admit(token).invoke_async(&mut c).await.unwrap();
+        assert_eq!(refused.0, -1);
+        for slot in &slots {
+            let left: Vec<String> = redis::cmd("ZRANGE")
+                .arg(slot)
+                .arg(0)
+                .arg(-1)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            assert_eq!(left, ["other"]);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_lease_renews_live_pairs_but_never_restores_expired_or_replaced_slots() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("lease_test_{}:", uuid::Uuid::new_v4().simple());
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let cache = Arc::new(GatewayCache::new(GatewayCacheConfig {
+            key_prefix: prefix.clone(),
+            ..Default::default()
+        }));
+        cache.connect_state_redis(&url).await.unwrap();
+        let db = StoreDatabase::Postgres(
+            build_pg_pool("postgresql://postgres@127.0.0.1:1/test", 2).unwrap(),
+        );
+        clients.push(GatewayAuthStore::new(
+            db,
+            cache,
+            AuthStoreConfig {
+                slot_ttl_sec: 10,
+                ..Default::default()
+            },
+        ));
+    }
+    let (a, b) = (&clients[0], &clients[1]);
+    let record = |id: &str| ApiKeyAuthRecord {
+        id: id.into(),
+        owner_id: Some(id.into()),
+        rpm: 100,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let mut conn = a.cache.state_redis_connection().unwrap();
+    let mut permits = Vec::new();
+    for id in ["live", "stale", "gone"] {
+        permits.push(
+            a.admit_ingress(&record(id), current_time_ms(), id)
+                .await
+                .unwrap()
+                .1
+                .unwrap(),
+        );
+    }
+    let stale_key = format!("{prefix}conc:slot:key:stale");
+    let live_scope = format!("{prefix}conc:slot:key:live");
+    let before_renewal: u64 = redis::cmd("PEXPIRETIME")
+        .arg(&live_scope)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let stale_user = format!("{prefix}conc:slot:user:stale");
+    let gone_user = format!("{prefix}conc:slot:user:gone");
+    let score = |key: &str, idx: usize| {
+        let mut cmd = redis::cmd("ZSCORE");
+        cmd.arg(key).arg(permits[idx].slot_token.as_str());
+        cmd
+    };
+    let before: i64 = score(&stale_key, 1).query_async(&mut conn).await.unwrap();
+    let _: i32 = redis::cmd("ZADD")
+        .arg(&stale_user)
+        .arg("XX")
+        .arg(before - 10)
+        .arg(permits[1].slot_token.as_str())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let removed: i32 = redis::cmd("ZREM")
+        .arg(&gone_user)
+        .arg(permits[2].slot_token.as_str())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let replacement = b
+        .acquire_key_and_user_concurrency("other", 1, Some("gone"), 1)
+        .await
+        .unwrap();
+    // An expired second scope must prevent even the first score being refreshed.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let after_renewal: u64 = redis::cmd("PEXPIRETIME")
+        .arg(&live_scope)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(before_renewal, after_renewal);
+    assert_eq!(
+        score(&stale_key, 1)
+            .query_async::<i64>(&mut conn)
+            .await
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        score(&stale_user, 1)
+            .query_async::<i64>(&mut conn)
+            .await
+            .unwrap(),
+        before - 10
+    );
+    assert_eq!(
+        score(&gone_user, 2)
+            .query_async::<Option<i64>>(&mut conn)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        b.active_concurrency_counts("stale", Some("stale")).await,
+        (0, 0)
+    );
+    assert_eq!(
+        b.active_concurrency_counts("live", Some("live")).await,
+        (1, 1)
+    );
+    assert!(
+        b.admit_ingress(&record("live"), current_time_ms(), "busy")
+            .await
+            .unwrap()
+            .1
+            .is_none()
+    );
+    drop(permits);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while b.active_concurrency_counts("live", Some("live")).await != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        b.active_concurrency_counts("other", Some("gone")).await,
+        (1, 1)
+    );
+    drop(replacement);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let n: i32 = redis::cmd("SCARD")
+                .arg(format!("{prefix}conc:active:scopes"))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_single_scope_uses_only_the_configured_limit() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("solo_{}:", uuid::Uuid::new_v4())).await;
+    let mut conn = cache.state_redis_connection().unwrap();
+    for key_only in [true, false] {
+        let key = ApiKeyAuthRecord {
+            id: if key_only { "solo-key" } else { "solo-user" }.into(),
+            owner_id: Some("u".into()),
+            rpm: 3,
+            max_concurrency: key_only.then_some(1),
+            owner_max_concurrency: (!key_only).then_some(1),
+            ..Default::default()
+        };
+        let (rpm, permit) = auth.admit_ingress(&key, 1, "one").await.unwrap();
+        let permit = permit.expect("only the configured scope should have a lease");
+        assert!(rpm.allowed && permit.quota_hint_clear());
+        let (busy, denied) = auth.admit_ingress(&key, 1, "busy").await.unwrap();
+        assert!(busy.allowed && denied.is_none());
+        for (scope, expected) in [
+            (format!("key:{}", key.id), i32::from(key_only)),
+            ("user:u".to_owned(), i32::from(!key_only)),
+        ] {
+            let count: i32 = redis::cmd("ZCARD")
+                .arg(cache.redis_key(&format!("conc:slot:{scope}")))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(count, expected);
+        }
+        auth.rollback_rpm_reservation(&key.id, busy.reservation_for_rollback().unwrap())
+            .await;
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while redis::cmd("SCARD")
+                .arg(cache.redis_key("conc:active:scopes"))
+                .query_async::<i32>(&mut conn)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_adjacent_minute_charges_and_refunds_only_the_server_bucket() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("edge_{}:", uuid::Uuid::new_v4())).await;
+    let key = ApiKeyAuthRecord {
+        id: "edge".into(),
+        owner_id: Some("u".into()),
+        rpm: 1,
+        max_concurrency: Some(2),
+        owner_max_concurrency: Some(2),
+        ..Default::default()
+    };
+    let mut conn = cache.state_redis_connection().unwrap();
+    let (sec, _): (u64, u64) = redis::cmd("TIME").query_async(&mut conn).await.unwrap();
+    let previous = sec / 60 - 1;
+    let (rpm, permit) = auth
+        .admit_ingress(&key, previous * 60000, "edge")
+        .await
+        .unwrap();
+    assert!(permit.is_some());
+    let charge = rpm.reservation_for_rollback().unwrap();
+    assert!(charge.bucket > previous);
+    assert_eq!(rpm.reset_at_ms, (charge.bucket + 1) * 60000);
+    let count = |bucket| cache.redis_key(&format!("rpm:key:edge:{bucket}"));
+    let charged = count(charge.bucket);
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(count(previous))
+            .query_async::<Option<i32>>(&mut conn)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(&charged)
+            .query_async::<i32>(&mut conn)
+            .await
+            .unwrap(),
+        1
+    );
+    auth.rollback_rpm_reservation(&key.id, charge).await;
+    assert_eq!(
+        redis::cmd("GET")
+            .arg(&charged)
+            .query_async::<i32>(&mut conn)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_coalesces_expiry_writes_and_repairs_short_ttls() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("ttl_{}:", uuid::Uuid::new_v4())).await;
+    let key = ApiKeyAuthRecord {
+        id: "ttl".into(),
+        rpm: 10,
+        max_concurrency: Some(3),
+        ..Default::default()
+    };
+    let mut conn = cache.state_redis_connection().unwrap();
+    let slot = cache.redis_key("conc:slot:key:ttl");
+    let mut holds = Vec::new();
+    let mut previous = 0;
+    for i in 0..3 {
+        if i == 2 {
+            redis::cmd("EXPIRE")
+                .arg(&slot)
+                .arg(10)
+                .query_async::<()>(&mut conn)
+                .await
+                .unwrap();
+        }
+        let (rpm, permit) = auth
+            .admit_ingress(&key, current_time_ms(), "ttl")
+            .await
+            .unwrap();
+        holds.push(permit.unwrap());
+        let bucket = rpm.reservation_for_rollback().unwrap().bucket;
+        let expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&slot)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(&slot)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let rpm_expiry: u64 = redis::cmd("EXPIRETIME")
+            .arg(cache.redis_key(&format!("rpm:key:ttl:{bucket}")))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(ttl >= auth.slot_ttl_sec as i64 + 60);
+        assert!(rpm_expiry >= (bucket + 1) * 60 + 120);
+        if i == 1 {
+            assert_eq!(expiry, previous);
+        }
+        previous = expiry;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_cached_script_charges_exactly_once_after_a_cache_miss() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let (auth, cache) = rpm_test_store(&url, format!("ingress_{}:", uuid::Uuid::new_v4())).await;
+    let key = ApiKeyAuthRecord {
+        id: "cold".into(),
+        rpm: 5,
+        max_concurrency: Some(2),
+        ..Default::default()
+    };
+    let (first, first_permit) = auth
+        .admit_ingress(&key, current_time_ms(), "first")
+        .await
+        .unwrap();
+    assert_eq!(first.current, 1);
+    let mut conn = cache.state_redis_connection().unwrap();
+    let exists: Vec<bool> = redis::cmd("SCRIPT")
+        .arg("EXISTS")
+        .arg(admission::ADMIT_SCRIPT.get_hash())
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(exists, [true]);
+    // Force a NOSCRIPT without flushing any other client's script cache.
+    let mut missed = false;
+    let reply = admission::admission_command(
+        &mut conn,
+        |cached| {
+            let mut cmd = redis::cmd(if cached { "EVALSHA" } else { "EVAL" });
+            cmd.arg(if cached {
+                "0000000000000000000000000000000000000000"
+            } else {
+                "return {1,2,3,4,5}"
+            })
+            .arg(0);
+            cmd
+        },
+        &mut missed,
+    )
+    .await
+    .unwrap();
+    assert!(missed);
+    assert_eq!(reply, (1, 2, 3, 4, 5));
+    let failed = admission::admission_command(
+        &mut conn,
+        |cached| {
+            assert!(cached, "non-NOSCRIPT errors must never replay");
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg("return redis.error_reply('ERR rejection')").arg(0);
+            cmd
+        },
+        &mut missed,
+    )
+    .await;
+    assert!(failed.is_err());
+    let (second, second_permit) = auth
+        .admit_ingress(&key, current_time_ms(), "second")
+        .await
+        .unwrap();
+    assert_eq!(
+        second.current,
+        if first.reset_at_ms == second.reset_at_ms {
+            2
+        } else {
+            1
+        }
+    );
+    assert!(first_permit.is_some() && second_permit.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires the isolated CLI Replay state Redis"]
+async fn ingress_pair_has_one_winner_no_half_slot_and_exact_rpm_rollback() {
+    let url = std::env::var("VM2API_TEST_REDIS_STATE_URL").unwrap();
+    assert!(url.starts_with("redis://127.0.0.1:"));
+    let prefix = format!("p13_test_{}:", uuid::Uuid::new_v4().simple());
+    let (a, cache) = rpm_test_store(&url, prefix.clone()).await;
+    let (b, _) = rpm_test_store(&url, prefix).await;
+    let key = ApiKeyAuthRecord {
+        id: "a".into(),
+        owner_id: Some("u".into()),
+        rpm: 100,
+        max_concurrency: Some(1),
+        owner_max_concurrency: Some(1),
+        ..Default::default()
+    };
+    let mut other = key.clone();
+    other.id = "b".into();
+    let (left, right) = tokio::join!(
+        a.admit_ingress(&key, 1, "a"),
+        b.admit_ingress(&other, 1, "b")
+    );
+    let (r, p) = left.unwrap();
+    let (s, q) = right.unwrap();
+    assert!(r.allowed && s.allowed);
+    assert_ne!(p.is_some(), q.is_some());
+    let (winner, loser) = if p.is_some() {
+        (&key, &other)
+    } else {
+        (&other, &key)
+    };
+    let permit = p.or(q).unwrap();
+    assert!(permit.quota_hint_clear());
+    let mut conn = cache.state_redis_connection().unwrap();
+    let active = cache.redis_key("conc:active:scopes");
+    let mut members: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(&active)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    members.sort();
+    assert_eq!(members, [format!("key:{}", winner.id), "user:u".to_owned()]);
+    let counts = || {
+        let mut pipe = redis::pipe();
+        for scope in [
+            format!("key:{}", winner.id),
+            format!("key:{}", loser.id),
+            "user:u".to_owned(),
+        ] {
+            pipe.cmd("ZCARD")
+                .arg(cache.redis_key(&format!("conc:slot:{scope}")));
+        }
+        pipe
+    };
+    assert_eq!(
+        counts()
+            .query_async::<(u32, u32, u32)>(&mut conn)
+            .await
+            .unwrap(),
+        (1, 0, 1)
+    );
+    for (k, charge) in [(&key, r), (&other, s)] {
+        let res = charge.reservation_for_rollback().unwrap();
+        assert_eq!(res.backend, RpmChargeBackend::Redis);
+        b.rollback_rpm_reservation(&k.id, res).await;
+        let n: i32 = redis::cmd("GET")
+            .arg(cache.redis_key(&format!("rpm:key:{}:{}", k.id, res.bucket)))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+    // The transport may dispose of the body outside the original runtime.
+    std::thread::spawn(move || drop(permit)).join().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while counts()
+            .query_async::<(u32, u32, u32)>(&mut conn)
+            .await
+            .unwrap()
+            != (0, 0, 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        redis::cmd("SCARD")
+            .arg(&active)
+            .query_async::<usize>(&mut conn)
+            .await
+            .unwrap(),
+        0
+    );
+    let _: () = redis::cmd("SET")
+        .arg(cache.redis_key("quota:requests:full:a"))
+        .arg(1)
+        .arg("PX")
+        .arg(5000)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let mut limited = key.clone();
+    limited.rpm = 1;
+    let (first, slot) = a.admit_ingress(&limited, 1, "full").await.unwrap();
+    let slot = slot.unwrap();
+    assert!(!slot.quota_hint_clear());
+    let (again, none) = b.admit_ingress(&limited, 1, "denied").await.unwrap();
+    assert!(none.is_none());
+    if first.reset_at_ms == again.reset_at_ms {
+        assert!(!again.allowed);
+        assert!(again.reservation.is_none());
+    }
+}
+
+#[tokio::test]
+async fn two_redis_clients_share_one_rpm_charge_even_with_skew() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("test_rpm_race_{}:", uuid::Uuid::new_v4().simple());
+    let (a, _) = rpm_test_store(&url, prefix.clone()).await;
+    let (b, _) = rpm_test_store(&url, prefix).await;
+    for id in ["race", "rollover"] {
+        let (first, second) = tokio::join!(
+            a.check_and_incr_rpm(id, 1, 1),
+            b.check_and_incr_rpm(id, 1, current_time_ms()),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        // Distinct Redis minutes legitimately allow one charge each.
+        if first.reset_at_ms != second.reset_at_ms {
+            assert!(first.allowed && second.allowed);
+            continue;
+        }
+        assert_ne!(first.allowed, second.allowed);
+        assert_eq!((first.current, second.current), (1, 1));
+        let (winner, loser) = if first.allowed {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(loser.reservation_for_rollback().is_none());
+        let charge = winner.reservation_for_rollback().unwrap();
+        assert_eq!(charge.backend, RpmChargeBackend::Redis);
+        b.rollback_rpm_reservation(id, charge).await;
+        assert_eq!(a.peek_rpm_count(id, 1).await, 0);
+        return;
+    }
+    panic!("Redis minute changed during both races");
+}
+
+#[tokio::test]
+async fn redis_rpm_uses_server_minute_for_skewed_charges_peeks_and_rollback() {
+    let Ok(url) = std::env::var("VM2API_TEST_REDIS_STATE_URL") else {
+        return;
+    };
+    let prefix = format!("test_rpm_window_{}:", uuid::Uuid::new_v4().simple());
+    let (auth, cache) = rpm_test_store(&url, prefix).await;
+    let mut conn = cache.state_redis_connection().unwrap();
+    let id = "window";
+    let key = |bucket| cache.redis_key(&format!("rpm:key:{id}:{bucket}"));
+    let stale = key(0);
+    // A speculative request for minute zero must neither read nor write its value.
+    let _: () = redis::cmd("SET")
+        .arg(&stale)
+        .arg(7)
+        .arg("EX")
+        .arg(120)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let first = auth.check_and_incr_rpm(id, 1, 1).await.unwrap();
+        let reservation = first
+            .reservation_for_rollback()
+            .expect("first server charge");
+        assert_eq!(reservation.backend, RpmChargeBackend::Redis);
+        assert!(reservation.bucket > 0);
+        assert_eq!(first.current, 1);
+        assert_eq!(first.reset_at_ms, (reservation.bucket + 1) * 60_000);
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(key(reservation.bucket))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!((1..=120).contains(&ttl));
+        let peek = auth.check_rpm_peek(id, 1, 1).await.unwrap();
+        let count = auth.peek_rpm_count(id, 1).await;
+        let next = auth
+            .check_and_incr_rpm(id, 1, first.reset_at_ms + 60_000)
+            .await
+            .unwrap();
+        auth.rollback_rpm_reservation(id, reservation).await;
+        // If real Redis time crossed the boundary, undo both distinct charges
+        // and verify the full sequence in the new minute.
+        if first.reset_at_ms != next.reset_at_ms {
+            auth.rollback_rpm_reservation(id, next.reservation_for_rollback().unwrap())
+                .await;
+            continue;
+        }
+        assert_eq!(count, 1);
+        for rejected in [peek, next] {
+            assert!(!rejected.allowed);
+            assert_eq!(rejected.current, 1);
+            assert_eq!(rejected.reset_at_ms, first.reset_at_ms);
+            assert!((1..=60).contains(&rejected.retry_after_sec));
+            assert!(rejected.reservation_for_rollback().is_none());
+        }
+        let counts: Vec<i64> = redis::cmd("MGET")
+            .arg(&stale)
+            .arg(key(first.reset_at_ms / 60_000 - 1))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(counts, [7, 0]);
+        let _: usize = redis::cmd("DEL")
+            .arg(&stale)
+            .arg(key(first.reset_at_ms / 60_000 - 1))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        return;
+    }
+    panic!("Redis window rolled twice during the same test");
 }
 
 #[tokio::test]

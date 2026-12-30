@@ -1,19 +1,20 @@
 //! Codex account-op retry chains (unary JSON and SSE stream, kept independent) and `POST /v1/alpha/search`.
 
 use super::{
-    ActionAcquireSpec, ActionBillingLogSpec, MAX_ACTION_RESPONSE_BYTES,
+    ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, MAX_ACTION_RESPONSE_BYTES, QueueBudget,
     acquire_action_conc_and_recheck_quota, action_failure_report, action_timeouts_for_codex,
     build_action_acquire_request, build_sanitized_codex_op_headers, classify_action_failed_node,
-    codex_account_ref, codex_billing_account_id, desensitize_action_terminal_outcome,
-    forward_codex_image_quota_headers, header_trimmed, is_failoverable_action_status,
-    parse_json_object_or_400, parse_retry_after_header, prepare_redacted_action_body,
-    read_decompressed_request_parts, record_action_billing_and_log, resolve_codex_env_generation,
-    run_action_pre_dispatch_with_deadline, schedule_error_to_response,
+    codex_account_ref, codex_billing_account_id, codex_workspace_privacy_enabled,
+    desensitize_action_terminal_outcome, forward_codex_image_quota_headers, header_trimmed,
+    is_failoverable_action_status, parse_json_object_or_400, parse_retry_after_header,
+    payload_image_count, prepare_redacted_action_body, read_decompressed_request_parts,
+    record_action_billing_and_log, resolve_codex_env_generation, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_gate_quota_bounded,
-    is_model_allowed_by_key, localized_error_response, rollback_rpm_bounded,
+    is_model_allowed_by_key, localized_error_response, rendered_to_axum_response,
+    rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::extract::Request;
@@ -21,10 +22,12 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
-use gateway_ir::WireProtocol;
+use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_platform::codex_oauth::CodexKeyScope;
+use gateway_proto::wire::error_localize::write_error_as;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
-use gateway_upstream::LeaseGuard;
+use gateway_upstream::{CodexFileOwnership, GatewayError, LeaseGuard, extract_referenced_file_ids};
 use scheduler_proto::{ErrorClass, ModelFamily, NodeKey};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -38,9 +41,57 @@ pub(super) struct CodexAccountOpSpec<'a> {
     pub(super) protocol: &'static str,
     pub(super) model: &'a str,
     pub(super) outbound_body: &'a Value,
-    pub(super) jev_downgrade_pool_id: Option<CompactString>,
     pub(super) exclude_nodes: Vec<NodeKey>,
     pub(super) action_deadline: tokio::time::Instant,
+}
+
+/// Finds the account holding the files `body` references and narrows `exclude` to it.
+async fn pin_referenced_files(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    body: &Value,
+    exclude: &mut Vec<NodeKey>,
+) -> Result<Option<CodexFileOwnership>, Response> {
+    let owner = dp
+        .failover
+        .codex_file_registry()
+        .resolve_owner(
+            &extract_referenced_file_ids(body),
+            api_key.id.as_str(),
+            false,
+        )
+        .await
+        .map_err(blocked_response)?;
+    if let Some(owner) = &owner {
+        let nodes = dp.engine.config_snapshot();
+        exclude.extend(
+            nodes
+                .raw
+                .nodes
+                .iter()
+                .filter(|node| node.node_key != owner.node_key)
+                .map(|node| node.node_key.clone()),
+        );
+    }
+    Ok(owner)
+}
+
+fn blocked_response(err: GatewayError) -> Response {
+    let status = err.http_status();
+    let (code, message) = match err {
+        GatewayError::Blocked { code, message, .. } => (code, message),
+        other => ("upstream_transport".into(), other.to_string()),
+    };
+    rendered_to_axum_response(write_error_as(
+        WireProtocol::OpenAiResponses,
+        &CanonicalStreamError {
+            code,
+            message,
+            status,
+            retryable: status == 503,
+            is_context_length_exceeded: false,
+        },
+    ))
 }
 
 pub(super) async fn execute_codex_account_op_with_failover(
@@ -48,6 +99,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
+    risk: &mut ActionRisk<'_>,
 ) -> Result<(StatusCode, HeaderMap, Value, String, String, u32), Response> {
     if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
         return Err(crate::proxy::image_forbidden());
@@ -58,20 +110,27 @@ pub(super) async fn execute_codex_account_op_with_failover(
         protocol,
         model,
         outbound_body,
-        jev_downgrade_pool_id,
         exclude_nodes,
         action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let (mut fb_timeout, mut idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    if protocol == "openai.images" {
+        fb_timeout = gateway_upstream::effective_image_timeout(fb_timeout);
+        idle_timeout = gateway_upstream::effective_image_timeout(idle_timeout);
+    }
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
+    let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
+    // Only the account holding the files can serve them.
+    let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
     let mut queue_recovered = false;
+    let mut queue = QueueBudget::new(protocol);
     let mut active_lease: Option<LeaseGuard> = None;
     let mut last_outcome: Option<(
         StatusCode,
@@ -83,7 +142,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
     )> = None;
     let mut attempts_done: u32 = 0;
 
-    for attempt_idx in 1..=max_attempts {
+    let mut attempt_idx = 0;
+    while attempt_idx < max_attempts {
+        attempt_idx += 1;
         let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
@@ -92,22 +153,23 @@ pub(super) async fn execute_codex_account_op_with_failover(
             headers,
             ActionAcquireSpec {
                 image_route: None,
-                request_id: request_id.clone(),
+                request_id: risk.scheduler_request_id(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
                 model,
                 default_pool: "__virtual_codex__",
-                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
-                force_no_queue: queue_recovered,
+                force_no_queue: queue_recovered || queue.spent(),
                 session_id_override: session_override.clone(),
-                max_wait_ms: Some(attempt_rem_ms),
+                max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
             },
         )
         .map_err(IntoResponse::into_response)?;
+        let queued = tokio::time::Instant::now();
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                 .as_ref()
@@ -170,17 +232,29 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 .await
             {
                 Ok(acq) => {
-                    active_lease = Some(LeaseGuard::with_node(
-                        Arc::clone(&dp.engine),
-                        acq.lease_id.clone(),
-                        acq.selected_node.node_key.clone(),
-                    ));
+                    active_lease = Some(
+                        LeaseGuard::with_node(
+                            Arc::clone(&dp.engine),
+                            acq.lease_id.clone(),
+                            acq.selected_node.node_key.clone(),
+                        )
+                        .renewing(),
+                    );
                     acq
                 }
                 Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
             }
         };
+        queue.charge(queued);
 
+        if !risk
+            .review(dp, &acquired, &mut active_lease, action_deadline)
+            .await?
+        {
+            // The reviewed account was never used: the reselection is this attempt.
+            attempt_idx -= 1;
+            continue;
+        }
         attempts_done = attempt_idx as u32;
         let node = &acquired.selected_node;
         *node_attempt_counts
@@ -206,7 +280,9 @@ pub(super) async fn execute_codex_account_op_with_failover(
         let op_headers = build_sanitized_codex_op_headers(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            codex_workspace_privacy_enabled(dp),
             &vm_id,
+            CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
         let billing_acct = codex_billing_account_id(&vm);
@@ -256,6 +332,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 env_gen,
                 Some(request_id.as_str()),
                 Some(outbound_body),
+                file.as_ref(),
                 &op_headers,
                 fb_timeout.min(hop_rem),
                 idle_timeout.min(hop_rem),
@@ -481,7 +558,17 @@ pub(super) async fn execute_codex_account_op_with_failover(
                 if !can_failover || attempt_idx == max_attempts {
                     if let Some(guard) = active_lease.take() {
                         if resp.status.is_success() || !is_failoverable_action_status(resp.status) {
-                            guard.commit();
+                            if protocol == "openai.images" {
+                                if resp.status.is_success() {
+                                    guard.commit_images(payload_image_count(&parsed));
+                                } else {
+                                    // Non-failoverable 4xx (e.g. prompt policy 400) proves the
+                                    // slot is healthy without generating any images.
+                                    guard.commit_images(0);
+                                }
+                            } else {
+                                guard.commit();
+                            }
                             guard.release_ok(None, None, None);
                         } else {
                             let ra = parse_retry_after_header(&resp.headers);
@@ -525,6 +612,12 @@ pub(super) async fn execute_codex_account_op_with_failover(
                     &mut transient_tried_nodes,
                 );
                 last_outcome = Some((resp.status, resp.headers, parsed, vm_id, billing_acct, qh));
+            }
+            Err(e) if e.is_blocked() => {
+                if let Some(guard) = active_lease.take() {
+                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                }
+                return Err(blocked_response(e));
             }
             Err(e) => {
                 let is_to = e.is_timeout();
@@ -629,6 +722,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
     spec: CodexAccountOpSpec<'_>,
+    risk: &mut ActionRisk<'_>,
 ) -> Result<CodexImageStreamStart, Response> {
     if !crate::proxy::authorize_key_operation(api_key, crate::proxy::KeyOperation::Other) {
         return Err(crate::proxy::image_forbidden());
@@ -639,25 +733,34 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         protocol,
         model,
         outbound_body,
-        jev_downgrade_pool_id,
         exclude_nodes,
         action_deadline,
     } = spec;
-    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let (mut fb_timeout, mut idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    if protocol == "openai.images" {
+        fb_timeout = gateway_upstream::effective_image_timeout(fb_timeout);
+        idle_timeout = gateway_upstream::effective_image_timeout(idle_timeout);
+    }
     let session_override = header_trimmed(headers, "x-codex-image-turn-id")
         .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
         .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
 
     let mut hard_exclude_nodes = exclude_nodes;
+    let file = pin_referenced_files(dp, api_key, outbound_body, &mut hard_exclude_nodes).await?;
+    // Only the account holding the files can serve them.
+    let max_attempts = if file.is_some() { 1 } else { max_attempts };
     let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
     let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
         std::collections::HashMap::new();
     let mut queue_recovered = false;
+    let mut queue = QueueBudget::new(protocol);
     let mut active_lease: Option<LeaseGuard> = None;
     let mut last_err_resp: Option<Response> = None;
     let mut attempts_done: u32;
 
-    for attempt_idx in 1..=max_attempts {
+    let mut attempt_idx = 0;
+    while attempt_idx < max_attempts {
+        attempt_idx += 1;
         let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
         let req_acq = build_action_acquire_request(
@@ -666,22 +769,23 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             headers,
             ActionAcquireSpec {
                 image_route: None,
-                request_id: request_id.clone(),
+                request_id: risk.scheduler_request_id(),
                 codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
                 model,
                 default_pool: "__virtual_codex__",
-                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                jev_downgrade_pool_id: risk.downgrade_pool_id(),
                 exclude_nodes: hard_exclude_nodes.clone(),
                 transient_tried_nodes: transient_tried_nodes.clone(),
-                force_no_queue: queue_recovered,
+                force_no_queue: queue_recovered || queue.spent(),
                 session_id_override: session_override.clone(),
-                max_wait_ms: Some(attempt_rem_ms),
+                max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
             },
         )
         .map_err(IntoResponse::into_response)?;
+        let queued = tokio::time::Instant::now();
         let acquired = if let Some(prev_guard) = active_lease.take() {
             let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
             let fail = action_failure_report(
@@ -726,17 +830,29 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 .await
             {
                 Ok(acq) => {
-                    active_lease = Some(LeaseGuard::with_node(
-                        Arc::clone(&dp.engine),
-                        acq.lease_id.clone(),
-                        acq.selected_node.node_key.clone(),
-                    ));
+                    active_lease = Some(
+                        LeaseGuard::with_node(
+                            Arc::clone(&dp.engine),
+                            acq.lease_id.clone(),
+                            acq.selected_node.node_key.clone(),
+                        )
+                        .renewing(),
+                    );
                     acq
                 }
                 Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
             }
         };
+        queue.charge(queued);
 
+        if !risk
+            .review(dp, &acquired, &mut active_lease, action_deadline)
+            .await?
+        {
+            // The reviewed account was never used: the reselection is this attempt.
+            attempt_idx -= 1;
+            continue;
+        }
         attempts_done = attempt_idx as u32;
         let node = &acquired.selected_node;
         *node_attempt_counts
@@ -762,7 +878,9 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
         let op_headers = build_sanitized_codex_op_headers(
             headers,
             attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            codex_workspace_privacy_enabled(dp),
             &vm_id,
+            CodexKeyScope::from_routing(&dp.fleet_store.routing().raw, api_key.id.as_str()),
         );
         let acct_ref = codex_account_ref(&vm).to_owned();
         let billing_acct = codex_billing_account_id(&vm);
@@ -807,6 +925,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             env_gen,
             Some(request_id.as_str()),
             Some(outbound_body),
+            file.as_ref(),
             &op_headers,
             fb_timeout.min(hop_rem),
             idle_timeout.min(hop_rem),
@@ -935,6 +1054,12 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
                 );
                 last_err_resp = Some(err_resp);
             }
+            Err(e) if e.is_blocked() => {
+                if let Some(guard) = active_lease.take() {
+                    let _ = guard.release_aborted(Some("file_unavailable".into()));
+                }
+                return Err(blocked_response(e));
+            }
             Err(e) => {
                 let is_to = e.is_timeout();
                 let st = if is_to { 504 } else { 502 };
@@ -996,17 +1121,12 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
 pub async fn handle_alpha_search(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
-    req: Request,
+    mut req: Request,
     inflight: InflightGuard,
 ) -> Response {
-    let req_id = crate::proxy::resolve_request_id(req.headers());
-    let resp = handle_alpha_search_inner(state, dp, req_id.clone(), req, inflight).await;
-    crate::proxy::stamp_dataplane_response(
-        resp,
-        Some(WireProtocol::OpenAiResponses),
-        req_id.as_str(),
-    )
-    .await
+    let ingress = crate::proxy::IngressIdentity::new(req.headers_mut());
+    let resp = handle_alpha_search_inner(state, dp, ingress.id.clone(), req, inflight).await;
+    ingress.finish(resp, WireProtocol::OpenAiResponses).await
 }
 
 async fn handle_alpha_search_inner(
@@ -1017,7 +1137,9 @@ async fn handle_alpha_search_inner(
     inflight: InflightGuard,
 ) -> Response {
     let started_at = Instant::now();
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
@@ -1043,6 +1165,7 @@ async fn handle_alpha_search_inner(
         true,
         action_deadline,
         format!("Codex search pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -1158,7 +1281,7 @@ async fn handle_alpha_search_inner(
         );
     }
 
-    let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
+    let mut risk = match ActionRisk::admit(
         dp,
         &api_key,
         &parts.headers,
@@ -1166,12 +1289,10 @@ async fn handle_alpha_search_inner(
         "openai.search",
         &model,
         "__virtual_codex__",
+        ModelFamily::Openai,
         &body,
-        action_deadline,
-    )
-    .await
-    {
-        Ok(v) => v,
+    ) {
+        Ok(risk) => risk,
         Err(resp) => return resp,
     };
 
@@ -1181,12 +1302,45 @@ async fn handle_alpha_search_inner(
             obj.remove(*field);
         }
     }
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.body(&mut outbound);
+        // The search `id` is the conversation it belongs to.
+        if let Some(Value::String(id)) = outbound.get_mut("id")
+            && !id.trim().is_empty()
+        {
+            *id = scope.id(id);
+        }
+    }
     let (redaction_enabled, id_map) =
         match prepare_redacted_action_body(&routing.raw, &mut outbound) {
             Ok(v) => v,
             Err(resp) => return resp,
         };
 
+    let dp = &match dp
+        .for_billable_dispatch(
+            &api_key,
+            &req_id,
+            WireProtocol::OpenAiResponses,
+            action_deadline,
+        )
+        .await
+    {
+        Ok(scoped) => scoped,
+        Err(resp) => {
+            if let Some(reservation) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    &api_key.id,
+                    reservation,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
@@ -1198,10 +1352,10 @@ async fn handle_alpha_search_inner(
                 protocol: "openai.search",
                 model: &model,
                 outbound_body: &outbound,
-                jev_downgrade_pool_id,
                 exclude_nodes: Vec::new(),
                 action_deadline,
             },
+            &mut risk,
         )
         .await
         {
@@ -1260,6 +1414,8 @@ async fn handle_alpha_search_inner(
             duration_ms: started_at.elapsed().as_millis() as i64,
             usage_json: None,
             is_images: false,
+            codex_images: None,
+            media: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
             response_val: Some(&payload),

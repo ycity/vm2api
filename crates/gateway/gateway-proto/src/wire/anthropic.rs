@@ -46,7 +46,9 @@ use crate::inbound::{
     verify_official_claude_code_detailed,
 };
 use crate::spec::current_spec;
-use crate::wire::{InboundParser, RenderedClientResponse, WireError};
+use crate::wire::{
+    InboundParser, RenderedClientResponse, WireError, parse_inline_document_resource,
+};
 use bytes::Bytes;
 use compact_str::CompactString;
 use facts::{
@@ -101,6 +103,8 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
     Some(hex_encode_lower(&digest)[..32].to_owned())
 }
 
+pub const FOREIGN_ANTHROPIC_SIG_OWNER: &str = "__foreign__";
+
 /// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
 /// issuing `account_id` without mutating wire signature bytes (#69 #2).
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
@@ -127,6 +131,16 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
             }
             guard.order.push_back(key);
         }
+    }
+}
+
+/// Marks an unowned inbound Anthropic `thinking.signature` as foreign after an upstream
+/// `400 Invalid signature in thinking` rejection so follow-up turns in `compat` mode
+/// proactively replace it without repeating the 400 roundtrip, while never overwriting
+/// an already-recorded real account owner.
+pub fn record_foreign_anthropic_signature_if_unknown(raw_sig_or_data: &str) {
+    if lookup_anthropic_signature_owner(raw_sig_or_data).is_none() {
+        record_anthropic_signature_owner(raw_sig_or_data, FOREIGN_ANTHROPIC_SIG_OWNER);
     }
 }
 
@@ -264,9 +278,23 @@ pub fn advisor_encrypted_content_allowed_on_account(
 }
 
 static CODEX_UA_VER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?/([0-9A-Za-z._-]+)").unwrap());
-static AGY_UA_VER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:antigravity|agy-cli)/([0-9A-Za-z._-]+)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\bcodex_(?:cli(?:_rs)?|exec)/([0-9A-Za-z._-]+)").unwrap());
+static AGY_UA_VER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:antigravity(?:/cli|[-_]cli)?|agy(?:[-_]cli)?)/([0-9][0-9A-Za-z._-]*)")
+        .unwrap()
+});
+static AGY_CLI_IDENTITY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?is)<identity\b[^>]*>\s*You\s+are\s+Antigravity\b",
+        r"|\bYou\s+are\s+Antigravity\b[^\r\n]{0,200}?\b(?:Google\s+Deep[Mm]ind|agentic\s+AI)\b",
+        r"|<user_information\b[^>]*>[\s\S]{0,2000}?\.gemini[/\\]antigravity-cli\b",
+        r"|\bantigravity-cli[/\\]builtin[/\\]skills\b"
+    ))
+    .unwrap()
+});
+static AGY_CLI_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s(])(?:antigravity(?:/cli|[-_]?cli)?|agy(?:[-_]cli|/\d))").unwrap()
+});
 static LEADING_CAVEAT_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)^\s*<local-command-caveat>.*?</local-command-caveat>").unwrap()
 });
@@ -356,11 +384,34 @@ impl BoundedPreviewBuffers {
     }
 }
 
-/// Detects Antigravity CLI `<identity>\nYou are Antigravity...` prompt blocks.
+/// Detects Antigravity CLI official system prompt signatures (`<identity>You are Antigravity...`,
+/// `You are Antigravity ... Google Deepmind/agentic AI`, or `.gemini/antigravity-cli` markers).
 pub(crate) fn is_agy_cli_identity_text(text: &str) -> bool {
-    let t = text.trim_start();
-    t.starts_with("<identity>") && t.contains("You are Antigravity")
+    let has_kw = text.contains("Antigravity")
+        || text.contains("antigravity")
+        || text.contains("ANTIGRAVITY");
+    has_kw && AGY_CLI_IDENTITY_RE.is_match(text)
 }
+
+const AGY_CLI_HEADER_TAGS: &[&str] = &[
+    "identity",
+    "terminal_sandbox",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "subagents",
+    "cli_overrides",
+    "work_efficiently",
+    "skills",
+    "featured_plugins",
+    "user_information",
+    "user_rules",
+    "mcp_servers",
+    "workflows",
+];
 
 /// True only when a user-turn text block is a pure Antigravity system header block (no embedded
 /// `<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`, or trailing user prose).
@@ -381,11 +432,15 @@ pub(crate) fn is_pure_agy_cli_header_block(text: &str) -> bool {
     let mut rest = text.trim();
     loop {
         let mut stripped_any = false;
-        for tag in ["identity", "user_information", "skills"] {
-            let open_prefix = format!("<{tag}>");
-            let close_tag = format!("</{tag}>");
-            let rest_lower = rest.to_ascii_lowercase();
+        let rest_lower = rest.to_ascii_lowercase();
+        for tag in AGY_CLI_HEADER_TAGS {
+            let open_prefix = format!("<{tag}");
             if rest_lower.starts_with(&open_prefix) {
+                let after = rest_lower.as_bytes().get(open_prefix.len()).copied();
+                if !matches!(after, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    continue;
+                }
+                let close_tag = format!("</{tag}>");
                 if let Some(close_idx) = rest_lower.find(&close_tag) {
                     rest = rest[close_idx + close_tag.len()..].trim_start();
                     stripped_any = true;
@@ -568,14 +623,20 @@ pub(crate) fn detect_non_cc_client_origin(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
+    let client_name = headers
+        .get("x-client-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
     let ua_lower = ua.to_ascii_lowercase();
 
     if is_agy_cli_identity_text(system_preview)
-        || ua_lower.contains("antigravity")
-        || ua_lower.contains("agy-cli")
+        || AGY_CLI_HEADER_RE.is_match(ua)
+        || AGY_CLI_HEADER_RE.is_match(client_name)
     {
         let version = AGY_UA_VER_RE
             .captures(ua)
+            .or_else(|| AGY_UA_VER_RE.captures(client_name))
             .and_then(|c| c.get(1))
             .map(|m| CompactString::from(m.as_str()));
         return ClientOrigin::AgyCli { version };
@@ -669,6 +730,16 @@ impl AnthropicWireParser {
         headers: &HeaderMap,
         count_tokens: bool,
     ) -> Result<RoutingFacts, WireError> {
+        self.extract_facts_and_cch(raw, headers, count_tokens)
+            .map(|(facts, _)| facts)
+    }
+
+    pub(crate) fn extract_facts_and_cch(
+        &self,
+        raw: &[u8],
+        headers: &HeaderMap,
+        count_tokens: bool,
+    ) -> Result<(RoutingFacts, Option<bool>), WireError> {
         let is_count = count_tokens || is_count_tokens_header(headers);
         extract_anthropic_facts_streaming(raw, headers, is_count)
     }
@@ -720,6 +791,16 @@ fn parse_anthropic_full(
     count_tokens: bool,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
+    parse_anthropic_dom(&body, raw, headers, count_tokens)
+}
+
+pub(crate) fn parse_anthropic_dom(
+    body: &Value,
+    raw: &[u8],
+    headers: &HeaderMap,
+    count_tokens: bool,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let count_tokens = count_tokens || is_count_tokens_header(headers);
     let raw_obj = body
         .as_object()
         .ok_or_else(|| WireError::InvalidRequest("Anthropic body must be a JSON object".into()))?;
@@ -741,7 +822,7 @@ fn parse_anthropic_full(
 
     let detailed = verify_official_claude_code_detailed(
         headers,
-        &body,
+        body,
         OfficialCcVerifyOptions {
             raw_body_bytes: Some(raw),
             routing: None,
@@ -934,7 +1015,7 @@ fn parse_anthropic_full(
             .extra_fields
             .insert("inbound_cc_is_subagent".to_owned(), Value::Bool(true));
     }
-    if let Some(kind) = classify_anthropic_builtin_task_kind(&body, detailed.official) {
+    if let Some(kind) = classify_anthropic_builtin_task_kind(body, detailed.official) {
         req.passthrough.extra_fields.insert(
             "inbound_builtin_task_kind".to_owned(),
             Value::String(kind.to_owned()),
@@ -1941,7 +2022,7 @@ fn parse_anthropic_messages(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let (output_text, attachments) =
-                extract_anthropic_tool_result_content(mobj.get("content"));
+                extract_anthropic_tool_result_content(mobj.get("content"))?;
             let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
             req.items.push(FlatItem {
                 turn_index: 0,
@@ -2379,13 +2460,15 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
-fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Vec<FlatMedia>) {
+fn extract_anthropic_tool_result_content(
+    content: Option<&Value>,
+) -> Result<(String, Vec<FlatMedia>), WireError> {
     let Some(val) = content else {
-        return (String::new(), Vec::new());
+        return Ok((String::new(), Vec::new()));
     };
     match val {
-        Value::Null => (String::new(), Vec::new()),
-        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Null => Ok((String::new(), Vec::new())),
+        Value::String(s) => Ok((s.clone(), Vec::new())),
         Value::Array(arr) => {
             let mut texts = Vec::new();
             let mut attachments = Vec::new();
@@ -2416,11 +2499,15 @@ fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Ve
                     if let Some(media) = parse_anthropic_media_block(kind, obj) {
                         attachments.push(media);
                     }
+                } else if matches!(btype, "resource" | "resource_link") {
+                    if let Some(media) = parse_inline_document_resource(obj)? {
+                        attachments.push(media);
+                    }
                 }
             }
-            (texts.join("\n"), attachments)
+            Ok((texts.join("\n"), attachments))
         }
-        other => (other.to_string(), Vec::new()),
+        other => Ok((other.to_string(), Vec::new())),
     }
 }
 
@@ -2727,6 +2814,20 @@ fn parse_anthropic_content_block(
                 });
             }
         }
+        "resource" | "resource_link" => {
+            if let Some(media) = parse_inline_document_resource(bobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl,
+                    cache_scope,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+        }
         "tool_use" => {
             let call_id = bobj
                 .get("id")
@@ -2817,6 +2918,11 @@ fn parse_anthropic_content_block(
                                 if let Some(m) =
                                     parse_anthropic_media_block(MediaKind::Document, pobj)
                                 {
+                                    attachments.push(m);
+                                }
+                            }
+                            "resource" | "resource_link" => {
+                                if let Some(m) = parse_inline_document_resource(pobj)? {
                                     attachments.push(m);
                                 }
                             }

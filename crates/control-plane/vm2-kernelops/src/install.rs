@@ -7,7 +7,7 @@
 //! Every target runs as one job on the slot's serial queue (vm2-slot `SlotExecutor`, Node's
 //! `withVmLock`). Record writes go through `SlotLifecycle::patch_record` (vm.json + PG
 //! write-through); the journal `kernel_operation` uses vm2-slot's [`kernel_op`] functions (the same
-//! journal `resume_pending_kernel_installs` reads). The execution layer (stop, start, layout,
+//! journal `resume_decision` reads). The execution layer (stop, start, layout,
 //! seed, kernel config, health, rollback, catalogue, license, subscription) is [`InstallOps`].
 //!
 //! Hard rules kept here:
@@ -24,7 +24,7 @@
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -358,19 +358,29 @@ struct Active {
     token: u64,
 }
 
-/// One kernel-cache reservation (`reserveKernelInstallCache`): released at most once, and only
-/// while it is still the cache's current reservation.
+/// One kernel-cache reservation (`reserveKernelInstallCache`): multiple concurrent installs of
+/// the same kernel share the cache while blocking `pull` from overwriting it until every holder
+/// has released.
 pub struct CacheReservation {
-    caches: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    caches: Arc<Mutex<HashMap<PathBuf, HashSet<u64>>>>,
     key: PathBuf,
     token: u64,
 }
 
 impl CacheReservation {
     pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for CacheReservation {
+    fn drop(&mut self) {
         let mut m = self.caches.lock();
-        if m.get(&self.key) == Some(&self.token) {
-            m.remove(&self.key);
+        if let Some(holders) = m.get_mut(&self.key) {
+            holders.remove(&self.token);
+            if holders.is_empty() {
+                m.remove(&self.key);
+            }
         }
     }
 }
@@ -380,7 +390,7 @@ impl CacheReservation {
 #[derive(Default)]
 pub struct InstallRegistry {
     active: Mutex<HashMap<String, Arc<Active>>>,
-    caches: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    caches: Arc<Mutex<HashMap<PathBuf, HashSet<u64>>>>,
     safety: Mutex<HashMap<String, String>>,
     next: std::sync::atomic::AtomicU64,
 }
@@ -394,24 +404,22 @@ impl InstallRegistry {
         self.next.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// `reserveKernelInstallCache(projectRoot, kernel)` → `None` when another install holds it.
-    pub fn reserve_cache(
-        &self,
-        project_root: &std::path::Path,
-        kernel: &str,
-    ) -> Option<CacheReservation> {
+    /// `reserveKernelInstallCache(projectRoot, kernel)`: registers a shared install holder on
+    /// this kernel's cache directory so concurrent slot installs can read the cached package
+    /// in parallel while `cache_installing` blocks `pull` until the last holder releases.
+    pub fn reserve_cache(&self, project_root: &std::path::Path, kernel: &str) -> CacheReservation {
         let key = cache_base(project_root, kernel);
-        let mut m = self.caches.lock();
-        if m.contains_key(&key) {
-            return None;
-        }
         let token = self.token();
-        m.insert(key.clone(), token);
-        Some(CacheReservation {
+        self.caches
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .insert(token);
+        CacheReservation {
             caches: self.caches.clone(),
             key,
             token,
-        })
+        }
     }
 
     /// `ensureKernelCacheNotInstalling(base)` (the pull checks it).
@@ -491,17 +499,6 @@ impl InstallRegistry {
         // Map insertion order.
         v.sort_by_key(|(t, _)| *t);
         v.into_iter().map(|(_, x)| x).collect()
-    }
-
-    /// `hasKernelInstallSafetyHold(projectRoot, id, watchdog)`.
-    pub fn has_safety_hold(&self, id: &str) -> bool {
-        self.safety.lock().contains_key(id)
-    }
-
-    /// `releaseKernelInstallSafetyHold` (the explicit start after an unsafe stop): drops the
-    /// safety owner and returns it so the caller releases the watchdog hold.
-    pub fn take_safety_hold(&self, id: &str) -> Option<String> {
-        self.safety.lock().remove(id)
     }
 }
 
@@ -965,9 +962,18 @@ impl Installer {
             ));
         }
         let op = vm.get("kernel_operation").cloned().unwrap_or(Value::Null);
-        if s(&vm, "status") != Some("running")
-            && !(resume_id.is_some() && op.get("was_running") == Some(&Value::Bool(true)))
-        {
+        let status = s(&vm, "status");
+        let update_existing = is_true(&target, "update_existing");
+        // A running slot may already have been stopped by the interrupted install.
+        let keep_stopped = update_existing
+            && if resume_id.is_some() {
+                is_true(&op, "keep_stopped")
+            } else {
+                status == Some("stopped")
+            };
+        let resume_running = resume_id.is_some() && is_true(&op, "was_running");
+        let update_stopped = status == Some("stopped") && keep_stopped;
+        if status != Some("running") && !resume_running && !update_stopped {
             return Ok(
                 json!({ "id": id, "kernel": target.get("kernel"), "ok": true, "skipped": true, "code": "slot_stopped_preserved", "stopped": true }),
             );
@@ -981,19 +987,18 @@ impl Installer {
             }
             run.operation_id = Some(rid.to_string());
             run.operation_persisted = true;
-            run.stopped = s(&vm, "status") == Some("stopped");
+            run.stopped = status == Some("stopped");
             run.stopped_persisted = run.stopped;
         }
         if let Some((code, error)) = placement_failure(ops.as_ref(), &vm, &kernel) {
             return Ok(failure(&target, code, error, false));
         }
-        let update_existing = is_true(&target, "update_existing");
         let has_tag = truthy(target.get("expected_tag")) || truthy(target.get("payload_tag"));
         if update_existing
             && (kernel != "crag"
                 || !has_tag
                 || ops.dataplane(&vm).as_deref() != Some("crag")
-                || !matches!(s(&vm, "status"), Some("running" | "stopped")))
+                || !matches!(status, Some("running" | "stopped")))
         {
             return Ok(failure(
                 &target,
@@ -1002,27 +1007,9 @@ impl Installer {
                 false,
             ));
         }
-        let keep_stopped = update_existing
-            && if resume_id.is_some() {
-                op.get("keep_stopped") == Some(&Value::Bool(true))
-            } else {
-                s(&vm, "status") == Some("stopped")
-            };
         if has_tag {
-            match self.registry.reserve_cache(&self.project_root, &kernel) {
-                None => {
-                    run.interrupted = resume_id.is_some();
-                    return Ok(failure(
-                        &target,
-                        "kernel_pull_busy",
-                        "正在重装同类内核，请稍后重试或强制取消进行中的安装",
-                        false,
-                    ));
-                }
-                Some(r) => {
-                    *active.release_cache.lock() = Some(r);
-                }
-            }
+            let r = self.registry.reserve_cache(&self.project_root, &kernel);
+            *active.release_cache.lock() = Some(r);
         }
         let desired = desired_vm(&vm, &kernel);
         let desired_for_admission = desired.clone();
@@ -1830,7 +1817,7 @@ fn check_pin(target: &Value, entry: &Value, stopped: bool) -> Option<Value> {
 }
 
 /// The journal written before the switch (kernel-install.mjs:587-605): vm2-slot's
-/// `begin_journal` (the same journal `resume_pending_kernel_installs` reads), after Node's
+/// `begin_journal` (the same journal `resume_decision` reads), after Node's
 /// `migrateScheduleRecord`.
 fn begin_journal_node(
     record: &mut JsObject,
@@ -1841,4 +1828,35 @@ fn begin_journal_node(
 ) {
     migrate_schedule_record(record);
     vm2_slot::lifecycle::kernel_op::begin_journal(record, operation_id, target, resume, now_ms);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn reserve_cache_allows_concurrent_holders_and_blocks_pull_until_all_release() {
+        let reg = InstallRegistry::new();
+        let root = Path::new("/tmp/vm2api-cache-test");
+
+        assert!(!reg.cache_installing(root, "cli-node"));
+        let first = reg.reserve_cache(root, "cli-node");
+        let second = reg.reserve_cache(root, "cli-node");
+        let other = reg.reserve_cache(root, "crag");
+
+        assert!(reg.cache_installing(root, "cli-node"));
+        assert!(reg.cache_installing(root, "crag"));
+
+        first.release();
+        assert!(reg.cache_installing(root, "cli-node"));
+
+        second.release();
+        assert!(!reg.cache_installing(root, "cli-node"));
+        assert!(reg.cache_installing(root, "crag"));
+
+        // Dropping without explicit release() also clears the holder.
+        drop(other);
+        assert!(!reg.cache_installing(root, "crag"));
+    }
 }

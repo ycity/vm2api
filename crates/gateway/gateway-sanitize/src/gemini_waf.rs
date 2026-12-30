@@ -28,11 +28,11 @@
 use crate::{PlatformPreSanitizer, SanitizeError};
 #[cfg(test)]
 use compact_str::CompactString;
-use gateway_ir::{AttemptDraft, DirectivePos, SlotContext, TargetChannel};
+use gateway_ir::{AttemptDraft, SlotContext, TargetChannel};
 #[cfg(test)]
 use gateway_ir::{
-    DirectiveOrigin, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource,
-    OfficialHarnessKind, SystemDirective, ToolChoice,
+    DirectiveOrigin, DirectivePos, FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind,
+    MediaSource, OfficialHarnessKind, SystemDirective, ToolChoice,
 };
 use serde_json::Value;
 
@@ -60,12 +60,53 @@ pub use placement::validate_re2_safe_pattern;
 pub use post::register_gemini_wire_tool_names;
 
 #[cfg(test)]
-use placement::{
-    compute_pool_operator_directive_mask, is_attached_system_prompt_envelope,
-    resolve_effective_placement,
-};
+use placement::{is_attached_system_prompt_envelope, resolve_effective_placement};
 #[cfg(test)]
 use waf_v2::{clean_tool_output_billing_leaks, is_technical_cursor_term};
+
+pub(super) fn is_zero_preset_str(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "zero" | "0" | "replace" | "zero-inject" | "zero_inject" | "0-inject" | "0inject"
+    )
+}
+
+/// Resolve effective zero-injection mode with canonical precedence:
+/// `ctx.persona_preset` > explicit `pool_prompt_mode` (`zero*` / `official*`) > `cfg.persona_preset`.
+pub(super) fn resolve_effective_is_zero_preset(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    cfg: &GeminiWafConfig,
+) -> bool {
+    if ctx.channel == TargetChannel::GoogleAiPlan {
+        return false;
+    }
+    if let Some(raw) = ctx
+        .persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_zero_preset_str(raw);
+    }
+    if let Some(pool_mode) = draft
+        .passthrough()
+        .extra_fields
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
+        if is_zero_preset_str(&pool_mode) {
+            return true;
+        }
+        if matches!(pool_mode.as_str(), "official" | "official_full") {
+            return false;
+        }
+    }
+    cfg.persona_preset
+        .as_deref()
+        .is_some_and(is_zero_preset_str)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct GeminiWafPreSanitizer {
@@ -107,6 +148,7 @@ impl GeminiWafPreSanitizer {
         cfg
     }
 
+    #[cfg(test)]
     /// Step A (C5): Strip inbound official host/CLI prompts (Antigravity, Gemini CLI,
     /// and when WAF/strict_pure is active, Claude Code & Codex boilerplate) across
     /// `DirectivePos::Leading`, `DirectivePos::AfterItem`, and user `<system-reminder>` /
@@ -117,9 +159,10 @@ impl GeminiWafPreSanitizer {
     /// or conflates `agy_cli_strip` with `strict_pure` (#2989 / #3006).
     pub fn apply_agy_cli_strip(&self, draft: &mut AttemptDraft) -> bool {
         let cfg = self.resolve_effective_config(draft);
-        agy_strip::apply_agy_cli_strip_with_config(draft, &cfg)
+        agy_strip::apply_agy_cli_strip_with_config(draft, &cfg, TargetChannel::GeminiCrag)
     }
 
+    #[cfg(test)]
     /// Step B (standalone): Apply `system`-scoped and `all`-scoped `replacement-rules` + inbound
     /// system policy & placement (`System` | `UserAttachment` `<system_prompt>` | `Strip`)
     /// + `global_prompt` directly for standalone callers outside [`Self::sanitize`].
@@ -132,46 +175,7 @@ impl GeminiWafPreSanitizer {
         placement::apply_step_b_with_config(draft, ctx, &cfg)
     }
 
-    /// Step B.2 (C5): Standalone entry point for custom `replacement-rules` (kept for direct unit tests).
-    pub fn apply_replacement_rules(
-        &self,
-        draft: &mut AttemptDraft,
-        _ctx: &SlotContext,
-    ) -> Result<(), SanitizeError> {
-        let cfg = self.resolve_effective_config(draft);
-        let compiled = placement::compile_replacement_rules(&cfg.replacement_rules)?;
-        let op_mask = placement::compute_pool_operator_directive_mask(draft);
-        placement::apply_compiled_rules_to_directives(draft, &compiled, &op_mask)?;
-        placement::apply_compiled_rules_to_body_and_tools(draft, &compiled)
-    }
-
-    /// Step C (C5): Strip ANSI escapes & illegal `Cc` control chars, and promote validated
-    /// `>= 8192B` `data:image/*;base64,...` inline URLs in `User` text items to `FlatBlock::Media`.
-    pub fn apply_transport_hygiene_and_data_urls(
-        &self,
-        draft: &mut AttemptDraft,
-        min_b64_len: usize,
-    ) {
-        self.apply_transport_hygiene_and_data_urls_with_mode(
-            draft,
-            min_b64_len,
-            DataUrlMode::Attach,
-        );
-    }
-
-    fn apply_transport_hygiene_and_data_urls_with_mode(
-        &self,
-        draft: &mut AttemptDraft,
-        min_b64_len: usize,
-        data_url_mode: DataUrlMode,
-    ) {
-        transport::apply_transport_hygiene_and_data_urls_with_mode(
-            draft,
-            min_b64_len,
-            data_url_mode,
-        );
-    }
-
+    #[cfg(test)]
     /// Step D (C5): Three-track WAF 429 v2 sanitization over `Leading` + `Anchored` + `Content` + `Tools`.
     pub fn apply_waf_v2_three_tracks(&self, draft: &mut AttemptDraft, ctx: &SlotContext) {
         let cfg = self.resolve_effective_config(draft);
@@ -182,6 +186,7 @@ impl GeminiWafPreSanitizer {
         let _ = waf_v2::apply_waf_v2_internal(draft, ctx, &cfg, false, had_leading, None);
     }
 
+    #[cfg(test)]
     /// Step E (C5): Prune empty non-thinking text blocks, hoist `Thinking` blocks first per
     /// `Assistant` turn, and resolve agy bridge `toolSummary` parameter collisions in `draft.id_map`.
     pub fn apply_post_processing(&self, draft: &mut AttemptDraft) {
@@ -207,41 +212,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
 
         let is_google_ai_plan = ctx.channel == TargetChannel::GoogleAiPlan;
         let mut cfg = self.resolve_effective_config(draft);
-        let pool_is_zero = draft
-            .passthrough()
-            .extra_fields
-            .get("pool_prompt_mode")
-            .and_then(Value::as_str)
-            .is_some_and(|s| {
-                matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "zero"
-                        | "0"
-                        | "replace"
-                        | "zero-inject"
-                        | "zero_inject"
-                        | "0-inject"
-                        | "0inject"
-                )
-            });
-        let explicit_preset = ctx
-            .persona_preset
-            .as_deref()
-            .or(cfg.persona_preset.as_deref());
-        let is_zero_preset = !is_google_ai_plan
-            && match explicit_preset {
-                Some(raw) => matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "zero"
-                        | "0"
-                        | "replace"
-                        | "zero-inject"
-                        | "zero_inject"
-                        | "0-inject"
-                        | "0inject"
-                ),
-                None => pool_is_zero,
-            };
+        let is_zero_preset = resolve_effective_is_zero_preset(draft, ctx, &cfg);
         let user_waf_enabled = cfg.waf_enabled;
         if is_zero_preset {
             // Pure Google zero-injection: ALL system prompts (operator `global_prompt` + caller
@@ -253,9 +224,16 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
             // DataURL folding/attaching.
             cfg.inbound_system_mode = InboundSystemMode::Default;
             cfg.system_placement = SystemPlacementMode::System;
-            cfg.waf_enabled = true;
-            cfg.rewrite_agent_guidelines = true;
+            // The subscription gate rejects disabled WAF before dispatch. For other
+            // zero callers keep only mandatory identity protection, never implicitly
+            // enable optional rewrites or custom rules (including on a reload).
             if !user_waf_enabled {
+                cfg.waf_enabled = true;
+                cfg.rewrite_agent_guidelines = false;
+                cfg.rewrite_codemode = false;
+                cfg.strip_billing_headers = false;
+                cfg.strip_ctf_policy = CtfPolicyStripMode::Off;
+                cfg.waf_custom_rules.clear();
                 cfg.data_url_mode = DataUrlMode::Keep;
             }
             if cfg.prompt_normalization == PromptNormalizationMode::Off {
@@ -290,7 +268,7 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         let existing_gp = placement::detach_existing_global_prompt(draft, ctx, &cfg);
         let had_caller_leading_system =
             placement::has_caller_leading_system_before_policy(draft, &cfg);
-        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg);
+        let is_official_agy = agy_strip::apply_agy_cli_strip_with_config(draft, &cfg, ctx.channel);
         let official_agy_passthrough = ctx.official_passthrough && is_official_agy;
 
         // Step B1 (Policy pre-WAF): apply KeywordReplace + directive replacement-rules ONLY to
@@ -331,9 +309,9 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // Bypassed for verified official `agycli` passthrough traffic (`official_passthrough=true`)
         // so user text & tool descriptions are not mangled by third-party WAF rules while Step A/C/E/F
         // still enforce official tag/envelope stripping and wire hygiene.
-        if official_agy_passthrough {
-            draft.gateway_injected_system_indices.clear();
-        } else {
+        // Passthrough skips brand scrubbing, but Step B1 can still insert global or pool
+        // directives. Keep their provenance for the final payload audit.
+        if !official_agy_passthrough {
             waf_v2::apply_waf_v2_internal(
                 draft,
                 ctx,
@@ -349,6 +327,11 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
         // compact exemption, empty-directive elimination, inner-tag escaping, 190 KB budget
         // fallback, and leading `ToolResult` anchor order.
         placement::apply_step_b2_place(draft, &cfg, is_compact_exempt, &is_operator_leading);
+
+        // VM / host 2-layer home-directory unification before optional ACP slash escaping.
+        if ctx.home_path_unify && ctx.channel == TargetChannel::GeminiCrag {
+            crate::home_path_unify::apply_home_path_unification(draft, ctx);
+        }
 
         // Post-WAF ACP slash escaping (`U+200B` zero-width separator before `/`, default off when
         // `supports_clean_acp_text` / `escape_slash_in_acp == false`, aligned with `postProcessCragContents`).

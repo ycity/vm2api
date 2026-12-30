@@ -40,7 +40,7 @@
 //!   feed, and the restart scheduler seed.
 //! - [`probe`]: real `ProbeLoop` (`HelperCheck`, `ClusterProbeNodes`, `on_cascade`) over `SlotPlane`.
 //! - [`refresh_record`]: whole-record OAuth refresh patching, pool IPv6 flag, dead-slot reap
-//!   config, and `oauth_slot_ref` / `refresh_slot_ref_with`.
+//!   config, and `oauth_slot_ref` / `refresh_slot_ref`.
 //! - [`release`]: `GitHubReleaseSource` (5-min TTL cache + deferred host upgrade) and
 //!   `GatewayCacheMetricsProvider` (dual-Redis L2 metrics for `dbmetrics`).
 //! - [`retention`]: `usage_logs` retention cleanup, `account_lifetime_usage_archive` archiving,
@@ -56,6 +56,7 @@
 
 pub mod boot;
 pub mod catalog;
+pub mod client_releases;
 pub mod console;
 pub mod diagnose;
 pub mod egress;
@@ -66,8 +67,10 @@ pub mod hot;
 pub mod inference;
 pub mod jobs;
 pub mod live_cred_cache;
+pub mod maintain;
 pub mod monitors;
 pub mod notify;
+pub mod owner_change;
 pub mod p10live;
 pub mod p6;
 pub mod p6r;
@@ -80,6 +83,7 @@ pub mod probe;
 pub mod quota_feed;
 pub mod refresh_record;
 pub mod release;
+pub mod remediation;
 pub mod retention;
 pub mod slotexec;
 pub mod slots;

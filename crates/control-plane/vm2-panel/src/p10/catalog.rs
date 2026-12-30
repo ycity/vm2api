@@ -116,6 +116,9 @@ fn policy_payload(c: &dyn ModelCatalog, p: Platform, policy: Value) -> Map<Strin
             let models = c.policy_models(p);
             o.insert("models".into(), models.clone());
             o.insert("effective".into(), models);
+            if let Some(ids) = c.available_models(p) {
+                o.insert("available".into(), json!(ids));
+            }
             o.insert("platform".into(), json!("google"));
         }
         Platform::Anthropic => {
@@ -149,7 +152,10 @@ async fn policy_get(
     let d = deps_or_return!(state);
     let p = platform_of(&query(&meta, "platform").unwrap_or_default());
     let c = need!(d.models, "model_catalog_unavailable");
-    let body = policy_payload(c, p, c.policy(p));
+    let mut body = policy_payload(c, p, c.policy(p));
+    if matches!(p, Platform::Anthropic) && query(&meta, "presets").as_deref() == Some("1") {
+        body.insert("presets".into(), c.claude_presets());
+    }
     json(StatusCode::OK, &ok(Value::Object(body)))
 }
 
@@ -312,13 +318,14 @@ async fn pricing_get(State(state): State<PanelState>) -> Response {
     let d = deps_or_return!(state);
     let pc = need!(d.prices, "price_catalog_unavailable");
     let c = need!(d.models, "model_catalog_unavailable");
-    // policyPrices(): the Claude + Gemini policy catalogue ids (GPT removed, P10-07).
+    // Subscription prices are quoted before the channel and key multipliers.
     let mut policy = Map::new();
     for id in c.policy_catalog_ids() {
         let v = match pc.resolve(&id) {
             Some(hit) => json!({
                 "id": hit.get("id").cloned().unwrap_or(Value::Null),
                 "source": hit.get("source").cloned().unwrap_or(Value::Null),
+                "oauth_multiplier": hit.get("oauth_multiplier"),
                 "effective": hit.get("price").cloned().unwrap_or(Value::Null),
             }),
             None => Value::Null,

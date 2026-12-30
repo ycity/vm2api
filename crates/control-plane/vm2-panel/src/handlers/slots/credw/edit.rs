@@ -189,18 +189,39 @@ pub async fn put_credential(
     let oauth = parse_credential_edit(&body, cx.now());
     let has = |k: &str| oauth.as_ref().is_some_and(|o| truthy(o.get(k)));
     let usable = has("access_token") || has("refresh_token") || has("api_key");
-    let Some(oauth) = oauth.filter(|_| usable) else {
+    let Some(mut oauth) = oauth.filter(|_| usable) else {
         return err(
             400,
             "credential_required",
             "账号 JSON 需要 access_token、refresh_token 或 api_key",
         );
     };
-    let source = oauth
-        .get("source")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| string_or_empty(Some(v)))
+    let explicit_source = ["load_source", "source"]
+        .into_iter()
+        .find_map(|k| {
+            body.get(k).filter(|v| truthy(Some(v))).map(|v| {
+                string_or_empty(Some(v))
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            })
+        })
+        .filter(|s| !s.is_empty());
+    let source = explicit_source
+        .clone()
+        .or_else(|| {
+            oauth
+                .get("source")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| string_or_empty(Some(v)))
+        })
         .unwrap_or_else(|| "sub2api-account-export".into());
+    if explicit_source.is_some() {
+        if let Some(m) = oauth.as_object_mut() {
+            m.insert("source".into(), json!(source));
+        }
+    }
     let committed = commit_imported_oauth(
         &cx,
         &mut existing,
@@ -214,6 +235,8 @@ pub async fn put_credential(
             load_source: source,
             attempt: None,
             from_native_login: false,
+            force_overwrite: truthy(body.get("force_overwrite")),
+            allow_duplicate_refresh: truthy(body.get("allow_duplicate_refresh")),
         },
     )
     .await;
@@ -225,14 +248,18 @@ pub async fn put_credential(
     }
     cx.rt.invalidate_live_credentials();
     let vm = summary(&cx, &existing);
-    ok(Value::Object(committed_answer(
+    let mut answer = committed_answer(
         &cx,
         &existing,
         vm,
         committed.official_cc_bootstrap,
         committed.telemetry_error,
         true,
-    )))
+    );
+    if let Some(w) = committed.dual_write_warning {
+        answer.insert("dual_write_warning".into(), w);
+    }
+    ok(Value::Object(answer))
 }
 
 /// `POST /api/panel/vms/:id/oauth/to-setup-token`.
@@ -319,6 +346,8 @@ pub async fn to_setup_token(
             load_source: "oauth-to-setup-token".into(),
             attempt: None,
             from_native_login: false,
+            force_overwrite: true,
+            allow_duplicate_refresh: false,
         },
     )
     .await;

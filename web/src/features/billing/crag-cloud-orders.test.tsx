@@ -7,7 +7,7 @@ import { ApiError, api } from '@/lib/api'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { CragCloudOrdersResponse } from '@/features/vm/queries'
 import { CragCloudOrdersPanel } from './crag-cloud-orders'
-import { GeminiRedeemDialog } from './gemini-redeem-dialog'
+import GeminiRedeemPanel from './gemini-redeem-panel'
 
 const HOST_ID = 'a1'.repeat(32)
 
@@ -92,6 +92,10 @@ vi.mock('react', async (importOriginal) => {
     },
   }
 })
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  useBlocker: vi.fn(),
+}))
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api: vi.fn(),
@@ -111,7 +115,8 @@ vi.mock('@/components/confirm-dialog', async (importOriginal) => {
     }) => {
       if (props.title === '重建 CRAGGemini 设备标识？')
         mockResponse.rebuildConfirm = props
-      if (props.title === '迁移宿主机 ID') mockResponse.migrateConfirm = props
+      if (props.title === '把旧机器迁移到本机？')
+        mockResponse.migrateConfirm = props
       return null
     },
   }
@@ -235,18 +240,31 @@ describe('CragCloudOrdersPanel', () => {
       />
     )
 
-    expect(html).toContain(HOST_ID)
-    expect(html).toContain('迁移宿主机 ID')
-    expect(html).toContain('已绑定兑换券 1 张有效 / 共 2 张')
+    expect(html).not.toContain('从旧机器迁入')
+    // 本机 ID 和迁入入口在「整机迁移」里，同一个面板换一个视图。
+    const migrate = renderToStaticMarkup(
+      <CragCloudOrdersPanel
+        view='migrate'
+        host={{ ready: true, state: 'active', host_id: HOST_ID }}
+        channels={['alipay', 'wxpay']}
+        busy={false}
+        onRenewOrder={() => {}}
+        onHostChanged={() => {}}
+      />
+    )
+    expect(migrate).toContain(HOST_ID)
+    expect(migrate).toContain('从旧机器迁入…')
+    expect(migrate).toContain('兑换券 1 张有效 / 共 2 张')
+    expect(migrate).not.toContain('原价续费 (')
     expect(html).toContain('ord-buy-001')
     expect(html).toContain('新购')
     expect(html).toContain('原价续费')
-    expect(html).toContain('一键原价续费 (¥29)')
+    expect(html).toContain('原价续费 (¥29)')
     expect(html).toContain('支付宝')
     expect(html).toContain('微信支付')
   })
 
-  it('renders CRAGGemini ledger heading and seat unit when product=craggemini', () => {
+  it('counts CRAG Gemini orders in slots when product=craggemini', () => {
     mockResponse.isError = false
     mockResponse.data = {
       host_id: HOST_ID,
@@ -289,10 +307,10 @@ describe('CragCloudOrdersPanel', () => {
       />
     )
 
-    expect(html).toContain('CRAGGemini 原子订单与宿主机身份')
-    expect(html).toContain('10 授权名额')
+    expect(html).toContain('10 个槽位')
+    expect(html).not.toContain('授权名额')
     expect(html).toContain('ord-gem-001')
-    expect(html).toContain('一键原价续费 (¥99)')
+    expect(html).toContain('原价续费 (¥99)')
   })
 
   it('renders voucher orders with voucher-price renewal, hides renewal for expired orders, and lists extra bonus vouchers', () => {
@@ -377,8 +395,8 @@ describe('CragCloudOrdersPanel', () => {
     expect(html).toContain('兑换券')
     expect(html).toContain('按券价续费 (¥38)')
     expect(html).toContain('已过期（不可续费）')
-    expect(html).not.toContain('一键原价续费 (¥20)')
-    expect(html).toContain('赠席额度')
+    expect(html).not.toContain('原价续费 (¥20)')
+    expect(html).toContain('赠送额度')
     expect(html).toContain('赠送额度不计续费')
   })
 
@@ -453,10 +471,20 @@ describe('CragCloudOrdersPanel', () => {
     expect(html).toContain('一次性使用权')
     expect(html).toContain('赠送槽位不计费；续费仅按扩展槽位原价 ¥60 计算')
     expect(html).toContain('含一次性使用权 ¥100')
-    expect(html).toContain('一键原价续费 (¥60)')
-    expect(html).not.toContain('一键原价续费 (¥100)')
-    expect(html).not.toContain('一键原价续费 (¥140)')
-    expect(html).toContain('border-destructive')
+    expect(html).toContain('原价续费 (¥60)')
+    expect(html).not.toContain('原价续费 (¥100)')
+    expect(html).not.toContain('原价续费 (¥140)')
+    renderToStaticMarkup(
+      <CragCloudOrdersPanel
+        view='migrate'
+        product='craggemini'
+        hostIdOverride={HOST_ID}
+        channels={['alipay']}
+        busy={false}
+        onRenewOrder={() => {}}
+        onHostChanged={() => {}}
+      />
+    )
     expect(mockResponse.migrateConfirm?.destructive).toBe(true)
   })
 })
@@ -502,7 +530,6 @@ describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
   it('blocks concurrent redeem during rebuild-identity and preserves dialog error on failure', async () => {
     mockResponse.harness = true
     mockResponse.values = [
-      true, // open
       'CRAGR1.testtoken123456789012345678901234567890123', // code
       undefined, // successMessage
       {
@@ -519,7 +546,14 @@ describe('Tabs forceMount and GeminiRedeemDialog safety', () => {
     const renderRedeem = () => {
       mockResponse.cursor = 0
       mockResponse.refCursor = 0
-      return renderToStaticMarkup(<GeminiRedeemDialog onRedeemed={() => {}} />)
+      return renderToStaticMarkup(
+        <GeminiRedeemPanel
+          open
+          setOpen={() => {}}
+          returnFocusRef={{ current: null }}
+          onRedeemed={() => {}}
+        />
+      )
     }
 
     renderRedeem()

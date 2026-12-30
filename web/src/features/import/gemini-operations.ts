@@ -1,11 +1,4 @@
 import {
-  createContext,
-  useContext,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-} from 'react'
-import {
   keepPreviousData,
   queryOptions,
   useIsMutating,
@@ -15,7 +8,9 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import { untilNextPoll } from '@/lib/query-poll'
 import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
+import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
 export const GEMINI_ROOT = '/api/panel/gemini'
@@ -28,11 +23,9 @@ const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
   'gemini_host_socket_missing',
 ])
 
-/** 常规推理态不再降到 1.5s；仅短时交互授权态保持 1.5s，>50 账号时退避到 10s（实时在途由 SSE 推送）。 */
+/** 仅交互授权期间加快轮询。实时在途由 SSE 推送。 */
 export const GEMINI_AUTH_POLL_MS = 1500
 export const GEMINI_NORMAL_POLL_MS = 5000
-export const GEMINI_LARGE_POOL_POLL_MS = 10_000
-export const GEMINI_LARGE_POOL_THRESHOLD = 50
 
 export function geminiInventoryRefetchInterval(
   status: string,
@@ -52,9 +45,7 @@ export function geminiInventoryRefetchInterval(
   ) {
     return GEMINI_AUTH_POLL_MS
   }
-  return inventory.environments.length > GEMINI_LARGE_POOL_THRESHOLD
-    ? GEMINI_LARGE_POOL_POLL_MS
-    : GEMINI_NORMAL_POLL_MS
+  return GEMINI_NORMAL_POLL_MS
 }
 
 export function geminiInventoryOptions() {
@@ -64,8 +55,10 @@ export function geminiInventoryOptions() {
     placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     retry: false,
-    refetchInterval: (query) =>
-      geminiInventoryRefetchInterval(query.state.status, query.state.data),
+    refetchInterval: ({ state }) => {
+      const interval = geminiInventoryRefetchInterval(state.status, state.data)
+      return interval && untilNextPoll(state, interval)
+    },
   })
 }
 
@@ -97,8 +90,11 @@ export const geminiProxyOptions = queryOptions({
   queryFn: ({ signal }) =>
     api<{
       proxies: GeminiProxy[]
-      /** `bind_limit_gemini` is present when the server caps Gemini environments per row. */
-      config?: { bind_limit_gemini?: number | null }
+      /** `bind_limit` is present when the server caps Gemini environments per row. */
+      config?: {
+        bind_limit?: number | null
+        degraded_pool_ids?: string[]
+      }
     }>('/api/panel/proxies', { signal }),
 })
 
@@ -113,7 +109,7 @@ export function isGeminiProxy(
     .toLowerCase()
   const targetOwner = options?.ownerUserId?.trim() || null
   const proxyOwner = proxy.owner_user_id?.trim() || null
-  // Mirror `src/lib/gemini/routes.mjs` (`proxyFor`):
+  // Mirror `vm2-gemini-admin/src/envview.rs` (`proxy_for`):
   // - Platform Gemini environments (`targetOwner == null`) may only use platform proxies.
   // - Tenant-owned Gemini environments may use platform proxies OR their own tenant proxies.
   const ownerAllowed = targetOwner
@@ -174,7 +170,7 @@ export function geminiProxyOptionLabel(proxy: GeminiProxy): string {
 }
 
 /**
- * Gemini seats per proxy row. The cap is the pool's `bind_limit_gemini`; the use
+ * Gemini seats per proxy row. The cap is the pool's `bind_limit`; the use
  * is counted from the Gemini inventory itself (nothing is stored on the row).
  */
 export type GeminiSeats = {
@@ -189,7 +185,12 @@ export type GeminiSeats = {
 export function geminiSeats(
   limit: number | null | undefined,
   environments:
-    | readonly { id: string; name?: string | null; proxy_id?: string | null }[]
+    | readonly {
+        id: string
+        name?: string | null
+        proxy_id?: string | null
+        auth_state?: string
+      }[]
     | null
     | undefined
 ): GeminiSeats | null {
@@ -200,6 +201,7 @@ export function geminiSeats(
   const use = new Map<string, string[]>()
   const names = new Map<string, string>()
   for (const env of environments) {
+    if (env.auth_state === 'disabled') continue
     if (env.name) names.set(env.id, env.name)
     const proxyId = env.proxy_id?.trim()
     if (!proxyId) continue
@@ -239,81 +241,46 @@ export function geminiSeatsFullText(limit: number) {
   return `每条代理的 Gemini 环境名额都已占用（每条 ${limit} 个）。`
 }
 
+/**
+ * Batch import: the row for each of `count` new accounts. The chosen row first,
+ * then the other rows with free Gemini seats in list order, one entry per free
+ * seat; `null` means no seat is left. Unknown seats put every account on the
+ * chosen row, as before.
+ */
+export function geminiBatchProxyIds(
+  chosenId: string,
+  rows: readonly { id: string }[],
+  count: number,
+  seats: GeminiSeats | null | undefined,
+  /** Rows kept for degraded accounts: used only when chosen by hand. */
+  dedicatedIds: readonly string[] = []
+): (string | null)[] {
+  if (!seats) return Array.from({ length: count }, () => chosenId || null)
+  const chosen = rows.find((proxy) => proxy.id === chosenId)
+  const others = rows.filter(
+    (proxy) => proxy.id !== chosenId && !dedicatedIds.includes(proxy.id)
+  )
+  const ordered = chosen ? [chosen, ...others] : others
+  const out: (string | null)[] = []
+  for (const proxy of ordered) {
+    const free = geminiSeatsOf(proxy.id, seats).free
+    for (let taken = 0; taken < free && out.length < count; taken += 1) {
+      out.push(proxy.id)
+    }
+  }
+  while (out.length < count) out.push(null)
+  return out
+}
+
 export function useGeminiBusy() {
   return useIsMutating(mutationFilter) > 0
 }
 
-export type GeminiWriteResult =
-  'success' | 'error' | 'cancelled' | 'unknown' | 'changed'
-export type BeginGeminiWrite = (
-  action: string
-) => (result: GeminiWriteResult, detached?: boolean) => void
-
-export const GeminiWriteContext = createContext<BeginGeminiWrite | undefined>(
-  undefined
-)
-
-/** 绑定到发起请求的面板实例。库存恢复后新挂载的同 ID 面板无法接收旧实例的结果。 */
-export function useGeminiWrite() {
-  const begin = useContext(GeminiWriteContext)
-  const mounted = useRef(false)
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
-  return useMemo<BeginGeminiWrite | undefined>(() => {
-    if (!begin) return
-    return (action) => {
-      const finish = begin(action)
-      return (result, detached) => finish(result, detached || !mounted.current)
-    }
-  }, [begin])
-}
-
-type WriteOptions<T, V> = Omit<
-  UseMutationOptions<T, Error, V, ReturnType<BeginGeminiWrite> | undefined>,
-  'onMutate'
-> & {
-  write?: string | ((variables: V) => string | undefined)
-}
-
-// 使用 mutation 自身的生命周期，组件卸载后逐次 mutate 的回调不会再执行。
-export function trackedGeminiMutationOptions<T, V>(
-  begin: BeginGeminiWrite | undefined,
-  { write, ...options }: WriteOptions<T, V>
-): UseMutationOptions<T, Error, V, ReturnType<BeginGeminiWrite> | undefined> {
-  if (!begin || !write) return options
-  return {
-    ...options,
-    onMutate: (variables) => {
-      const action = typeof write === 'function' ? write(variables) : write
-      return action ? begin(action) : undefined
-    },
-    onSettled: async (data, error, variables, finish, context) => {
-      try {
-        await options.onSettled?.(data, error, variables, finish, context)
-      } finally {
-        const failed =
-          error ||
-          (data &&
-            typeof data === 'object' &&
-            'ok' in data &&
-            data.ok === false)
-        finish?.(failed ? 'error' : 'success')
-      }
-    },
-  }
-}
-
-export function useTrackedGeminiMutation<T, V>(options: WriteOptions<T, V>) {
-  return useMutation(trackedGeminiMutationOptions(useGeminiWrite(), options))
-}
-
-export function useGeminiMutation<T, V>(options: WriteOptions<T, V>) {
+export function useGeminiMutation<T, V>(
+  options: UseMutationOptions<T, Error, V>
+) {
   const client = useQueryClient()
-  const mutation = useTrackedGeminiMutation({
+  const mutation = useMutation({
     ...options,
     ...mutationFilter,
     networkMode: 'always',
@@ -321,15 +288,25 @@ export function useGeminiMutation<T, V>(options: WriteOptions<T, V>) {
   })
   return {
     ...mutation,
-    mutate: (
-      variables: V,
-      callbacks?: Parameters<typeof mutation.mutate>[1]
-    ) => {
+    mutate: (variables: V) => {
       // The mutation cache marks pending synchronously, including before a UI rerender.
-      if (!client.isMutating(mutationFilter))
-        mutation.mutate(variables, callbacks)
+      if (!client.isMutating(mutationFilter)) mutation.mutate(variables)
     },
   }
+}
+
+/** 没走 useMutation 的写请求也登记到缓存，弹窗关闭和离开拦截才看得到它。 */
+export function trackVmWrite<T>(client: QueryClient, run: () => Promise<T>) {
+  const started = run()
+  return client
+    .getMutationCache()
+    .build<T, Error, void, unknown>(client, {
+      mutationFn: () => started,
+      meta: { vmWrite: true },
+      networkMode: 'always',
+      retry: false,
+    })
+    .execute()
 }
 
 export async function syncGeminiEnvironment(
@@ -349,8 +326,6 @@ export async function syncGeminiEnvironment(
   )
   await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
 }
-
-export type GeminiTelemetryOverride = boolean | null
 
 export type GeminiEnvironmentMutationResponse =
   | GeminiEnvironment
@@ -387,25 +362,6 @@ export function unwrapGeminiEnvironment(
     return payload as GeminiEnvironment
   }
   return null
-}
-
-export function patchGeminiEnvironmentTelemetry(
-  id: string,
-  telemetry_enabled: GeminiTelemetryOverride
-) {
-  return api<GeminiEnvironmentMutationResponse>(geminiResource(id), {
-    method: 'PATCH',
-    body: JSON.stringify({ telemetry_enabled }),
-  })
-}
-
-export function resetGeminiEnvironmentFingerprint(id: string) {
-  return api<GeminiEnvironmentMutationResponse>(
-    `${geminiResource(id)}/fingerprint/reset`,
-    {
-      method: 'POST',
-    }
-  )
 }
 
 export function probeGeminiEnvironmentUsage(id: string) {
@@ -483,6 +439,19 @@ export function fetchGeminiPackage(id: string) {
   return api<Record<string, unknown>>(`${geminiResource(id)}/package`, {
     method: 'GET',
     cache: 'no-store',
+  })
+}
+
+export function reauthorizeGeminiWithRt(
+  id: string,
+  oauthAccount: GeminiOAuthImportPayload
+) {
+  return api<GeminiEnvironment>(`${geminiResource(id)}/authorization`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      mode: 'refresh_token',
+      oauth_account: oauthAccount,
+    }),
   })
 }
 
@@ -608,7 +577,7 @@ export async function importGeminiProxyText({
     if (!pool.some((p) => p.id === resolved.id)) {
       client.setQueryData<{
         proxies?: GeminiProxy[]
-        config?: { bind_limit_gemini?: number | null }
+        config?: { bind_limit?: number | null }
       }>(geminiProxyOptions.queryKey, (current) =>
         current
           ? { ...current, proxies: [...(current.proxies ?? []), resolved] }
@@ -737,7 +706,8 @@ export async function ensureGeminiOAuthImport({
 
 export const PAYLOAD_ISSUES = {
   gemini_public_key_missing: '缺少 Gemini 发行公钥。',
-  gemini_payload_source_missing: '缺少 Antigravity 签名载荷安装源。',
+  gemini_payload_source_missing:
+    '尚未安装 CRAGGemini 内核，订阅后请到「设置 › Google › 宿主」下载安装。',
   gemini_agy_missing: '缺少 Antigravity CLI（agy）。',
   gemini_payload_incomplete: 'Antigravity 签名载荷不完整或不可执行。',
   gemini_payload_invalid: 'Gemini 载荷校验失败，请检查宿主服务日志。',

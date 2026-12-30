@@ -13,7 +13,7 @@
 //!   `resolve_runner_image` with the old container's inspect data);
 //! * only an Engine 404 that names the container counts as "no container" (a daemon error stops
 //!   the start instead of creating a second container);
-//! * a missing slot image is refused, never pulled (I1b-03).
+//! * only local Docker catalog tags can be pulled, then checked again before replacement.
 
 use crate::cp_wire::host::HostPlane;
 use serde_json::{Value, json};
@@ -199,18 +199,9 @@ impl BootHost for HostBoot {
             } else {
                 self.0.project_root.join("bin").join("kin-oauth-auth")
             };
-            let worker_env = self.0.env.trimmed("KIN_WORKER_BIN");
-            let worker_bin = if !worker_env.is_empty() {
-                PathBuf::from(worker_env)
-            } else {
-                self.0.project_root.join("bin").join("kin-worker")
-            };
             let _ = vm2_crag::shared_store::sync_shared_store_guest_bins(
                 store_dir,
-                &[
-                    ("kin-oauth-auth", oauth_bin.as_path()),
-                    ("kin-worker", worker_bin.as_path()),
-                ],
+                &[("kin-oauth-auth", oauth_bin.as_path())],
             );
         }
         Ok(())
@@ -349,7 +340,10 @@ async fn image_label(engine: &Engine<UnixConnector>, image: &str, label: &str) -
 /// `BASE_ID_FILE` of a legacy KVM runner image (`docker/kin-kvm/kin-kvm-entry:1118`).
 pub const KVM_BASE_ID_PATH: &str = "/opt/kin-kvm/base.id";
 
-/// Name prefix of the throwaway container [`image_base_id`] reads an image through.
+/// Entry script of a KVM runner image (`docker/kin-kvm/Dockerfile`).
+pub(crate) const KVM_ENTRY_PATH: &str = "/usr/local/bin/kin-kvm-entry";
+
+/// Name prefix of the throwaway container [`image_file`] reads an image through.
 pub const BASE_PROBE_PREFIX: &str = "kin-vm2-base-probe-";
 
 /// The first regular file of a tar stream (`GET /containers/{id}/archive` of one file).
@@ -377,16 +371,28 @@ fn tar_first_file(buf: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `/opt/kin-kvm/base.id` of `image` (BOOT overlay guard, vm2-slot D11 at cold boot).
+async fn image_base_id(
+    engine: &Engine<UnixConnector>,
+    image: &str,
+) -> Result<Option<String>, DockerError> {
+    Ok(image_file(engine, image, KVM_BASE_ID_PATH)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|b| !b.is_empty()))
+}
+
+/// One file of `image`.
 ///
 /// The Engine API reads files only out of containers, so the file is copied out of a throwaway
 /// container that is created from the image but **never started** (no mounts, no network, labelled
 /// and named [`BASE_PROBE_PREFIX`]…) and removed again (with its anonymous volumes) whatever the
 /// outcome. `Ok(None)` when the image has no such file (a 404 that names the path); any other
-/// failure is an error, never "no base".
-async fn image_base_id(
+/// failure is an error, never "no file".
+pub(crate) async fn image_file(
     engine: &Engine<UnixConnector>,
     image: &str,
-) -> Result<Option<String>, DockerError> {
+    file: &str,
+) -> Result<Option<Vec<u8>>, DockerError> {
     let name = format!(
         "{BASE_PROBE_PREFIX}{}",
         &vm2_slot::lifecycle::power::uuid_v4().replace('-', "")[..12]
@@ -406,7 +412,7 @@ async fn image_base_id(
     let path = format!(
         "/containers/{}/archive?path={}",
         vm2_slot::docker_engine::encode_uri_component(&id),
-        vm2_slot::docker_engine::encode_uri_component(KVM_BASE_ID_PATH)
+        vm2_slot::docker_engine::encode_uri_component(file)
     );
     let read = engine
         .request("GET", &path, None, std::time::Duration::from_secs(15))
@@ -417,10 +423,8 @@ async fn image_base_id(
         return Err(e.into_docker(vm2_slot::docker_engine::Missing::Container));
     }
     match res.status {
-        200 => Ok(tar_first_file(&res.body)
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-            .filter(|b| !b.is_empty())),
-        404 if vm2_slot::docker_engine::docker_message(&res).contains(KVM_BASE_ID_PATH) => Ok(None),
+        200 => Ok(tar_first_file(&res.body)),
+        404 if vm2_slot::docker_engine::docker_message(&res).contains(file) => Ok(None),
         s => Err(DockerError::Api {
             status: s,
             message: vm2_slot::docker_engine::docker_message(&res),
@@ -616,7 +620,7 @@ impl LocalSlots {
         Ok(Vec::new())
     }
 
-    async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
+    pub(crate) async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
         let mut host = self.host.host_facts();
         if self.is_in_container() && !host.project_root.is_empty() {
             let host_root = self.host_root_env();
@@ -762,6 +766,8 @@ impl LocalSlots {
         routing: &Value,
         accel: Option<&str>,
         network_mode: Option<String>,
+        vhost_vsock_usable: bool,
+        ipv6_enabled: bool,
     ) -> Result<Value, Value> {
         let root = self.root();
         let models = self
@@ -779,7 +785,7 @@ impl LocalSlots {
             model_policy_models: models.as_ref(),
             process_arch: self.host.process_arch(),
             dev_kvm: self.host.dev_kvm(),
-            vhost_vsock_usable: false,
+            vhost_vsock_usable: !truthy(vm.get("node_id")) && vhost_vsock_usable,
             crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
             host: vm2_slot::kernel_config::HostShape::default(),
             privilege: self.host.privilege(),
@@ -795,7 +801,7 @@ impl LocalSlots {
                 routing: Some(from_serde(routing)),
                 accel: accel.map(str::to_owned),
                 live_network_mode: network_mode,
-                ipv6_enabled: false,
+                ipv6_enabled,
             },
             owner,
             self.clock.as_ref(),
@@ -1086,7 +1092,8 @@ impl LocalSlots {
         if let Err(r) = ensure_outer_socks(&js) {
             return r;
         }
-        let eg = self.egress.ensure_for_vm(vm).await;
+        let pool_config = self.egress.pool_config().await;
+        let eg = self.egress.ensure_for_vm(vm, pool_config.as_ref()).await;
         if eg["ok"] != true {
             return eg;
         }
@@ -1117,20 +1124,20 @@ impl LocalSlots {
                 }
             }
         }
-        // :2037 restart policy of the existing container.
+        // Apply the policy only when reusing the container. A failed replacement image
+        // check must leave the old container's restart policy intact.
         let js = from_serde(vm);
-        if let Some(ex) = &existing {
+        let ensure_restart_policy = async |ex: &ContainerDetails| {
             let policy = vm2_slot::spec::slot_restart_policy(&js, &rjs);
             if ex.inspected.info.restart_policy.as_deref() != Some(policy) {
                 let req = UpdateRequest {
                     restart_policy: Some(policy.to_owned()),
                     ..UpdateRequest::default()
                 };
-                if let Err(e) = self.engine.update(&name, &req).await {
-                    return refuse(e.to_string());
-                }
+                self.engine.update(&name, &req).await?;
             }
-        }
+            Ok::<_, DockerError>(())
+        };
         // :2040-2055 + :2101-2123 the rebuild decision.
         let host = match self.resolve_host_facts().await {
             Ok(h) => h,
@@ -1195,6 +1202,9 @@ impl LocalSlots {
         // :2057 a live slot is never bounced: no layout, no worker files.
         if let Some(ex) = &existing {
             if ex.inspected.info.running && !replace {
+                if let Err(e) = ensure_restart_policy(ex).await {
+                    return refuse(e.to_string());
+                }
                 self.runtime_patch(
                     vm,
                     Some(&ex.inspected.info),
@@ -1361,15 +1371,35 @@ impl LocalSlots {
             }
         }
         // :2093 worker files.
-        let worker = match self.worker_files(vm, &routing, kvm.then_some(accel.as_str()), None) {
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            kvm.then_some(accel.as_str()),
+            None,
+            host.vhost_vsock_usable,
+            crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref()),
+        ) {
             Ok(w) => w,
             Err(r) => return r,
         };
         if let (Some(u), Some(g)) = (uid, gid) {
             let _ = std::os::unix::fs::chown(&home, Some(u), Some(g));
         }
+        // Scrub retired 3-OS macOS persona leftovers from Claude/Codex slot fingerprint dir
+        // without touching identity.json, hardware.json, qemu-smbios.args, seeds, or OAuth.
+        vm2_slot::identity::computer::scrub_retired_persona_files(
+            &self
+                .project_root
+                .join("vms")
+                .join(&id)
+                .join("kvm")
+                .join("fingerprint"),
+        );
         // :2145 start the stopped container.
-        if existing.is_some() && !replace {
+        if let Some(ex) = existing.as_ref().filter(|_| !replace) {
+            if let Err(e) = ensure_restart_policy(ex).await {
+                return refuse(e.to_string());
+            }
             if let Err(e) = self.start_container(&name, &id, kvm && !node).await {
                 return refuse(e);
             }
@@ -1430,15 +1460,22 @@ impl LocalSlots {
                 .image_id_for_platform(&choice.image, Some(guest_arch))
         };
         let mut local = inspect_image().await;
-        if native_crag && matches!(local, Ok(None)) {
+        if matches!(local, Ok(None))
+            && !kvm
+            && !node
+            && choice.source == vm2_slot::spec::ImageSource::Catalog
+            && !vm2_slot::naming::is_sha256_image_id(&choice.image)
+        {
+            let platform = format!("linux/{guest_arch}");
             if let Err(e) = self
                 .engine
-                .pull_image_for_platform(&choice.image, Some("linux/arm64"))
+                .pull_image_for_platform(&choice.image, Some(&platform))
                 .await
             {
+                let arch = guest_arch.to_ascii_uppercase();
                 return fail(
                     "slot_image_missing",
-                    format!("无法拉取 Linux ARM64 镜像 {image}: {}", e.message),
+                    format!("无法拉取 Linux {arch} 镜像 {}: {}", choice.image, e.message),
                 );
             }
             local = inspect_image().await;
@@ -1607,19 +1644,23 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
-            // Local Docker slots only: a cluster node does not receive the persona, `System`
-            // or `Library` trees (`node_files` syncs the Linux computer files), so a node slot
-            // keeps the plain Linux projection instead of mounting paths its host lacks.
-            macos: (!kvm && !node && computer.target_guest_os == "macos").then(|| {
-                let dir = Path::new(&computer.dir);
-                vm2_slot::spec::MacosFacts {
-                    system_rel: ["system/System", "persona/System"]
-                        .into_iter()
-                        .find(|rel| dir.join(rel).is_dir())
-                        .map(str::to_owned),
-                    library: dir.join("system").join("Library").is_dir(),
+            physical_persona: if !kvm && !node && host.linux {
+                let fp_dir = Path::new(&computer.dir);
+                let (proc_cpuinfo, proc_meminfo) =
+                    vm2_slot::spec::ensure_persona_proc_files(fp_dir);
+                let is_reg =
+                    |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
+                vm2_slot::spec::PhysicalPersonaFacts {
+                    sys_dmi_id: fp_dir.join("system").join("dmi").join("id").is_dir(),
+                    usr_lib_os_release: is_reg(&etc_dir.join("os-release")),
+                    etc_timezone: is_reg(&etc_dir.join("timezone")),
+                    proc_cpuinfo,
+                    proc_meminfo,
+                    host_alias: !computer.hostname.trim().is_empty(),
                 }
-            }),
+            } else {
+                vm2_slot::spec::PhysicalPersonaFacts::default()
+            },
         };
         // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
         // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as
@@ -1730,15 +1771,22 @@ impl LocalSlots {
             Ok(_) => {}
             Err(e) => return fail("slot_recreate_refused", e.to_string()),
         }
-        let eg = self.egress.check_for_vm(vm).await;
+        let pool_config = self.egress.pool_config().await;
+        let eg = self.egress.check_for_vm(vm, pool_config.as_ref()).await;
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
-        let worker =
-            match self.worker_files(vm, &routing, None, ex.inspected.info.network_mode.clone()) {
-                Ok(w) => w,
-                Err(r) => return r,
-            };
+        let worker = match self.worker_files(
+            vm,
+            &routing,
+            None,
+            ex.inspected.info.network_mode.clone(),
+            host.vhost_vsock_usable,
+            crate::cp_wire::egress::ipv6_enabled(pool_config.as_ref()),
+        ) {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
         let mem = vm2_slot::capacity::slot_memory(&js, &rjs);
         self.runtime_patch(vm, Some(&ex.inspected.info), &mem, worker);
         json!({ "ok": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true })
@@ -1843,6 +1891,7 @@ mod tests {
     struct TestBootHost {
         root: PathBuf,
         env: SlotEnv,
+        dev_kvm: std::sync::atomic::AtomicBool,
         layout_calls: AtomicUsize,
         sync_calls: StdMutex<Vec<SyncCall>>,
         fail_sync_for: StdMutex<Vec<PathBuf>>,
@@ -1855,6 +1904,7 @@ mod tests {
             Self {
                 root,
                 env,
+                dev_kvm: std::sync::atomic::AtomicBool::new(false),
                 layout_calls: AtomicUsize::new(0),
                 sync_calls: StdMutex::new(Vec::new()),
                 fail_sync_for: StdMutex::new(Vec::new()),
@@ -1997,7 +2047,7 @@ mod tests {
             crate::cp_wire::slotexec::host_facts(&self.root, &self.env)
         }
         fn dev_kvm(&self) -> bool {
-            false
+            self.dev_kvm.load(Ordering::SeqCst)
         }
         fn model_policy_models(&self) -> Option<Value> {
             None
@@ -2010,6 +2060,7 @@ mod tests {
     struct MockBootDocker {
         task: tokio::task::JoinHandle<()>,
         socket: PathBuf,
+        pulls: Arc<StdMutex<Vec<String>>>,
         created_bodies: Arc<StdMutex<Vec<Value>>>,
         removed_ids: Arc<StdMutex<Vec<String>>>,
         started_ids: Arc<StdMutex<Vec<String>>>,
@@ -2107,6 +2158,7 @@ mod tests {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).unwrap();
         let containers = Arc::new(StdMutex::new(initial_containers));
+        let pulls = Arc::new(StdMutex::new(Vec::new()));
         let created_bodies = Arc::new(StdMutex::new(Vec::new()));
         let removed_ids = Arc::new(StdMutex::new(Vec::new()));
         let started_ids = Arc::new(StdMutex::new(Vec::new()));
@@ -2114,6 +2166,7 @@ mod tests {
         let seq = Arc::new(AtomicUsize::new(1));
 
         let c_bg = containers.clone();
+        let pulls_bg = pulls.clone();
         let cb_bg = created_bodies.clone();
         let rm_bg = removed_ids.clone();
         let st_bg = started_ids.clone();
@@ -2126,6 +2179,7 @@ mod tests {
                     return;
                 };
                 let containers = c_bg.clone();
+                let pulls = pulls_bg.clone();
                 let created_bodies = cb_bg.clone();
                 let removed_ids = rm_bg.clone();
                 let started_ids = st_bg.clone();
@@ -2142,6 +2196,19 @@ mod tests {
                             "200 OK",
                             &json!({ "Id": "net-1", "Name": name, "Driver": "bridge" }).to_string(),
                         )
+                    } else if method == "POST" && path_only == "/images/create" {
+                        pulls.lock().unwrap().push(path.clone());
+                        if path.contains("denied-registry") {
+                            http_resp("200 OK", "{\"error\":\"registry access denied\"}\n")
+                        } else {
+                            http_resp("200 OK", "{\"status\":\"Downloaded\"}\n")
+                        }
+                    } else if method == "GET"
+                        && (path_only.starts_with("/images/denied-registry")
+                            || (path_only.starts_with("/images/cold-registry")
+                                && pulls.lock().unwrap().is_empty()))
+                    {
+                        http_resp("404 Not Found", r#"{"message":"No such image"}"#)
                     } else if method == "GET"
                         && path_only.starts_with("/images/")
                         && path_only.ends_with("/json")
@@ -2268,6 +2335,7 @@ mod tests {
         MockBootDocker {
             task,
             socket: socket.to_path_buf(),
+            pulls,
             created_bodies,
             removed_ids,
             started_ids,
@@ -2345,6 +2413,32 @@ mod tests {
             .and_then(Value::as_array)?
             .iter()
             .find(|m| m.get("Target").and_then(Value::as_str) == Some(target))
+    }
+
+    #[tokio::test]
+    async fn fresh_crag_debian13_docker_slot_pulls_missing_amd64_image() {
+        let root = uniq_temp_dir("pull");
+        let vm_id = "slot-pull";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let env = SlotEnv::empty().with("KIN_OS_REGISTRY", "cold-registry");
+        let (slots, _) = build_local_slots(&root, env, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["action"], "created", "{res}");
+        assert_eq!(
+            mock.pulls.lock().unwrap().as_slice(),
+            &[
+                "/images/create?fromImage=cold-registry%2Fkin-os-debian%3A13-baked&platform=linux%2Famd64"
+            ]
+        );
+        assert_eq!(
+            mock.created_bodies.lock().unwrap()[0]["Image"],
+            "cold-registry/kin-os-debian:13-baked"
+        );
+        assert_eq!(mock.started_ids.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2512,17 +2606,33 @@ mod tests {
                 "State": { "Running": false, "Restarting": false, "Pid": 0 },
                 "HostConfig": {
                     "NetworkMode": "kin-eg-px1",
-                    "RestartPolicy": { "Name": "no" }
+                    // The mock rejects updates, so an early policy change fails this test.
+                    "RestartPolicy": { "Name": "unless-stopped" }
                 },
                 "Mounts": []
             }),
         );
         let mock = start_mock_boot_docker(&sock, initial);
+        let denied = SlotEnv::empty().with("KIN_OS_REGISTRY", "denied-registry");
+        let (slots, _) = build_local_slots(&root, denied, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let failed = slots.start(&mut vm, true).await;
+        assert_eq!(failed["code"], "slot_image_missing", "{failed}");
+        let error = failed["error"].as_str().unwrap();
+        assert!(
+            error.contains("denied-registry/kin-os-debian:13-baked"),
+            "{error}"
+        );
+        assert!(error.contains("registry access denied"), "{error}");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        // A successful pull still has to pass the platform check before replacement.
         let wrong = SlotEnv::empty().with("KIN_OS_REGISTRY", "wrong-arch");
         let (slots, _) = build_local_slots(&root, wrong, &sock);
         let mut vm = crag_debian13_docker_vm(vm_id);
         let refused = slots.start(&mut vm, true).await;
         assert_eq!(refused["code"], "slot_image_missing", "{refused}");
+        assert_eq!(mock.pulls.lock().unwrap().len(), 2);
         assert!(mock.removed_ids.lock().unwrap().is_empty());
 
         let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
@@ -2531,6 +2641,7 @@ mod tests {
         let res = slots.start(&mut vm, false).await;
         assert_eq!(res["ok"], true, "boot failed: {res}");
         assert_eq!(res["action"], "created");
+        assert_eq!(mock.pulls.lock().unwrap().len(), 2, "cached image");
         assert_eq!(
             mock.removed_ids.lock().unwrap().as_slice(),
             &[old_id.to_string()],
@@ -3495,6 +3606,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn container_slot_on_an_ipv6_exit_starts_and_reloads_only_while_ipv6_is_on() {
+        let root = uniq_temp_dir("ipv6-exit");
+        let vm_id = "slot-v6";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (mut slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+        let ipv6 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switch = ipv6.clone();
+        slots.egress = Arc::new(crate::cp_wire::egress::EgressHost {
+            engine: slots.engine.clone(),
+            exec: None,
+            pool_config: Some(Arc::new(move || {
+                let on = switch.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    Some(vm2_slot::jscompat_local::json::JsObject::new().with("ipv6_enabled", on))
+                })
+            })),
+        });
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        vm["proxy"]["host"] = json!("2001:db8::1");
+
+        let refused = slots.start(&mut vm, false).await;
+        assert_eq!(refused["error"], "ipv6_disabled", "{refused}");
+        assert!(mock.created_bodies.lock().unwrap().is_empty());
+
+        ipv6.store(true, Ordering::SeqCst);
+        let started = slots.start(&mut vm, false).await;
+        assert_eq!(started["action"], "created", "{started}");
+        let paths = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id,
+            &from_serde(&vm),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths.kernel_socket, b"").unwrap();
+        let reloaded = slots.reload(&mut vm).await;
+        assert_eq!(reloaded["action"], "reloaded", "{reloaded}");
+
+        ipv6.store(false, Ordering::SeqCst);
+        let refused = slots.reload(&mut vm).await;
+        assert_eq!(refused["error"], "ipv6_disabled", "{refused}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn mountinfo_extracts_64_hex_docker_container_id() {
         let sample = "512 480 259:2 /var/lib/docker/containers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hostname /etc/hostname rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
@@ -3506,6 +3664,25 @@ mod tests {
             extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
             None
         );
+    }
+
+    #[test]
+    fn worker_files_keep_vsock_port_for_local_kvm_start_and_reload() {
+        let root = uniq_temp_dir("worker-vsock");
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &root.join("d.sock"));
+        host.dev_kvm.store(true, Ordering::SeqCst);
+        let mut vm = crag_debian13_docker_vm("slot-vsock");
+        vm["runtime_type"] = json!("kvm");
+        vm["runtime"] = json!({ "type": "kvm", "accel": "kvm" });
+        let config = root.join("vms/slot-vsock/run/kernel.json");
+        for accel in [Some("kvm"), None] {
+            slots
+                .worker_files(&vm, &host.routing(), accel, None, true, false)
+                .unwrap();
+            let kernel: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            assert_eq!(kernel["listen_vsock_port"], 7070);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3525,7 +3702,7 @@ mod tests {
             vhost_vsock_usable: true,
             vsock_device: true,
             lxcfs_files: false,
-            worker_bin: false,
+            sys_dmi_id: false,
             kernel_bin: false,
             oauth_helper: false,
         };

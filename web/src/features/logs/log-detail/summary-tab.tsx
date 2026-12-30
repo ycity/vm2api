@@ -54,6 +54,7 @@ import {
   terminalStateLabel,
   viaLabel,
 } from '../log-display'
+import type { CodexSignalSnapshot } from './codex-signal'
 
 function SectionTitle({
   icon: Icon,
@@ -98,7 +99,7 @@ function MetricCard({
       >
         <Icon className={cn('h-4 w-4', iconClass)} aria-hidden='true' />
       </div>
-      <div className='min-w-0 flex-1 overflow-hidden'>
+      <div className='min-w-0 flex-1 overflow-hidden max-md:overflow-x-clip max-md:overflow-y-visible'>
         <div className='flex items-center gap-1'>
           <span className='truncate text-xs text-muted-foreground'>
             {label}
@@ -203,7 +204,38 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
   return items
 }
 
-function RiskAuditCard({ row }: { row: UsageLogRow }) {
+// 观察放行会在原裁决上追加原因。投递前拦截则只写错误码和终态。
+function foreignSessionVerdict(row: UsageLogRow) {
+  const codes = [row.errorCode, row.finalState]
+  if (codes.includes('session_verification_unavailable')) {
+    return { label: '验证服务不可用 · 可重试', blocked: true }
+  }
+  if (codes.includes('foreign_session_rejected')) {
+    return { label: '历史未验证 · 已拒绝', blocked: true }
+  }
+  if (
+    row.intercept?.kind === 'block' &&
+    row.intercept.by === 'foreign_session'
+  ) {
+    return { label: '验证未通过 · 已拦截', blocked: true }
+  }
+  switch (row.intercept?.foreign_session) {
+    case 'unknown_history':
+      return { label: '历史未验证 · 观察放行', blocked: false }
+    case 'lookup_failed':
+      return { label: '会话查询失败 · 观察放行', blocked: false }
+    default:
+      return null
+  }
+}
+
+function RiskAuditCard({
+  row,
+  foreignSession,
+}: {
+  row: UsageLogRow
+  foreignSession: ReturnType<typeof foreignSessionVerdict>
+}) {
   const details = row.errorDetails || {}
   const clientSession = clientSessionLabel(row)
   const jevScores = extractJevScores(details)
@@ -212,6 +244,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     'hard-regex',
     'distill-detect',
     'refusal-guard',
+    'foreign-session',
   ].includes(row.via || '')
   const riskBucket =
     typeof details.risk_bucket === 'string' ? details.risk_bucket : null
@@ -227,6 +260,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const hasRisk =
     riskVia ||
     !!row.jevState ||
+    !!foreignSession ||
     row.intercept?.kind === 'block' ||
     gateMiss ||
     !!riskBucket ||
@@ -268,6 +302,9 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
             <Badge variant='outline' className='font-mono text-[11px]'>
               终态 {row.finalState}
             </Badge>
+          ) : null}
+          {foreignSession ? (
+            <Badge variant='outline'>外来会话 · {foreignSession.label}</Badge>
           ) : null}
           {gateMiss ? (
             <span className='rounded-md bg-[var(--status-bad-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-bad)]'>
@@ -374,12 +411,15 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
 export function SummaryTab({
   row,
   scrollToRedirect,
+  codexSignal,
 }: {
   row: UsageLogRow
   scrollToRedirect: boolean
+  codexSignal?: CodexSignalSnapshot | null
 }) {
   const [cacheTipOpen, setCacheTipOpen] = useState(false)
   const [mismatchTipOpen, setMismatchTipOpen] = useState(false)
+  const foreignSession = foreignSessionVerdict(row)
   const audit = resolveModelAuditDisplay(row)
   const inFlight = isInFlightLog(row)
   const live = inFlight ? resolveLiveMeta(row) : null
@@ -418,11 +458,18 @@ export function SummaryTab({
     breakdown?.groupMultiplier ?? row.groupCostMultiplier
   )
   const cacheRate = actualCacheRate(row)
-  const totalCost = row.actualCostUsd ?? row.costUsd
+  const totalCost = row.actualCostUsd
   const visibleErrorDetails = Object.entries(row.errorDetails || {}).filter(
     ([key]) =>
       !isRiskAuditDetailKey(key) &&
       !isCodexDegradedDetailKey(key) &&
+      !(
+        key === 'gemini_lineage_telemetry' &&
+        success &&
+        !row.errorMessage &&
+        !row.errorCode &&
+        !row.upstreamType
+      ) &&
       !(
         key === 'upstream_type' &&
         (row.upstreamType === row.errorDetails?.upstream_type ||
@@ -589,7 +636,7 @@ export function SummaryTab({
         </div>
       </div>
 
-      {row.costUsd != null ||
+      {row.actualCostUsd != null ||
       totalTokens > 0 ||
       row.durationMs != null ||
       rate != null ? (
@@ -690,6 +737,7 @@ export function SummaryTab({
       row.inboundDeviceId ||
       row.reasoningEffort ||
       row.actualReasoningEffort ||
+      foreignSession ||
       row.requestId ? (
         <div className='space-y-2'>
           <h4 className='text-sm font-semibold'>会话信息</h4>
@@ -702,7 +750,7 @@ export function SummaryTab({
                 <Link
                   to='/logs'
                   search={{ sessionId: row.sessionId }}
-                  className='min-w-0 font-mono text-xs break-all underline-offset-2 hover:underline sm:truncate'
+                  className='min-w-0 font-mono text-xs break-all underline-offset-2 hover:underline md:truncate'
                 >
                   {row.sessionId}
                 </Link>
@@ -716,7 +764,7 @@ export function SummaryTab({
                 <Link
                   to='/logs'
                   search={{ sessionId: row.clientSessionId }}
-                  className='min-w-0 font-mono text-xs break-all text-muted-foreground underline-offset-2 hover:underline sm:truncate'
+                  className='min-w-0 font-mono text-xs break-all text-muted-foreground underline-offset-2 hover:underline md:truncate'
                 >
                   {row.clientSessionId}
                 </Link>
@@ -761,6 +809,23 @@ export function SummaryTab({
                   actualEffort={row.actualReasoningEffort}
                   actualResponseModel={row.actualResponseModel}
                 />
+              </div>
+            ) : null}
+            {foreignSession ? (
+              <div className='flex flex-wrap items-center gap-2 p-3 sm:p-4'>
+                <span className='shrink-0 text-xs text-muted-foreground'>
+                  外来会话
+                </span>
+                <Badge
+                  variant='outline'
+                  className={
+                    foreignSession.blocked
+                      ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]'
+                      : 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]'
+                  }
+                >
+                  {foreignSession.label}
+                </Badge>
               </div>
             ) : null}
           </div>
@@ -860,7 +925,7 @@ export function SummaryTab({
             </BillingRow>
           </div>
         </div>
-      ) : row.costUsd != null ? (
+      ) : row.actualCostUsd != null ? (
         <div className='space-y-2'>
           <SectionTitle icon={DollarSign} color='text-emerald-600'>
             计费信息
@@ -957,7 +1022,7 @@ export function SummaryTab({
             <div className='flex items-center justify-between border-t pt-3'>
               <span className='font-medium'>总费用</span>
               <span className='font-mono text-lg font-semibold text-emerald-600'>
-                {formatCurrency(totalCost, 6)}
+                {formatCurrency(totalCost, 8)}
               </span>
             </div>
           </div>
@@ -1066,9 +1131,10 @@ export function SummaryTab({
             <div className='flex flex-wrap items-center gap-1.5'>
               <Badge
                 variant='outline'
-                className='border-amber-500/40 bg-amber-500/15 font-mono text-[11px] text-amber-700 dark:text-amber-300'
+                className='border-amber-500/40 bg-amber-500/15 text-[11px] text-amber-800 dark:text-amber-300'
+                title='degraded：这条请求命中上游降级指纹'
               >
-                命中降级
+                降级信号
               </Badge>
               {codexDeg.model ? (
                 <Badge variant='outline' className='font-mono text-[11px]'>
@@ -1098,6 +1164,36 @@ export function SummaryTab({
               <p className='text-xs text-amber-900 dark:text-amber-200'>
                 {codexDeg.detail}
               </p>
+            ) : null}
+            {codexSignal ? (
+              <div
+                data-slot='codex-degradation-signal'
+                className='flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-amber-500/25 pt-2 text-xs text-amber-900 dark:text-amber-200'
+              >
+                <span className='font-medium tabular-nums'>
+                  该账号当前降智信号 {codexSignal.count}/{codexSignal.threshold}
+                  {codexSignal.restricted ? (
+                    <span
+                      data-slot='codex-degradation-restricted'
+                      className='font-semibold text-amber-800 dark:text-amber-300'
+                    >
+                      {' '}
+                      · 已受限
+                    </span>
+                  ) : null}
+                </span>
+                <span className='text-[11px] text-amber-800/80 dark:text-amber-200/70'>
+                  （打开详情时的实时值，不是这条日志写入时的计数）
+                </span>
+                <Link
+                  to='/vm/$id'
+                  params={{ id: codexSignal.vmId }}
+                  className='ms-auto inline-flex items-center gap-1 rounded-xs font-medium text-primary underline-offset-2 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50'
+                >
+                  查看槽位
+                  <ArrowRight className='size-3' aria-hidden='true' />
+                </Link>
+              </div>
             ) : null}
           </div>
         </div>
@@ -1155,7 +1251,7 @@ export function SummaryTab({
           </div>
         </div>
       ) : null}
-      <RiskAuditCard row={row} />
+      <RiskAuditCard row={row} foreignSession={foreignSession} />
       {row.jevState ? (
         <div className='space-y-2'>
           <SectionTitle icon={AlertCircle} color='text-amber-600'>

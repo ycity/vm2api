@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use vm2_sched_helpers::claude::account_session_key_for_vm;
 
 use crate::js::{self, truthy};
 use crate::mode::{can_official_usage, normalize_mode_value};
@@ -72,11 +73,31 @@ pub trait ProbeHost: Send + Sync {
     /// `credStatusFromAvailability(availability)`.
     fn cred_status(&self, availability: &Value) -> Value;
     /// `markUnschedulable(project, id, 'organization_disabled', detail, { lifecycleTracker, deadSlotReapConfig })`.
-    async fn mark_org_disabled(&self, id: &str, detail: Value);
-    /// `markVmRefreshError(vmPath, { error: { code, message } }, { lifecycleTracker, deadSlotReapConfig })`.
-    async fn mark_refresh_error(&self, id: &str, code: &str, message: &Value);
+    /// `false` = [`failure_applies`] refused `result`, read with `original`; checked under the record lock.
+    async fn mark_org_disabled(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        detail: Value,
+    ) -> bool;
+    /// Guarded worker exchange, including credential publication on success.
+    async fn force_refresh(&self, vm: &Value) -> Value;
+    /// `error` is what gets recorded; the rest as in [`Self::mark_org_disabled`].
+    async fn mark_refresh_error(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        error: Value,
+    ) -> bool;
     /// `persistVmSubscriptionProfile(project, id, profile)` → saved.
-    async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value>;
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value>;
     /// `persistVmSubscription(project, id, profile, { accountUuid, orgUuid })` → the updated record.
     async fn persist_subscription(
         &self,
@@ -239,8 +260,145 @@ fn has_claude_credential(vm: &Value) -> bool {
     crate::monitor::has_credential_presence(vm.get("claude"))
 }
 
-/// `fatalUsageCredentialFailure(result)`.
-pub fn fatal_usage_credential_failure(r: &Value) -> bool {
+/// `current` is still the slot and account `result` was read for with `original`. An identity field
+/// that was empty may have been filled in meanwhile; a known one may not change.
+pub fn same_probe_record(current: &Value, original: &Value, result: &Value) -> bool {
+    current["created_at"] == original["created_at"]
+        && ["account_uuid", "org_uuid"].iter().all(|key| {
+            let stored = &current["claude"][*key];
+            let before = &original["claude"][*key];
+            let reported = &result["subscription_profile"][*key];
+            if truthy(Some(stored)) && truthy(Some(reported)) && stored != reported {
+                return false;
+            }
+            stored == before
+                || !truthy(Some(before))
+                    && (stored == reported || same_credential(current, original))
+        })
+}
+
+fn same_credential(current: &Value, original: &Value) -> bool {
+    ["refreshed_at", "_token_version"]
+        .iter()
+        .all(|key| current["claude"][*key] == original["claude"][*key])
+}
+
+/// Whether a failure read with `original` may be written to `current`: same slot, account and credential.
+pub fn failure_applies(current: &Value, original: &Value, result: &Value) -> bool {
+    same_probe_record(current, original, result) && same_credential(current, original)
+}
+
+/// The account id `result` belongs to now, `None` when the slot was bound to something else.
+fn settled_account(
+    host: &dyn ProbeHost,
+    id: &str,
+    original: &Value,
+    result: &Value,
+) -> Option<String> {
+    let current = host.vm(id)?;
+    if host.is_codex_vm(&current) || !same_probe_record(&current, original, result) {
+        return None;
+    }
+    Some(account_session_key_for_vm(&current))
+}
+
+async fn mark_org_disabled(
+    host: &dyn ProbeHost,
+    id: &str,
+    original: &Value,
+    result: &Value,
+    account_id: &str,
+) -> bool {
+    let msg = js::or(&[
+        js::get(result.get("usage_error"), "message"),
+        result.get("usage_error"),
+        result.get("error"),
+    ])
+    .filter(|v| truthy(Some(v)))
+    .map(|v| js::to_string(Some(v)))
+    .unwrap_or_default();
+    let st = js::to_number(
+        js::or(&[result.get("usage_status"), result.get("status")]).filter(|v| truthy(Some(v))),
+    );
+    host.mark_org_disabled(
+        id,
+        original,
+        result,
+        json!({
+            "status": if st.is_finite() && st != 0.0 { js::num(st) } else { Value::Null },
+            "message": js::slice_utf16(&msg, 500),
+            "account_id": account_id,
+            "at": js::iso_from_ms(host.now_ms()),
+        }),
+    )
+    .await
+}
+
+/// Replaces the plan `result` reports with the one the slot record accepted.
+pub fn adopt_verified_plan(host: &dyn ProbeHost, id: &str, result: &mut Value) {
+    let Some(current) = host.vm(id) else {
+        return;
+    };
+    let Some(plan) = crate::probe_host::verified_plan(&current) else {
+        return;
+    };
+    result["account_tier"] = json!(plan);
+    result["account_tier_source"] = json!("profile");
+    if truthy(result.get("subscription_type")) {
+        result["subscription_type"] = json!(plan);
+        result["rate_limit_tier"] =
+            current["claude"]["subscription_profile"]["rate_limit_tier"].clone();
+    }
+}
+
+/// Writes a profile plan to the slot record, then to the quota row unless the record holds another one.
+pub async fn apply_profile_tier(
+    host: &dyn ProbeHost,
+    id: &str,
+    account_id: &str,
+    tier: &str,
+) -> bool {
+    host.persist_account_tier(id, tier, "profile").await;
+    let accepted = host
+        .vm(id)
+        .and_then(|vm| crate::probe_host::verified_plan(&vm))
+        .is_none_or(|plan| plan == tier);
+    if accepted {
+        host.set_account_tier(account_id, tier, "profile");
+    }
+    accepted
+}
+
+async fn persist_probe_profile(
+    host: &dyn ProbeHost,
+    vm: &Value,
+    id: &str,
+    result: &Value,
+    started: i64,
+) -> Option<Value> {
+    let profile = result
+        .get("subscription_profile")
+        .filter(|value| value.is_object())?;
+    let observed = profile["observed_at"].as_i64()?;
+    if observed > host.now_ms() {
+        return None;
+    }
+    let verified_usage = observed >= started
+        && result["source"] == "official-cc-usage"
+        && result["ok"] == true
+        && result["usage_status"].as_f64() == Some(200.0)
+        && result["limits_present"] == true
+        && !is_official_usage_rate_limited(result)
+        && !truthy(result.get("usage_scope_missing"))
+        && ["account_uuid", "org_uuid"]
+            .iter()
+            .all(|key| profile[*key] == vm["claude"][*key]);
+    host.persist_subscription_profile(id, profile, verified_usage)
+        .await
+}
+
+/// Access rejection can race credential rotation, even when the message says revoked.
+fn usage_credential_failure(r: &Value) -> bool {
     if r.get("ok") == Some(&Value::Bool(true)) || truthy(r.get("usage_scope_missing")) {
         return false;
     }
@@ -286,16 +444,13 @@ fn snapshot_cred(host: &dyn ProbeHost, id: &str, vm: &Value) -> CredSnap {
         access: js::str_or_empty(js::get(c, "access_token")),
         refresh: js::str_or_empty(js::get(c, "refresh_token")),
         version: nz(js::get(c, "_token_version")),
-        expires: s(js::get(c, "expires_at"))
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+        // did_rotate compares JSON values. Stringifying numeric timestamps fakes a rotation.
+        expires: nz(js::get(c, "expires_at")),
         vm_refreshed: s(js::get(claude, "refreshed_at"))
             .map(Value::String)
             .unwrap_or(Value::Null),
         vm_version: nz(js::get(claude, "_token_version")),
-        vm_expires: s(js::get(claude, "expires_at"))
-            .map(Value::String)
-            .unwrap_or(Value::Null),
+        vm_expires: nz(js::get(claude, "expires_at")),
         lifecycle_refreshed: host
             .lifecycle_summary(id)
             .and_then(|l| s(l.get("last_refreshed_at")))
@@ -464,9 +619,9 @@ pub async fn build_probe_one(
     let hop = hop && can_official_usage(mode);
     let exec = host.exec(&vm);
     let claude = vm.get("claude");
-    let account_id = s(js::get(claude, "account_uuid")).unwrap_or_else(|| id.to_owned());
-    if let Some(uuid) = s(js::get(claude, "account_uuid")) {
-        host.rebind_to_vm(&uuid, id, s(js::get(claude, "email")).as_deref());
+    let account_id = account_session_key_for_vm(&vm);
+    if truthy(js::get(claude, "account_uuid")) {
+        host.rebind_to_vm(&account_id, id, s(js::get(claude, "email")).as_deref());
     }
     let email = s(vm.get("email"))
         .or_else(|| s(js::get(vm.get("codex"), "email")))
@@ -504,7 +659,8 @@ pub async fn build_probe_one(
             quota_view.insert(k.clone(), v.clone());
         }
     }
-    let now = host.now_ms() as f64;
+    let started = host.now_ms();
+    let now = started as f64;
     let include_fable = should_probe_fable(
         &fable_in,
         &Value::Object(quota_view),
@@ -522,7 +678,7 @@ pub async fn build_probe_one(
         Value::Null
     };
     let run_probe = |forced: bool, exec: ProbeExec| {
-        let acct = account_id.clone();
+        let acct = account_session_key_for_vm(&exec.vm);
         async move {
             cache
                 .load(
@@ -567,41 +723,106 @@ pub async fn build_probe_one(
     } else {
         run_probe(force, exec.clone()).await
     };
+    // The record whose credential produced `fetched`.
+    let mut read_with = vm.clone();
+    let reprobe = |fresh_vm: &Value| {
+        let key = account_session_key_for_vm(fresh_vm);
+        cache.clear(Some(&key));
+        run_probe(true, host.exec(fresh_vm))
+    };
+    // A cached or joined failure can belong to the credential this one replaced.
+    let replaced = fetched
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.started_at)
+        .zip(s(js::get(claude, "refreshed_at")).and_then(|at| js::date_parse(&at)))
+        .is_some_and(|(read, refreshed)| read < refreshed);
     if !skip_hop
-        && fatal_usage_credential_failure(&fetched.result)
-        && pre.as_ref().is_some_and(|b| did_rotate(host, id, b))
+        && (replaced && host.org_disabled(&fetched.result)
+            || usage_credential_failure(&fetched.result)
+                && (replaced || pre.as_ref().is_some_and(|b| did_rotate(host, id, b))))
     {
-        cache.clear(Some(&account_id));
-        let fresh_vm = host.vm(id).unwrap_or_else(|| vm.clone());
-        let mut fresh_exec = exec.clone();
-        fresh_exec.vm = fresh_vm;
-        fetched = run_probe(true, fresh_exec).await;
+        read_with = host.vm(id).unwrap_or_else(|| vm.clone());
+        fetched = reprobe(&read_with).await;
     }
-    let result = fetched.result.clone();
+    let mut refreshable = false;
+    let mut grant_rejected = false;
+    if !skip_hop && usage_credential_failure(&fetched.result) && !host.org_disabled(&fetched.result)
+    {
+        let current = host.vm(id).unwrap_or_else(|| vm.clone());
+        let before = snapshot_cred(host, id, &current);
+        refreshable = !before.refresh.is_empty()
+            || crate::monitor::has_refresh_presence(current.get("claude"))
+            || truthy(current.get("has_refresh"));
+        if refreshable {
+            let refresh = host.force_refresh(&current).await;
+            let ok = truthy(refresh.get("ok"));
+            if ok || did_rotate(host, id, &before) {
+                read_with = host.vm(id).unwrap_or_else(|| vm.clone());
+                fetched = reprobe(&read_with).await;
+            } else {
+                read_with = current;
+                grant_rejected = crate::revocation::classify_credential_refresh(&refresh)
+                    == "fatal"
+                    && matches!(
+                        crate::revocation::refresh_error_code_of(&refresh).as_str(),
+                        "invalid_grant" | "invalid_refresh_token" | "oauth_revoked"
+                    );
+            }
+            // The panel also reads last_probe and Fable text as grant evidence.
+            if !grant_rejected
+                && usage_credential_failure(&fetched.result)
+                && !host.org_disabled(&fetched.result)
+            {
+                let error = if ok {
+                    "Usage access token rejected after refresh"
+                } else {
+                    "Usage credential refresh unavailable"
+                };
+                fetched.result["error"] = json!(error);
+                fetched.result["usage_error"] = json!(error);
+                fetched.result["fable"] = Value::Null;
+            }
+        }
+    }
+    let mut result = fetched.result.clone();
+    let changed = || {
+        fail(
+            409,
+            "conflict_error",
+            "account_changed",
+            "账号或组织已变更，请重新探测",
+        )
+    };
+    let account_id = if skip_hop {
+        account_id
+    } else {
+        let Some(settled) = settled_account(host, id, &vm, &result) else {
+            return changed();
+        };
+        if settled != account_id {
+            host.ensure_account(&settled, id, email.as_deref(), None, &json!(0));
+            if let Some(meta) = &mut fetched.meta {
+                meta.reset_generations = None;
+            }
+        }
+        settled
+    };
     let org_disabled = host.org_disabled(&result);
-    if org_disabled {
-        let msg = js::or(&[
-            js::get(result.get("usage_error"), "message"),
-            result.get("usage_error"),
-            result.get("error"),
-        ])
-        .filter(|v| truthy(Some(v)))
-        .map(|v| js::to_string(Some(v)))
-        .unwrap_or_default();
-        let st = js::to_number(
-            js::or(&[result.get("usage_status"), result.get("status")]).filter(|v| truthy(Some(v))),
-        );
-        host.mark_org_disabled(
+    let marked = if org_disabled {
+        mark_org_disabled(host, id, &read_with, &result, &account_id).await
+    } else if grant_rejected {
+        host.mark_refresh_error(
             id,
+            &read_with,
+            &result,
             json!({
-                "status": if st.is_finite() && st != 0.0 { js::num(st) } else { Value::Null },
-                "message": js::slice_utf16(&msg, 500),
-                "account_id": account_id,
-                "at": js::iso_from_ms(host.now_ms()),
+                "grant_rejected": true,
+                "error": { "code": "oauth_revoked", "message": "OAuth refresh grant was rejected" }
             }),
         )
-        .await;
-    } else if fatal_usage_credential_failure(&result) {
+        .await
+    } else if !refreshable && usage_credential_failure(&result) {
         let code = if result.get("usage_status").and_then(Value::as_f64) == Some(401.0) {
             "oauth_revoked"
         } else {
@@ -611,8 +832,17 @@ pub async fn build_probe_one(
             .filter(|v| truthy(Some(v)))
             .cloned()
             .unwrap_or(json!("OAuth credential was rejected"));
-        host.mark_refresh_error(id, code, &message).await;
+        let error = json!({"error": {"code":code, "message":message}});
+        host.mark_refresh_error(id, &read_with, &result, error)
+            .await
+    } else {
+        true
+    };
+    if !marked {
+        return changed();
     }
+    let saved_sub = persist_probe_profile(host, &vm, id, &result, started).await;
+    adopt_verified_plan(host, id, &mut result);
     let is_profile = |r: Option<&Value>| {
         r.is_some_and(|r| {
             r.get("account_tier_source") == Some(&json!("profile"))
@@ -634,11 +864,6 @@ pub async fn build_probe_one(
         .get("subscription_profile")
         .cloned()
         .unwrap_or(Value::Null);
-    let saved_sub = if subscription.is_null() {
-        None
-    } else {
-        host.persist_subscription_profile(id, &subscription).await
-    };
     let binding = truthy(js::get(Some(&subscription), "account_uuid"))
         && truthy(js::get(Some(&subscription), "org_uuid"));
     let can_persist = !binding || saved_sub.is_some();
@@ -666,15 +891,16 @@ pub async fn build_probe_one(
             && truthy(js::get(uc, "org_uuid"))
             && !subscription.is_null()
         {
-            host.persist_subscription_profile(id, &subscription).await;
+            host.persist_subscription_profile(id, &subscription, false)
+                .await;
         }
         let discovered = s(js::get(uc, "email")).or_else(|| s(result.get("email")));
         let resolved = s(js::get(uc, "account_uuid"))
             .or_else(|| s(js::get(claude, "account_uuid")))
             .or_else(|| s(result.get("account_uuid")));
         if let Some(email) = discovered {
-            if let Some(uuid) = &resolved {
-                host.rebind_to_vm(uuid, id, Some(&email));
+            if let Some(current) = updated.as_ref().filter(|_| resolved.is_some()) {
+                host.rebind_to_vm(&account_session_key_for_vm(current), id, Some(&email));
             }
             host.sync_slot_metadata(id, &email);
             if let Some(lc) = host.lifecycle_summary(id) {
@@ -747,9 +973,9 @@ pub async fn build_probe_one(
     let mut persisted: Option<String> = None;
     if let Some(p) = &profile {
         let t = js::str_or_empty(p.get("account_tier"));
-        host.set_account_tier(&account_id, &t, "profile");
-        host.persist_account_tier(id, &t, "profile").await;
-        persisted = Some(t);
+        if can_persist && apply_profile_tier(host, id, &account_id, &t).await {
+            persisted = Some(t);
+        }
     } else if complete && (result_tier == "pro" || result_tier == "max") {
         let t = host.guard_usage_tier(&result_tier, rate_limit_tier.as_deref());
         host.set_account_tier(&account_id, &t, "usage");
@@ -769,7 +995,7 @@ pub async fn build_probe_one(
         let cur = host.vm(id).unwrap_or_else(|| vm.clone());
         synced = host.sync_tier_concurrency(&cur, id, t);
     }
-    let vm_view = if org_disabled || synced {
+    let vm_view = if refreshable || org_disabled || synced || saved_sub.is_some() {
         host.vm(id).unwrap_or_else(|| vm.clone())
     } else {
         vm.clone()
@@ -870,8 +1096,23 @@ pub async fn build_probe_one(
         "usage_scope_missing": result.get("usage_scope_missing") == Some(&Value::Bool(true)),
         "credential_scope_required": or_null(result.get("credential_scope_required")),
     });
-    // Display metadata separate from the authoritative probe (`last_probe_check`).
-    if let Some(mut checked) = host.account(&account_id) {
+    save_probe_check(host, &account_id, &data);
+    json!({ "ok": true, "data": data })
+}
+
+fn save_probe_check(host: &dyn ProbeHost, account_id: &str, data: &Value) {
+    if let Some(mut checked) = host.account(account_id) {
+        if let Some(previous) = checked
+            .pointer("/unified/last_probe_check/at")
+            .and_then(Value::as_str)
+            .and_then(js::date_parse)
+            && data["probed_at"]
+                .as_str()
+                .and_then(js::date_parse)
+                .is_none_or(|at| at < previous)
+        {
+            return;
+        }
         if !checked.get("unified").is_some_and(Value::is_object) {
             checked["unified"] = json!({});
         }
@@ -893,7 +1134,6 @@ pub async fn build_probe_one(
         });
         host.save_account(&checked);
     }
-    json!({ "ok": true, "data": data })
 }
 
 /// `buildProbeAll({ hop, force })`: one `buildProbeOne` per slot in list order.
@@ -991,7 +1231,7 @@ impl ActiveUsageQuery {
             );
         }
         let id = js::str_or_empty(vm.get("id"));
-        let account_id = s(js::get(vm.get("claude"), "account_uuid")).unwrap_or_else(|| id.clone());
+        let account_id = account_session_key_for_vm(vm);
         let key = format!(
             "{project_key}:{id}:{account_id}{}",
             if force_reconcile { ":force" } else { "" }
@@ -1083,10 +1323,23 @@ async fn run_active(
     let exec = host.exec(vm);
     let started = host.now_ms();
     let gens = host.reset_generations(account_id);
-    let result = crate::usage_probe::probe_vm_usage(ports, &exec, false, 30_000, None).await;
-    if let Some(p) = result.get("subscription_profile").filter(|p| !p.is_null()) {
-        host.persist_subscription_profile(id, p).await;
+    let mut result = crate::usage_probe::probe_vm_usage(ports, &exec, false, 30_000, None).await;
+    let changed = || answer(409, "account_changed", "账号或组织已变更，请重新查询");
+    let Some(settled) = settled_account(host, id, vm, &result) else {
+        return changed();
+    };
+    let gens = if settled == account_id {
+        gens
+    } else {
+        host.ensure_account(&settled, id, None, None, &json!(0));
+        Value::Null
+    };
+    let account_id = settled.as_str();
+    if host.org_disabled(&result) && !mark_org_disabled(host, id, vm, &result, account_id).await {
+        return changed();
     }
+    let saved = persist_probe_profile(host, vm, id, &result, started).await;
+    adopt_verified_plan(host, id, &mut result);
     if is_official_usage_rate_limited(&result) {
         host.ingest_active(account_id, &result, started, &gens, false, false);
         return answer(429, "usage_rate_limited", "官方额度查询限流，请稍后重试");
@@ -1113,6 +1366,9 @@ async fn run_active(
             "can_force_reconcile": false, "settle_remaining_ms": 0,
         })
     });
+    if saved.is_some() {
+        save_probe_check(host, account_id, &result);
+    }
     cache.clear(Some(account_id));
     let mut data = Map::new();
     data.insert("vm_id".into(), json!(id));
@@ -1131,66 +1387,6 @@ async fn run_active(
         data.insert(k.into(), cal.get(k).cloned().unwrap_or(Value::Null));
     }
     json!({ "status": 200, "body": { "ok": true, "data": Value::Object(data) } })
-}
-
-/// `resolveUsageWindows({ accountQuota, accountId, vmId, exec, vm, usageCache, probe })` → `(listed, source)`.
-/// `listed_of` is the panel's `listQuotaFromHeaders(unified)`; `windows_empty` its `usageWindowsEmpty`.
-pub async fn resolve_usage_windows(
-    host: &dyn ProbeHost,
-    ports: &dyn UsagePorts,
-    cache: &UsageCache,
-    vm: &Value,
-    account_id: &str,
-    listed_of: &(dyn Fn(Option<&Value>) -> Value + Send + Sync),
-    windows_empty: &(dyn Fn(&Value) -> bool + Send + Sync),
-) -> (Value, String) {
-    let id = js::str_or_empty(vm.get("id"));
-    let acc = match host.account(account_id) {
-        Some(a) => Some(a),
-        None => {
-            host.ensure_account(account_id, &id, None, None, &json!(0));
-            host.account(account_id)
-        }
-    };
-    let unified = js::get(acc.as_ref(), "unified")
-        .cloned()
-        .unwrap_or(json!({}));
-    let listed = listed_of(Some(&unified));
-    if !windows_empty(&listed) {
-        return (listed, "extra".into());
-    }
-    if !should_hop_official_usage(Some(&unified), host.now_ms() as f64, true, false) {
-        return (listed, "extra".into());
-    }
-    let exec = host.exec(vm);
-    let fetched = cache
-        .load(
-            account_id,
-            || async {
-                let started = host.now_ms();
-                let gens = host.reset_generations(account_id);
-                let probed = probe_account(ports, &exec, false, None, None).await;
-                Fetched {
-                    result: probed,
-                    meta: Some(FetchMeta {
-                        started_at: Some(started),
-                        reset_generations: Some(gens),
-                    }),
-                }
-            },
-            false,
-            false,
-        )
-        .await;
-    if !fetched.result.is_object() || is_official_usage_rate_limited(&fetched.result) {
-        return (listed, "extra".into());
-    }
-    host.ingest_oauth_usage(account_id, &fetched.result, fetched.meta.as_ref());
-    let next = host.account(account_id).or(acc);
-    (
-        listed_of(js::get(next.as_ref(), "unified")),
-        "oauth-usage".into(),
-    )
 }
 
 #[cfg(test)]

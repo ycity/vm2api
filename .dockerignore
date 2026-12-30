@@ -15,15 +15,12 @@ data
 **/*.dek
 docs/images
 test
-legacy/node/test
-scripts/ci
+tools/*
+!tools/dubias
 patches
 .local
 local-src
 skills
-src/lib/oauth/auth.js
-legacy/node/src/lib/oauth/auth.js
-worker/bin
 target
 *.md
 !README.md

@@ -5,24 +5,31 @@
 //! `gpt-6-luna`, and `gpt-5.6-luna`):
 //!
 //! - **Signal 1 (Primary — upstream HTTP response headers)**:
-//!   - Normal frontier models (`*-astra`, `*-sol`): upstream returns
+//!   - Healthy frontier models tested above (`gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.1-sol`) return
 //!     `x-codex-safety-buffering-enabled: true` (and typically
 //!     `x-codex-safety-buffering-faster-model: gpt-6-luna`).
 //!   - Degraded frontier models silently routed to `luna`: both headers are **absent**.
 //! - **Signal 2 (Cross-check — upstream SSE `response.created` / `response.completed` or JSON
 //!   `response.top_p`, ONLY when the inbound request did not explicitly specify `top_p`)**:
-//!   - Normal `*-astra` (`gpt-6.3-astra`, `gpt-6.2-astra`): upstream returns `top_p == 1.0`.
-//!   - Degraded `*-astra` (`luna` fallback): upstream returns `top_p == 0.98` while
+//!   - Healthy `gpt-6.3-astra` and `gpt-6.2-astra` return `top_p == 1.0`.
+//!   - On `luna` fallback these models return `top_p == 0.98` while
 //!     `response.model` still echoes `"gpt-6.3-astra"`.
 //!
-//! **Zero-false-positive invariants**:
-//! - `*-sol` (`gpt-6.1-sol`, `gpt-6.2-sol`) natively returns `top_p == 0.98` even when healthy,
-//!   so `Sol` NEVER uses `top_p == 0.98` as a degradation signal — only Signal 1 on HTTP responses.
+//! **False-positive safeguards**:
+//! - Healthy `gpt-6-astra` returned `top_p == 0.98` on all 32 sampled WS turns without
+//!   caller-specified `top_p`. Its HTTP headers are unverified, so skip both transports.
+//! - `*-sol` (`gpt-6.1-sol` natively returns `top_p == 0.98` even when healthy, while healthy
+//!   `gpt-6.2-sol` returns `top_p == 1.0`) NEVER uses `top_p == 0.98` as a standalone degradation
+//!   signal — primary detection relies on Signal 1 on HTTP responses. However, when
+//!   `x-codex-safety-buffering-enabled` is absent while `observed_top_p == 1.0` (and the caller
+//!   did not explicitly specify `top_p`), `Sol` mirrors `Astra` and stays conservative (`None`),
+//!   because `luna` fallback returns `top_p == 0.98`, never `1.0`.
 //! - Direct `*-luna` (`gpt-6-luna`, `gpt-5.6-luna`), image models, and lightweight/other models
 //!   are classified as [`CodexModelClass::NotApplicable`] and NEVER marked degraded.
-//! - WebSocket turns (`x-codex-transport: ws-new | ws-reused`, or 101 upgrade headers) lack
-//!   per-turn HTTP safety-buffering headers, so WS turns rely solely on Signal 2 for `*-astra`
-//!   and return `None` (inconclusive) for `*-sol`.
+//! - WebSocket turns (`x-codex-transport: ws-new | ws-reused`, 101 upgrade headers,
+//!   `x-codex-websocket-max-message-bytes`, or `kin-codex-kernel` `x-tap-turn-timing` with
+//!   `"transport":"websocket"`) lack per-turn HTTP safety-buffering headers, so WS turns rely
+//!   solely on Signal 2 for `AstraFrontier` and return `None` (inconclusive) for `*-sol`.
 
 use gateway_proto::sse::parse_sse_frame_event;
 use http::HeaderMap;
@@ -40,7 +47,9 @@ const TOP_P_EPSILON: f64 = 0.001;
 pub enum CodexModelClass {
     /// `gpt-6.3-astra`, `gpt-6.2-astra`, etc.: Signal 1 (HTTP header) + Signal 2 (`top_p`).
     AstraFrontier,
-    /// `gpt-6.1-sol`, `gpt-6.2-sol`, etc.: Signal 1 (HTTP header) ONLY (`top_p` is natively 0.98).
+    /// `gpt-6.1-sol`, `gpt-6.2-sol`, etc.: Signal 1 (HTTP header) primary; `top_p == 0.98` is
+    /// never treated as degraded on its own, while `top_p == 1.0` conservatively vetoes
+    /// `safety_buffering_absent` (mirroring `AstraFrontier`).
     SolFrontier,
     /// `*-luna`, image models, mini/nano/spark, and unverified models: never passively judged.
     NotApplicable,
@@ -213,6 +222,13 @@ pub fn classify_codex_model(model: &str) -> CodexModelClass {
         .unwrap_or(no_provider);
     let base = base.strip_suffix("-fast").unwrap_or(base);
 
+    // Healthy WS turns also return 0.98. Skip passive detection for this model only;
+    // other Astra/Sol traffic and audio probes still check the account. If healthy HTTP
+    // samples confirm x-codex-safety-buffering-enabled, use SolFrontier for header checks.
+    if base == "gpt-6-astra" {
+        return CodexModelClass::NotApplicable;
+    }
+
     // Explicit exclusions: direct luna, image, audio/realtime, and lightweight tiers.
     if has_model_token(base, "luna")
         || has_model_token(base, "image")
@@ -261,25 +277,65 @@ pub fn strip_codex_safety_buffering_headers(headers: &mut HeaderMap) {
     headers.remove("x-codex-safety-buffering-faster-model");
 }
 
+#[derive(Deserialize)]
+struct TapTurnTimingTransport {
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    ws_reused: Option<bool>,
+}
+
+fn parse_tap_turn_timing_transport(
+    headers: &HeaderMap,
+) -> Option<(CodexTransportKind, &'static str)> {
+    let raw = header_str(headers, "x-tap-turn-timing")?;
+    let parsed = serde_json::from_str::<TapTurnTimingTransport>(raw).ok()?;
+    let transport = parsed.transport?.trim().to_ascii_lowercase();
+    if transport == "websocket" || transport.starts_with("ws") {
+        let label = match parsed.ws_reused {
+            Some(true) => "ws-reused",
+            Some(false) => "ws-new",
+            None => "ws",
+        };
+        Some((CodexTransportKind::WebSocket, label))
+    } else if transport.starts_with("http") {
+        Some((CodexTransportKind::Http, "http"))
+    } else {
+        None
+    }
+}
+
 /// Extract upstream HTTP / WS transport and safety-buffering header signals before sanitization.
 pub fn extract_codex_header_signals(headers: &HeaderMap) -> CodexHeaderSignals {
     let raw_transport = header_str(headers, "x-codex-transport")
         .or_else(|| header_str(headers, "x-codex-upstream-transport"));
+    let tap_timing_transport = parse_tap_turn_timing_transport(headers);
     let ws_upgrade_marker = headers.contains_key("sec-websocket-accept")
+        || headers.contains_key("x-codex-websocket-max-message-bytes")
         || header_str(headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
 
     let transport = if ws_upgrade_marker
         || raw_transport.is_some_and(|t| t.to_ascii_lowercase().starts_with("ws"))
-    {
+        || (raw_transport.is_none()
+            && matches!(
+                tap_timing_transport,
+                Some((CodexTransportKind::WebSocket, _))
+            )) {
         CodexTransportKind::WebSocket
     } else {
         CodexTransportKind::Http
     };
 
-    let transport_label = match (transport, raw_transport) {
-        (_, Some(t)) => t.to_ascii_lowercase(),
-        (CodexTransportKind::WebSocket, None) => "ws".to_owned(),
-        (CodexTransportKind::Http, None) => "http".to_owned(),
+    let transport_label = match (transport, raw_transport, tap_timing_transport) {
+        (_, Some(t), _) => t.to_ascii_lowercase(),
+        (CodexTransportKind::WebSocket, None, Some((CodexTransportKind::WebSocket, label))) => {
+            label.to_owned()
+        }
+        (CodexTransportKind::WebSocket, None, _) => "ws".to_owned(),
+        (CodexTransportKind::Http, None, Some((CodexTransportKind::Http, label))) => {
+            label.to_owned()
+        }
+        (CodexTransportKind::Http, None, _) => "http".to_owned(),
     };
 
     let safety_buffering_enabled =
@@ -502,12 +558,22 @@ impl CodexDegradedCell {
                         "safety_buffering_false",
                         "HTTP 响应返回 x-codex-safety-buffering-enabled: false".to_owned(),
                     )),
-                    None if sig.has_upstream_http_headers => Some((
-                        true,
-                        "safety_buffering_absent",
-                        "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
-                            .to_owned(),
-                    )),
+                    None if sig.has_upstream_http_headers => {
+                        if observed_top_p.is_some_and(top_p_is_normal) {
+                            // Cross-check disagreement: header absent while top_p == 1.0
+                            // (e.g., healthy `gpt-6.2-sol` where upstream omitted the header or
+                            // a UDS/WS kernel turn lacked `x-codex-transport`). `luna` fallback
+                            // returns `top_p == 0.98`, never `1.0`, so stay conservative.
+                            None
+                        } else {
+                            Some((
+                                true,
+                                "safety_buffering_absent",
+                                "HTTP 响应缺少 x-codex-safety-buffering-enabled 头 (sol 疑似降级)"
+                                    .to_owned(),
+                            ))
+                        }
+                    }
                     None => None,
                 },
             },
@@ -632,15 +698,52 @@ impl CodexDegradedCell {
     }
 }
 
-/// Detect whether an inbound request is an active `openai-degraded` audio probe (whose session id
-/// uses the `audio-probe-` prefix).
-pub fn is_openai_degraded_audio_probe(headers: &HeaderMap, session_key: Option<&str>) -> bool {
-    let hdr = headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    hdr.is_some_and(|s| s.starts_with("audio-probe-"))
-        || session_key.is_some_and(|s| s.trim().starts_with("audio-probe-"))
+fn is_internal_probe_session(raw: &str) -> bool {
+    let s = raw.trim();
+    s.starts_with("audio-probe-")
+        || s.starts_with("pelican-probe-")
+        || s.starts_with("dubias-probe-")
+        || s.starts_with("kin-test-")
+}
+
+/// Whether the request carries an internal probe session id. Any client can send one, so this only
+/// decides what to redact; see [`is_internal_probe`] for trust decisions.
+pub fn has_probe_session(headers: &HeaderMap, session_key: Option<&str>) -> bool {
+    ["x-session-id", "session-id"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_internal_probe_session)
+    }) || session_key.is_some_and(is_internal_probe_session)
+}
+
+/// Whether the request is an active probe sent by the gateway itself (master key pinned to a
+/// slot), excluded from passive real-traffic degradation accounting. A probe session id alone
+/// never exempts a client's own traffic.
+pub fn is_internal_probe(
+    api_key: &gateway_store::ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    session_key: Option<&str>,
+) -> bool {
+    crate::unified::is_panel_diagnostics_request(api_key, headers)
+        && has_probe_session(headers, session_key)
+}
+
+/// The probe may carry an administrator's uploaded clip: its bytes never go into request logs or
+/// evidence captures.
+pub(crate) fn redact_probe_audio(body: &Value) -> Value {
+    match body {
+        Value::String(s) if s.starts_with("data:audio/") => {
+            Value::String(format!("…[audio {} bytes]", s.len()))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_probe_audio).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_probe_audio(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +783,8 @@ mod tests {
         );
         // Never flag direct luna, image, mini/nano/spark, or unverified legacy models.
         for model in [
+            "gpt-6-astra",
+            "openai/gpt-6-astra-fast:high",
             "gpt-6-luna",
             "gpt-5.6-luna",
             "openai/gpt-6-luna",
@@ -831,6 +936,22 @@ mod tests {
     #[test]
     fn ws_astra_uses_top_p_and_respects_explicit_request_top_p() {
         let ws_hdrs = hdrs(&[("x-codex-transport", "ws-new"), ("upgrade", "websocket")]);
+        let unverified = CodexDegradedCell::new(
+            "vm-ws",
+            "acc-ws",
+            "req-ws-0",
+            "gpt-6-astra",
+            &ws_hdrs,
+            false,
+            false,
+            None,
+        );
+        let observation = unverified.and_then(|cell| {
+            cell.observe_frame(br#"{"model":"gpt-6-astra","top_p":0.98}"#);
+            cell.finalize_once()
+        });
+        assert!(observation.is_none());
+
         // Degraded astra on WS without explicit caller top_p
         let cell_deg = CodexDegradedCell::new(
             "vm-ws",
@@ -939,5 +1060,332 @@ mod tests {
             cell.finalize_once().is_none(),
             "missing header contradicted by top_p=1.0 must stay inconclusive"
         );
+    }
+
+    #[test]
+    fn only_pinned_master_key_probes_are_excluded_from_passive_accounting() {
+        let key = |role: &str| gateway_store::ApiKeyAuthRecord {
+            role: role.into(),
+            ..Default::default()
+        };
+        for sid in [
+            "audio-probe-vm-1-abc",
+            "pelican-probe-vm-1-xyz",
+            "dubias-probe-123",
+            "kin-test-vm-1",
+        ] {
+            for name in ["x-session-id", "session-id"] {
+                let pinned = hdrs(&[(name, sid), ("x-kin-vm", "vm-1")]);
+                assert!(is_internal_probe(&key("master"), &pinned, None));
+                // The same headers from a client key stay real traffic.
+                assert!(!is_internal_probe(&key("user"), &pinned, Some(sid)));
+            }
+        }
+        assert!(!is_internal_probe(
+            &key("master"),
+            &hdrs(&[("x-session-id", "user-session-123"), ("x-kin-vm", "vm-1")]),
+            Some("user-session-123")
+        ));
+    }
+
+    #[test]
+    fn sol_missing_http_header_with_top_p_1_0_is_inconclusive_never_false_positive() {
+        // Matches live `codex-uds` kernel turns on healthy `gpt-6.2-sol`: upstream HTTP headers
+        // such as `x-request-id` are present, `x-codex-transport` and
+        // `x-codex-safety-buffering-enabled` are absent, and SSE returns `top_p: 1.0`.
+        let missing_hdrs = hdrs(&[("x-request-id", "req_sol_no_sb")]);
+        let healthy_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-ok",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        healthy_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        assert!(
+            healthy_cell.finalize_once().is_none(),
+            "healthy gpt-6.2-sol with top_p=1.0 and missing safety-buffering header must stay inconclusive"
+        );
+
+        // If the caller explicitly specified `top_p=1.0`, do not let caller top_p veto header absence.
+        let caller_top_p_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-explicit",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        caller_top_p_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        let obs_explicit = caller_top_p_cell
+            .finalize_once()
+            .expect("explicit caller top_p must not suppress header-absent verdict");
+        assert!(obs_explicit.degraded);
+        assert_eq!(obs_explicit.reason, "safety_buffering_absent");
+
+        // Actual degradation on `gpt-6.2-sol` (luna fallback returns top_p=0.98 + missing header)
+        // must still be flagged as degraded.
+        let degraded_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-deg",
+            "gpt-6.2-sol",
+            &missing_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        degraded_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":0.98}}\n\n",
+        );
+        let obs_deg = degraded_cell
+            .finalize_once()
+            .expect("degraded gpt-6.2-sol with top_p=0.98 must still be detected");
+        assert!(obs_deg.degraded);
+        assert_eq!(obs_deg.reason, "safety_buffering_absent");
+
+        // Explicit `x-codex-safety-buffering-enabled: false` remains authoritative even with top_p=1.0.
+        let false_hdrs = hdrs(&[
+            ("x-codex-transport", "http-sse"),
+            ("x-codex-safety-buffering-enabled", "false"),
+        ]);
+        let explicit_false_cell = CodexDegradedCell::new(
+            "vm-sol-62",
+            "acc-sol-62",
+            "req-sol-62-false",
+            "gpt-6.2-sol",
+            &false_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        explicit_false_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.2-sol\",\"top_p\":1.0}}\n\n",
+        );
+        let obs_false = explicit_false_cell
+            .finalize_once()
+            .expect("explicit safety-buffering=false must still be detected");
+        assert!(obs_false.degraded);
+        assert_eq!(obs_false.reason, "safety_buffering_false");
+    }
+
+    #[test]
+    fn uds_kernel_ws_new_headers_are_classified_as_websocket_avoiding_sol_false_positive() {
+        // Matches live `kin-codex-kernel` UDS response head on a fresh WebSocket turn:
+        // `x-codex-transport` / `upgrade` / `sec-websocket-accept` are absent, while
+        // `cf-ray`, `x-oai-request-id`, `x-codex-websocket-max-message-bytes`, and
+        // `x-tap-turn-timing` (`"transport":"websocket","ws_reused":false`) are present.
+        let ws_new_hdrs = hdrs(&[
+            ("cf-ray", "a6df3fedbf8190c2-EWR"),
+            ("x-oai-request-id", "ef7fa475-7c00-4e27-b641-a14bb1602b58"),
+            ("x-codex-websocket-max-message-bytes", "268435456"),
+            (
+                "x-tap-turn-timing",
+                r#"{"transport":"websocket","ws_reused":false,"ws_handshakes":1}"#,
+            ),
+        ]);
+        let sig = extract_codex_header_signals(&ws_new_hdrs);
+        assert_eq!(sig.transport, CodexTransportKind::WebSocket);
+        assert_eq!(sig.transport_label, "ws-new");
+        assert!(!sig.has_upstream_http_headers);
+
+        // Healthy `gpt-6.1-sol` (native `top_p == 0.98`) on a WS-new turn must stay inconclusive.
+        let sol_cell = CodexDegradedCell::new(
+            "vm-sol-61",
+            "acc-sol-61",
+            "req-sol-61-ws-new",
+            "gpt-6.1-sol",
+            &ws_new_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        sol_cell.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.1-sol\",\"top_p\":0.98}}\n\n",
+        );
+        assert!(
+            sol_cell.finalize_once().is_none(),
+            "gpt-6.1-sol on kin-codex-kernel WS-new turn must not trigger safety_buffering_absent"
+        );
+
+        // `gpt-6.3-astra` on the same WS-new headers still records normal `top_p_1_0` and
+        // degraded `top_p_098` with accurate `ws-new` transport label.
+        let astra_ok = CodexDegradedCell::new(
+            "vm-astra-63",
+            "acc-astra-63",
+            "req-astra-63-ws-new-ok",
+            "gpt-6.3-astra",
+            &ws_new_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        astra_ok.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"top_p\":1.0}}\n\n",
+        );
+        let obs_ok = astra_ok.finalize_once().unwrap();
+        assert!(!obs_ok.degraded);
+        assert_eq!(obs_ok.reason, "top_p_1_0");
+        assert_eq!(obs_ok.transport, "ws-new");
+
+        let astra_deg = CodexDegradedCell::new(
+            "vm-astra-63",
+            "acc-astra-63",
+            "req-astra-63-ws-new-deg",
+            "gpt-6.3-astra",
+            &ws_new_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        astra_deg.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"top_p\":0.98}}\n\n",
+        );
+        let obs_deg = astra_deg.finalize_once().unwrap();
+        assert!(obs_deg.degraded);
+        assert_eq!(obs_deg.reason, "top_p_098");
+        assert_eq!(obs_deg.transport, "ws-new");
+    }
+
+    #[test]
+    fn uds_kernel_ws_handshake_header_alone_and_ws_reused_timing_are_classified_as_websocket() {
+        // 1. Handshake header `x-codex-websocket-max-message-bytes` alone (no `x-tap-turn-timing`).
+        let handshake_only = hdrs(&[
+            ("cf-ray", "a6df3fedbf8190c2-EWR"),
+            ("x-oai-request-id", "req-ws-handshake-only"),
+            ("x-codex-websocket-max-message-bytes", "268435456"),
+        ]);
+        let sig_hs = extract_codex_header_signals(&handshake_only);
+        assert_eq!(sig_hs.transport, CodexTransportKind::WebSocket);
+        assert_eq!(sig_hs.transport_label, "ws");
+        assert!(!sig_hs.has_upstream_http_headers);
+
+        let sol_hs = CodexDegradedCell::new(
+            "vm-sol-61",
+            "acc-sol-61",
+            "req-sol-61-hs",
+            "gpt-6.1-sol",
+            &handshake_only,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        sol_hs.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.1-sol\",\"top_p\":0.98}}\n\n",
+        );
+        assert!(sol_hs.finalize_once().is_none());
+
+        // 2. Reused WebSocket turn carries `x-tap-turn-timing` with `ws_reused: true` only.
+        let ws_reused = hdrs(&[(
+            "x-tap-turn-timing",
+            r#"{"transport":"websocket","ws_reused":true,"ws_handshakes":0}"#,
+        )]);
+        let sig_reused = extract_codex_header_signals(&ws_reused);
+        assert_eq!(sig_reused.transport, CodexTransportKind::WebSocket);
+        assert_eq!(sig_reused.transport_label, "ws-reused");
+        assert!(!sig_reused.has_upstream_http_headers);
+
+        let astra_reused = CodexDegradedCell::new(
+            "vm-astra-63",
+            "acc-astra-63",
+            "req-astra-63-ws-reused",
+            "gpt-6.3-astra",
+            &ws_reused,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        astra_reused.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\",\"top_p\":1.0}}\n\n",
+        );
+        let obs = astra_reused.finalize_once().unwrap();
+        assert!(!obs.degraded);
+        assert_eq!(obs.reason, "top_p_1_0");
+        assert_eq!(obs.transport, "ws-reused");
+    }
+
+    #[test]
+    fn uds_kernel_http_timing_preserves_sol_http_degradation_detection() {
+        let http_ok_hdrs = hdrs(&[
+            ("cf-ray", "a6df3c7f5e296480-EWR"),
+            ("x-oai-request-id", "8aed6db6-e7a3-4052-830d-5db2552298d3"),
+            ("x-codex-plan-type", "pro"),
+            ("x-codex-safety-buffering-enabled", "true"),
+            ("x-codex-safety-buffering-faster-model", "gpt-6-luna"),
+            (
+                "x-tap-turn-timing",
+                r#"{"transport":"http","ws_reused":null,"http_headers_ms":914}"#,
+            ),
+        ]);
+        let sig_ok = extract_codex_header_signals(&http_ok_hdrs);
+        assert_eq!(sig_ok.transport, CodexTransportKind::Http);
+        assert_eq!(sig_ok.transport_label, "http");
+        assert!(sig_ok.has_upstream_http_headers);
+
+        let sol_ok = CodexDegradedCell::new(
+            "vm-sol-61",
+            "acc-sol-61",
+            "req-sol-61-http-ok",
+            "gpt-6.1-sol",
+            &http_ok_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        sol_ok.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.1-sol\",\"top_p\":0.98}}\n\n",
+        );
+        let obs_ok = sol_ok.finalize_once().unwrap();
+        assert!(!obs_ok.degraded);
+        assert_eq!(obs_ok.reason, "safety_buffering_enabled");
+        assert_eq!(obs_ok.transport, "http");
+
+        // Genuine degraded HTTP response on `gpt-6.1-sol` (safety-buffering absent) is still caught.
+        let http_deg_hdrs = hdrs(&[
+            ("cf-ray", "a6df3c7f5e296480-EWR"),
+            ("x-oai-request-id", "8aed6db6-e7a3-4052-830d-5db2552298d3"),
+            ("x-codex-plan-type", "pro"),
+            (
+                "x-tap-turn-timing",
+                r#"{"transport":"http","ws_reused":null,"http_headers_ms":914}"#,
+            ),
+        ]);
+        let sol_deg = CodexDegradedCell::new(
+            "vm-sol-61",
+            "acc-sol-61",
+            "req-sol-61-http-deg",
+            "gpt-6.1-sol",
+            &http_deg_hdrs,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        sol_deg.observe_frame(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.1-sol\",\"top_p\":0.98}}\n\n",
+        );
+        let obs_deg = sol_deg.finalize_once().unwrap();
+        assert!(obs_deg.degraded);
+        assert_eq!(obs_deg.reason, "safety_buffering_absent");
+        assert_eq!(obs_deg.transport, "http");
     }
 }

@@ -23,6 +23,7 @@ use tokio::sync::oneshot;
 pub struct GateToken(pub u64);
 
 struct GateWaiter {
+    parent: Option<ScopedSessionKey>,
     waiter_id: u64,
     tx: oneshot::Sender<GateToken>,
 }
@@ -85,19 +86,9 @@ impl SessionGateTable {
         self.gates.len()
     }
 
-    /// Read-only snapshot of live waiter counts per busy gate, for observability only.
-    /// Returns `(gate_key, busy, live_waiter_count)` for every gate that currently holds
-    /// an in-flight session; waiter counts are taken after pruning closed channels so
-    /// abandoned waiters are not overcounted. Never blocks acquisitions: each entry is
-    /// visited under its own shard lock, mirroring `peek`.
-    pub fn busy_gate_waiters(&self) -> Vec<(ScopedSessionKey, bool, usize)> {
-        let mut out = Vec::with_capacity(self.gates.len());
-        for entry in self.gates.iter() {
-            let state = entry.value();
-            let live = state.waiters.iter().filter(|w| !w.tx.is_closed()).count();
-            out.push((entry.key().clone(), state.holder.is_some(), live));
-        }
-        out
+    pub(crate) fn holder_without_waiters(&self, key: &ScopedSessionKey) -> Option<GateToken> {
+        let state = self.gates.get(key)?;
+        state.holder.filter(|_| state.waiters.is_empty())
     }
 
     /// Record a rejected gate wait due to zero remaining caller budget.
@@ -137,6 +128,30 @@ impl SessionGateTable {
         queue_max: u32,
         timeout_ms: u64,
     ) -> Result<GateHoldGuard, ScheduleError> {
+        self.acquire_for_parent(key, None, no_queue, queue_max, timeout_ms)
+            .await
+    }
+
+    pub(crate) fn queued_sessions(&self) -> Vec<(ScopedSessionKey, Option<ScopedSessionKey>)> {
+        let mut sessions = Vec::new();
+        for gate in self.gates.iter() {
+            for waiter in &gate.waiters {
+                if gate.holder.is_some() && !waiter.tx.is_closed() {
+                    sessions.push((gate.key().clone(), waiter.parent.clone()));
+                }
+            }
+        }
+        sessions
+    }
+
+    pub(crate) async fn acquire_for_parent(
+        self: &Arc<Self>,
+        key: &ScopedSessionKey,
+        parent_id: Option<&str>,
+        no_queue: bool,
+        queue_max: u32,
+        timeout_ms: u64,
+    ) -> Result<GateHoldGuard, ScheduleError> {
         let wait_rx = {
             // Single shard lock critical section: zero `.await`, zero nested locks.
             match self.gates.entry(key.clone()) {
@@ -170,7 +185,17 @@ impl SessionGateTable {
                     }
                     let waiter_id = self.alloc_waiter_id();
                     let (tx, rx) = oneshot::channel();
-                    state.waiters.push_back(GateWaiter { waiter_id, tx });
+                    let parent = parent_id
+                        .filter(|p| !p.is_empty() && *p != key.session_id.as_str())
+                        .map(|p| ScopedSessionKey {
+                            session_id: p.into(),
+                            ..key.clone()
+                        });
+                    state.waiters.push_back(GateWaiter {
+                        waiter_id,
+                        tx,
+                        parent,
+                    });
                     (waiter_id, rx)
                 }
             }
@@ -352,6 +377,7 @@ mod tests {
         stale_rx.close();
         if let Some(mut state) = table.gates.get_mut(&key) {
             state.waiters.push_back(GateWaiter {
+                parent: None,
                 waiter_id: 999_999,
                 tx: stale_tx,
             });

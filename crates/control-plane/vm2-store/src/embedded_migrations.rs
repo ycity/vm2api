@@ -1,4 +1,4 @@
-// Every file of migrations/ (001..045), embedded byte for byte from the single
+// Every file of migrations/ (001..068), embedded byte for byte from the single
 // source of truth. build.rs fails the build when this list and that directory disagree.
 pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("001_init.sql", include_str!("../../../../migrations/001_init.sql")),
@@ -49,4 +49,24 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("046_codex_grant.sql", include_str!("../../../../migrations/046_codex_grant.sql")),
     ("047_codex_penalty_grant.sql", include_str!("../../../../migrations/047_codex_penalty_grant.sql")),
     ("048_codex_health_grant.sql", include_str!("../../../../migrations/048_codex_health_grant.sql")),
+    ("049_remove_system_refusal_chunks.sql", include_str!("../../../../migrations/049_remove_system_refusal_chunks.sql")),
+    ("050_scheduler_session_seats.sql", include_str!("../../../../migrations/050_scheduler_session_seats.sql")),
+    ("051_scheduler_sticky_callers.sql", include_str!("../../../../migrations/051_scheduler_sticky_callers.sql")),
+    ("052_scheduler_stand_in.sql", include_str!("../../../../migrations/052_scheduler_stand_in.sql")),
+    ("053_scheduler_seat_retirement.sql", include_str!("../../../../migrations/053_scheduler_seat_retirement.sql")),
+    ("054_scheduler_seat_generations.sql", include_str!("../../../../migrations/054_scheduler_seat_generations.sql")),
+    ("055_codex_drain_order.sql", include_str!("../../../../migrations/055_codex_drain_order.sql")),
+    ("056_scheduler_admission.sql", include_str!("../../../../migrations/056_scheduler_admission.sql")),
+    ("057_request_quota_holds.sql", include_str!("../../../../migrations/057_request_quota_holds.sql")),
+    ("058_proxies_retired_for.sql", include_str!("../../../../migrations/058_proxies_retired_for.sql")),
+    ("059_image_key_all_resources.sql", include_str!("../../../../migrations/059_image_key_all_resources.sql")),
+    ("060_claude_session_trust.sql", include_str!("../../../../migrations/060_claude_session_trust.sql")),
+    ("061_key_resource_scope.sql", include_str!("../../../../migrations/061_key_resource_scope.sql")),
+    ("062_gemini_model_test.sql", include_str!("../../../../migrations/062_gemini_model_test.sql")),
+    ("063_request_recovery.sql", include_str!("../../../../migrations/063_request_recovery.sql")),
+    ("064_execution_board_epochs.sql", include_str!("../../../../migrations/064_execution_board_epochs.sql")),
+    ("065_account_remediation.sql", include_str!("../../../../migrations/065_account_remediation.sql")),
+    ("066_api_endpoint_max_concurrency.sql", include_str!("../../../../migrations/066_api_endpoint_max_concurrency.sql")),
+    ("067_request_commit_order.sql", include_str!("../../../../migrations/067_request_commit_order.sql")),
+    ("068_pool_zero_inject_thinking_signature.sql", include_str!("../../../../migrations/068_pool_zero_inject_thinking_signature.sql")),
 ];

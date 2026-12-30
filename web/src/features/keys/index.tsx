@@ -1,23 +1,28 @@
-import { lazy, Suspense, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ApiKeyItem } from '@/types/panel-keys'
 import {
-  ArrowRight,
   BarChart3,
   Copy,
   Eye,
-  Network,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
-import { fmtNum } from '@/lib/format'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { sessionToken } from '@/lib/session'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -29,7 +34,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   Table,
@@ -50,16 +63,11 @@ import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
-import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
-import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
-import {
-  SCHEDULER_POOLS_KEY,
-  schedulerPoolsQueryOptions,
-} from '@/features/pools/queries'
-import { usersQueryOptions } from '@/features/users/queries'
+import { SCHEDULER_POOLS_KEY } from '@/features/pools/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { quotaLevel } from '@/features/vm/vm-brief-model'
 import {
   keyExpiryText,
   keyIsDead,
@@ -70,38 +78,101 @@ import {
   maskApiKeyItem,
   plaintextFromPayload,
 } from './key-format'
-import { KeyLimitsDialog } from './key-limits-dialog'
-import type { KeyLimitsDraft } from './key-payload'
+import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
+import type { KeyDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
+import { KEY_PLATFORM_LABELS, keyScopeView } from './key-scope'
 
 // 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
 const KeyStatsDialog = lazy(() =>
   import('./key-stats-dialog').then((m) => ({ default: m.KeyStatsDialog }))
 )
 
+// 编辑窗口只在点开时加载。
+const KeyLimitsDialog = lazy(() =>
+  import('./key-limits-dialog').then((m) => ({ default: m.KeyLimitsDialog }))
+)
+
+type Editor = {
+  /** 每次打开换一个，让窗口重新挂载，不留上次的草稿。 */
+  seq: number
+  open: boolean
+  /** 打开时的快照；null = 创建。 */
+  item: ApiKeyItem | null
+  image: boolean
+  name: string
+}
+
+type ScopeFilter = 'any' | 'all' | 'scoped' | 'image' | 'legacy'
+const SCOPE_FILTERS: [ScopeFilter, string][] = [
+  ['any', '所有范围'],
+  ['all', '全部可用'],
+  ['scoped', '指定范围'],
+  ['image', '生图专属'],
+  ['legacy', '旧配置'],
+]
+
+function filterKind(k: ApiKeyItem, isAdmin: boolean): ScopeFilter | 'unknown' {
+  const view = keyScopeView(k, isAdmin)
+  if (view.kind === 'scope') return view.all ? 'all' : 'scoped'
+  return view.kind
+}
+
 async function payload(
-  draft: KeyLimitsDraft,
-  mode: 'create' | 'edit',
+  draft: KeyDraft,
+  initial: ApiKeyItem | null,
   isAdmin: boolean
 ) {
   const session = sessionToken()
-  const { keyLimitsPayload } = await import('./key-payload')
+  const { keyPayload } = await import('./key-payload')
   if (session !== sessionToken())
     throw new Error('登录状态已改变，请重新打开密钥编辑器')
-  return JSON.stringify(keyLimitsPayload(draft, mode, { isAdmin }))
+  return JSON.stringify(keyPayload(draft, { isAdmin, initial }))
 }
 
-export function KeysPage() {
+/** 一把密钥能做的操作。表格行和手机面板用的是同一份。 */
+export type KeyActions = {
+  busy: boolean
+  copying: boolean
+  rotating: boolean
+  onView: () => void
+  onCopy: () => void
+  onRotate: (trigger: HTMLElement | null) => void
+  onEdit: () => void
+  onStats: (trigger: HTMLElement | null) => void
+  onToggle: (trigger: HTMLElement | null) => void
+  onReset: (trigger: HTMLElement | null) => void
+  onDelete: (trigger: HTMLElement | null) => void
+}
+
+export type KeysView = {
+  loading: boolean
+  error: Error | null
+  onRetry: () => void
+  isAdmin: boolean
+  /** 还没筛选时有几把。 */
+  total: number
+  shown: ApiKeyItem[]
+  search: string
+  onSearch: (search: string) => void
+  filter: ScopeFilter
+  onFilter: (filter: ScopeFilter) => void
+  onCreate: (image?: boolean) => void
+  actionsFor: (item: ApiKeyItem) => KeyActions
+}
+
+/** `view` 换掉整页的排版，数据、操作和弹窗不变。 */
+export function KeysPage({
+  view: View,
+}: { view?: ComponentType<KeysView> } = {}) {
   const qc = useQueryClient()
   const q = useQuery(apiKeysQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
-  const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
-  const [createOpen, setCreateOpen] = useState(false)
-  const [editId, setEditId] = useState('')
-  const [startImage, setStartImage] = useState(false)
+  const [editor, setEditor] = useState<Editor | null>(null)
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<ScopeFilter>('any')
   const [disableId, setDisableId] = useState('')
-  const [editSnapshot, setEditSnapshot] = useState<ApiKeyItem | null>(null)
   const [statsId, setStatsId] = useState('')
   // 首次打开后保持挂载，关闭动画照常播放。
   const [statsOpened, setStatsOpened] = useState(false)
@@ -140,27 +211,19 @@ export function KeysPage() {
       else next.delete(id)
       return next
     })
-  const dialogOpen = createOpen || !!editId
-  // 密钥列表本身不展示单台 VM 名称，仅在打开创建/编辑绑定弹窗或密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
+  // 密钥列表本身不展示单台 VM 名称，仅在打开密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
   const vms = useQuery({
     ...vmsListQueryOptions(),
-    enabled: dialogOpen || !!statsId,
+    enabled: !!statsId,
   })
   const vmItems = vms.data?.items || []
-  const channels = useQuery({
-    ...apiEndpointsQueryOptions(),
-    enabled: isAdmin && dialogOpen,
-  })
-  const users = useQuery({
-    ...usersQueryOptions(),
-    enabled: isAdmin && dialogOpen,
-  })
-  const gemini = useQuery({
-    ...geminiInventoryOptions(),
-    enabled: isAdmin && dialogOpen,
-  })
   const keys = q.data?.keys || []
-  const editing = editSnapshot
+  const needle = search.trim().toLowerCase()
+  const shown = keys.filter(
+    (k) =>
+      (k.name || k.id).toLowerCase().includes(needle) &&
+      (filter === 'any' || filterKind(k, isAdmin) === filter)
+  )
   const rotating = keys.find((k) => k.id === rotateId) || null
   const resetting = keys.find((k) => k.id === resetId) || null
   const refresh = () =>
@@ -170,18 +233,20 @@ export function KeysPage() {
       qc.invalidateQueries({ queryKey: ['panel', 'image-models'] }),
     ])
 
+  const closeEditor = () => setEditor((e) => e && { ...e, open: false })
+
   const create = useMutation({
-    mutationFn: async (draft: KeyLimitsDraft) => {
+    mutationFn: async (draft: KeyDraft) => {
       return api<unknown>('/api/panel/api-keys', {
         method: 'POST',
-        body: await payload(draft, 'create', isAdmin),
+        body: await payload(draft, null, isAdmin),
       })
     },
     onSuccess: async (data) => {
       const key = plaintextFromPayload(data)
-      setCreateOpen(false)
+      closeEditor()
       if (key) {
-        setRevealed({ title: '已生成', name: draftName(data), key })
+        setRevealed({ title: '密钥已创建', name: draftName(data), key })
       } else {
         toast.success('已创建')
       }
@@ -192,23 +257,23 @@ export function KeysPage() {
 
   const edit = useMutation({
     mutationFn: async ({
-      id,
+      item,
       draft,
     }: {
-      id: string
-      draft: KeyLimitsDraft
+      item: ApiKeyItem
+      draft: KeyDraft
     }) => {
-      return api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
+      return api(`/api/panel/api-keys/${encodeURIComponent(item.id)}`, {
         method: 'PATCH',
         headers: draft.imageVersion
           ? { 'If-Match': `"${draft.imageVersion}"` }
           : undefined,
-        body: await payload(draft, 'edit', isAdmin),
+        body: await payload(draft, item, isAdmin),
       })
     },
     onSuccess: async () => {
-      toast.success('密钥已更新')
-      setEditId('')
+      toast.success('密钥已保存')
+      closeEditor()
       await refresh()
     },
     onError: (error: Error) => {
@@ -272,7 +337,7 @@ export function KeysPage() {
     onSuccess: async (data) => {
       const key = plaintextFromPayload(data)
       setRotateId('')
-      if (key) setRevealed({ title: '已换新', name: draftName(data), key })
+      if (key) setRevealed({ title: '密钥已换新', name: draftName(data), key })
       else toast.success('已换新')
       await refresh()
     },
@@ -324,6 +389,19 @@ export function KeysPage() {
     }
   }
 
+  const openEditor = (next: Partial<Editor> = {}) => {
+    create.reset()
+    edit.reset()
+    setEditor((e) => ({
+      item: null,
+      image: false,
+      name: '',
+      ...next,
+      open: true,
+      seq: (e?.seq ?? 0) + 1,
+    }))
+  }
+
   const askConfirm = (
     set: (id: string) => void,
     id: string,
@@ -333,175 +411,81 @@ export function KeysPage() {
     set(id)
   }
 
-  return (
-    <PageHeader
-      title={VIEW_TITLES.keys}
-      description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
-      extra={
-        <Button
-          onClick={() => {
-            create.reset?.()
-            setStartImage(false)
-            setCreateOpen(true)
-          }}
-        >
-          <Plus aria-hidden='true' />
-          生成密钥
-        </Button>
+  const actionsFor = (k: ApiKeyItem): KeyActions => ({
+    busy: busyIds.has(k.id),
+    copying: copyIds.has(k.id),
+    rotating: rotate.isPending && rotate.variables === k.id,
+    onView: () => void openPlain(k, false),
+    onCopy: () => void openPlain(k, true),
+    onRotate: (el) => askConfirm(setRotateId, k.id, el),
+    onEdit: () => openEditor({ item: k }),
+    onStats: (el) => {
+      statsReturnFocusRef.current = { el, closing: false }
+      setStatsId(k.id)
+    },
+    onToggle: (el) => {
+      if (k.status !== 'disabled') {
+        askConfirm(setDisableId, k.id, el)
+        return
       }
-    >
-      {isAdmin ? (
-        <div className='mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card/70 px-4 py-3'>
-          <div className='flex items-start gap-2.5'>
-            <Network
-              className='mt-0.5 size-4 shrink-0 text-primary'
-              aria-hidden
-            />
-            <div>
-              <div className='text-sm font-medium'>
-                分组池管理已迁移至独立工作台
-                {pools.data ? `（当前 ${pools.data.length} 个分组池）` : ''}
-              </div>
-              <p className='text-xs text-muted-foreground'>
-                支持 Anthropic / OpenAI / Google / API
-                全平台建池、权重等级编排、双级粘性与 Anthropic System Prompt
-                隔离。在下方创建或编辑密钥可直接绑定默认池与允许池列表。
-              </p>
-            </div>
-          </div>
-          <Button asChild size='sm' variant='outline'>
-            <Link to='/pools'>
-              前往分组池
-              <ArrowRight className='size-3.5' />
-            </Link>
-          </Button>
-        </div>
-      ) : null}
-      <QueryGate
-        loading={q.isLoading}
-        error={q.error}
-        onRetry={() => void q.refetch()}
-        skeleton={<TableSkeleton rows={8} columns={8} />}
-      >
-        {keys.length === 0 ? (
-          <EmptyState
-            reason='尚无密钥。协议密钥只能调 /v1。'
-            actionLabel='生成密钥'
-            onAction={() => {
-              create.reset()
-              setStartImage(false)
-              setCreateOpen(true)
+      setRowFlag(setBusyIds, k.id, true)
+      toggle.mutate({
+        id: k.id,
+        enable: true,
+        version: k.image_config_version,
+      })
+    },
+    onReset: (el) => askConfirm(setResetId, k.id, el),
+    onDelete: (el) => askConfirm(setDelId, k.id, el),
+  })
+
+  const dialogs = (
+    <>
+      {editor ? (
+        <Suspense
+          fallback={
+            <Dialog
+              open={editor.open}
+              onOpenChange={(open) => {
+                if (!open) closeEditor()
+              }}
+            >
+              <DialogContent aria-busy='true' className='sm:max-w-2xl'>
+                <DialogTitle>
+                  {editor.item ? '编辑密钥' : '创建密钥'}
+                </DialogTitle>
+                <Skeleton className='h-64 w-full' />
+              </DialogContent>
+            </Dialog>
+          }
+        >
+          <KeyLimitsDialog
+            key={editor.seq}
+            open={editor.open}
+            onOpenChange={(open) => {
+              if (!open) closeEditor()
             }}
+            initial={editor.item}
+            startImage={editor.image}
+            startName={editor.name}
+            isAdmin={isAdmin}
+            defaultConcurrency={q.data?.default_key_concurrency}
+            pending={create.isPending || edit.isPending}
+            saveError={editor.item ? edit.error : create.error}
+            onSubmit={(draft) =>
+              editor.item
+                ? edit.mutate({ item: editor.item, draft })
+                : create.mutate(draft)
+            }
+            onReissue={(name) =>
+              openEditor({
+                image: editor.item?.key_mode !== 'image_only',
+                name,
+              })
+            }
           />
-        ) : (
-          <Table aria-label='API 密钥列表'>
-            <TableHeader>
-              <TableRow>
-                <TableHead>名称</TableHead>
-                <TableHead>Key</TableHead>
-                <TableHead>分类</TableHead>
-                <TableHead>状态</TableHead>
-                <TableHead>额度</TableHead>
-                <TableHead>限制</TableHead>
-                <TableHead>过期</TableHead>
-                <TableHead className='text-right'>
-                  <span className='sr-only'>操作</span>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {keys.map((k) => (
-                <KeyRow
-                  key={k.id}
-                  item={k}
-                  busy={busyIds.has(k.id)}
-                  copying={copyIds.has(k.id)}
-                  rotating={rotate.isPending && rotate.variables === k.id}
-                  onView={() => void openPlain(k, false)}
-                  onCopy={() => void openPlain(k, true)}
-                  onRotate={(el) => askConfirm(setRotateId, k.id, el)}
-                  onEdit={() => {
-                    edit.reset()
-                    setEditSnapshot(k)
-                    setEditId(k.id)
-                  }}
-                  onStats={(el) => {
-                    statsReturnFocusRef.current = { el, closing: false }
-                    setStatsId(k.id)
-                  }}
-                  onToggle={(el) => {
-                    if (k.status !== 'disabled') {
-                      askConfirm(setDisableId, k.id, el)
-                      return
-                    }
-                    setRowFlag(setBusyIds, k.id, true)
-                    toggle.mutate({
-                      id: k.id,
-                      enable: true,
-                      version: k.image_config_version,
-                    })
-                  }}
-                  onReset={(el) => askConfirm(setResetId, k.id, el)}
-                  onDelete={(el) => askConfirm(setDelId, k.id, el)}
-                />
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </QueryGate>
-      <KeyLimitsDialog
-        mode='create'
-        isAdmin={isAdmin}
-        startImage={startImage}
-        saveError={create.error}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        pending={create.isPending}
-        vms={vmItems}
-        vmsReady={vms.isSuccess && !vms.isFetching}
-        vmsError={vms.isError}
-        pools={isAdmin ? pools.data || [] : undefined}
-        poolsLoading={pools.isPending}
-        poolsError={pools.isError}
-        channels={isAdmin ? channels.data?.items || [] : undefined}
-        channelsLoading={channels.isPending}
-        channelsError={channels.isError}
-        users={isAdmin ? users.data?.items || [] : undefined}
-        geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
-        onSubmit={(draft) => create.mutate(draft)}
-      />
-      <KeyLimitsDialog
-        mode='edit'
-        isAdmin={isAdmin}
-        saveError={edit.error}
-        onReissue={() => {
-          setEditId('')
-          create.reset()
-          setStartImage(editing?.key_mode !== 'image_only')
-          setCreateOpen(true)
-        }}
-        open={!!editId}
-        onOpenChange={(open) => {
-          if (!open) setEditId('')
-        }}
-        initial={editing}
-        vms={vmItems}
-        vmsReady={vms.isSuccess && !vms.isFetching}
-        vmsError={vms.isError}
-        pools={isAdmin ? pools.data || [] : undefined}
-        poolsLoading={pools.isPending}
-        poolsError={pools.isError}
-        channels={isAdmin ? channels.data?.items || [] : undefined}
-        channelsLoading={channels.isPending}
-        channelsError={channels.isError}
-        users={isAdmin ? users.data?.items || [] : undefined}
-        geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
-        pending={edit.isPending}
-        onSubmit={(draft) => {
-          if (!editId) return
-          edit.mutate({ id: editId, draft })
-        }}
-      />
+        </Suspense>
+      ) : null}
       <KeyRevealDialog value={revealed} onClose={() => setRevealed(null)} />
       <ConfirmDialog
         open={!!disableId}
@@ -511,7 +495,7 @@ export function KeysPage() {
         returnFocusRef={confirmReturnFocusRef}
         title={`停用密钥「${keys.find((k) => k.id === disableId)?.name || disableId}」`}
         desc='停用后使用该密钥的新请求将被拒绝。'
-        confirmText='停用'
+        confirmText='停用密钥'
         destructive
         isLoading={toggle.isPending}
         handleConfirm={() => {
@@ -564,8 +548,8 @@ export function KeysPage() {
         }}
         returnFocusRef={confirmReturnFocusRef}
         title='换新密钥'
-        desc={`${rotating?.name || rotateId} · 这条密钥建库时只留了哈希，明文取不回来。换新会立刻让旧值失效（客户端会收到 401），名称 / 分类 / 并发 / 额度 / 统计都保留。`}
-        confirmText='换新'
+        desc={`换新「${rotating?.name || rotateId}」后，旧密钥立即失效，正在使用它的客户端会收到 401。范围、额度和统计都保留。`}
+        confirmText='换新密钥'
         cancelBtnText='取消'
         isLoading={rotate.isPending}
         handleConfirm={() => {
@@ -606,7 +590,7 @@ export function KeysPage() {
         returnFocusRef={confirmReturnFocusRef}
         title='删除密钥'
         desc='删除后立即失效，客户端再用该 key 将收到 401。'
-        confirmText='删除'
+        confirmText='删除密钥'
         cancelBtnText='取消'
         destructive
         isLoading={remove.isPending}
@@ -617,7 +601,222 @@ export function KeysPage() {
           }
         }}
       />
+    </>
+  )
+
+  const view: KeysView = {
+    loading: q.isLoading,
+    error: q.error,
+    onRetry: () => void q.refetch(),
+    isAdmin,
+    total: keys.length,
+    shown,
+    search,
+    onSearch: setSearch,
+    filter,
+    onFilter: setFilter,
+    onCreate: (image = false) => openEditor({ image }),
+    actionsFor,
+  }
+  if (View) {
+    return (
+      <>
+        <View {...view} />
+        {dialogs}
+      </>
+    )
+  }
+
+  return (
+    <PageHeader
+      title={VIEW_TITLES.keys}
+      description={KEYS_DESCRIPTION}
+      extra={
+        <>
+          {isAdmin ? (
+            <Button
+              variant='outline'
+              onClick={() => openEditor({ image: true })}
+            >
+              <RowIcon d={ICON.image} className='size-4' />
+              创建生图密钥
+            </Button>
+          ) : null}
+          <Button onClick={() => openEditor()}>
+            <Plus aria-hidden='true' />
+            创建密钥
+          </Button>
+        </>
+      }
+    >
+      <KeyResults view={view}>
+        <div className='overflow-hidden rounded-xl border bg-card'>
+          <Table aria-label='API 密钥列表'>
+            <TableHeader>
+              <TableRow>
+                <TableHead className='ps-3'>名称</TableHead>
+                <TableHead>能用什么</TableHead>
+                <TableHead>状态</TableHead>
+                <TableHead>额度</TableHead>
+                <TableHead>有效期</TableHead>
+                <TableHead className='text-right'>
+                  <span className='sr-only'>操作</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {shown.map((k) => (
+                <KeyRow
+                  key={k.id}
+                  item={k}
+                  isAdmin={isAdmin}
+                  {...actionsFor(k)}
+                />
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      </KeyResults>
+      {dialogs}
     </PageHeader>
+  )
+}
+
+export const KEYS_DESCRIPTION =
+  '客户端使用 sk-vm- 密钥，勿将主控密钥写入环境变量。'
+
+export function KeyResults({
+  view,
+  mobile,
+  children,
+}: {
+  view: KeysView
+  mobile?: boolean
+  children: ReactNode
+}) {
+  const {
+    loading,
+    error,
+    onRetry,
+    total,
+    shown,
+    search,
+    onSearch,
+    filter,
+    onFilter,
+    onCreate,
+  } = view
+  return (
+    <QueryGate
+      loading={loading}
+      error={error}
+      onRetry={onRetry}
+      skeleton={<TableSkeleton rows={8} columns={mobile ? 1 : 6} />}
+    >
+      {total ? (
+        <search aria-label='筛选密钥' className={mobile ? 'm-stick' : 'mb-3'}>
+          <div className='flex gap-2'>
+            <label className='relative flex min-w-0 flex-1 items-center md:max-w-70'>
+              <Search
+                aria-hidden
+                className='pointer-events-none absolute start-3 size-4 text-muted-foreground'
+              />
+              <Input
+                type='search'
+                aria-label='搜索密钥'
+                placeholder='搜索名称'
+                className='ps-9 max-md:h-11'
+                value={search}
+                onChange={(e) => onSearch(e.target.value)}
+              />
+            </label>
+            <Select
+              value={filter}
+              onValueChange={(v) => onFilter(v as ScopeFilter)}
+            >
+              <SelectTrigger
+                aria-label='按可用范围筛选'
+                className='max-md:data-[size=default]:h-11 md:w-32'
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {SCOPE_FILTERS.map(([value, label]) => (
+                  <SelectItem key={value} value={value}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </search>
+      ) : null}
+      {shown.length ? (
+        children
+      ) : total ? (
+        <EmptyState
+          reason='没有符合条件的密钥。'
+          actionLabel='清除筛选条件'
+          onAction={() => {
+            onSearch('')
+            onFilter('any')
+          }}
+        />
+      ) : (
+        <EmptyState
+          reason='还没有密钥。客户端用密钥调用本项目的模型，填个名称就能创建。'
+          actionLabel='创建密钥'
+          onAction={() => onCreate()}
+        />
+      )}
+    </QueryGate>
+  )
+}
+
+/** 两端都以剩余量画条，避免额度用完反而显示满格。 */
+export function KeyQuota({ item }: { item: ApiKeyItem }) {
+  const used = keyQuotaPct(item)
+  if (used == null)
+    return (
+      <span className='text-xs text-muted-foreground'>
+        {keyQuotaLabel(item)}
+      </span>
+    )
+  const left = 100 - used
+  const level = quotaLevel(left)
+  const requests = Number(item.quota_requests || 0)
+  const usd = Number(item.quota_usd || 0)
+  const parts = [
+    usd ? fmtUsd(Math.max(0, usd - Number(item.quota_usd_used || 0)), 2) : null,
+    requests
+      ? `${fmtNum(Math.max(0, requests - Number(item.quota_used || 0)))} 次`
+      : null,
+  ].filter(Boolean)
+  return (
+    <span className='flex flex-wrap items-center gap-2 text-[13px] tabular-nums'>
+      <Progress
+        value={left}
+        aria-label={`${item.name || item.id} 剩余额度`}
+        className='min-w-12 flex-1 bg-[var(--track)]'
+        indicatorClassName={
+          level === 'out'
+            ? 'bg-[var(--status-bad-solid)]'
+            : level === 'low'
+              ? 'bg-[var(--status-warn-solid)]'
+              : 'bg-[var(--status-ok-solid)]'
+        }
+      />
+      <b
+        className={cn(
+          'font-semibold',
+          level === 'out'
+            ? 'text-[var(--status-bad)]'
+            : level === 'low' && 'text-[var(--status-warn)]'
+        )}
+      >
+        剩 {parts.join('、')}
+      </b>
+    </span>
   )
 }
 
@@ -633,25 +832,9 @@ function draftName(payload: unknown): string | undefined {
   return undefined
 }
 
-function RowIcon({ d }: { d: string }) {
-  return (
-    <svg
-      viewBox='0 0 24 24'
-      fill='none'
-      stroke='currentColor'
-      strokeWidth={2}
-      strokeLinecap='round'
-      strokeLinejoin='round'
-      className='size-3.5 shrink-0'
-      aria-hidden='true'
-    >
-      <path d={d} />
-    </svg>
-  )
-}
-
 function KeyRow({
   item,
+  isAdmin,
   busy,
   copying,
   rotating,
@@ -663,69 +846,48 @@ function KeyRow({
   onToggle,
   onReset,
   onDelete,
-}: {
-  item: ApiKeyItem
-  busy: boolean
-  copying: boolean
-  rotating: boolean
-  onView: () => void
-  onCopy: () => void
-  onRotate: (trigger: HTMLElement | null) => void
-  onEdit: () => void
-  onStats: (trigger: HTMLElement | null) => void
-  onToggle: (trigger: HTMLElement | null) => void
-  onReset: (trigger: HTMLElement | null) => void
-  onDelete: (trigger: HTMLElement | null) => void
-}) {
+}: { item: ApiKeyItem; isAdmin: boolean } & KeyActions) {
   const moreRef = useRef<HTMLButtonElement>(null)
   const active = item.status !== 'disabled'
   const expiry = keyExpiryText(item)
-  const pct = keyQuotaPct(item)
   const conc = Number(item.max_concurrency || 0)
   const rpm = Number(item.rpm || 0)
   const models = keyModelsText(item)
   const keyLabel = item.name || item.id
   return (
-    <TableRow className={cn(keyIsDead(item) && 'bg-destructive/10')}>
-      <TableCell>
-        <div className='font-medium'>{item.name || 'default'}</div>
-        <div className='text-xs text-muted-foreground'>
-          {scopeText(item)}
-          {' · '}
-          {fmtNum(item.requests || 0)} 请求
-          {item.inflight ? ` · ${item.inflight} 进行中` : ''}
+    <TableRow className={cn(keyIsDead(item) && 'bg-muted/50')}>
+      <TableCell className='ps-3 whitespace-normal'>
+        <div className='font-medium break-words'>{item.name || 'default'}</div>
+        <code className='font-mono text-xs text-muted-foreground'>
+          {maskApiKeyItem(item)}
+        </code>
+      </TableCell>
+      <TableCell className='whitespace-normal'>
+        <ScopeTags item={item} isAdmin={isAdmin} />
+        <div
+          className='mt-1 text-xs text-muted-foreground'
+          title={models.title}
+        >
+          {[
+            conc ? `${conc} 并发` : '并发不限',
+            rpm ? `RPM ${rpm}` : 'RPM 不限',
+            item.key_mode === 'image_only' ? '' : models.text,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </div>
-      </TableCell>
-      <TableCell>
-        <code className='font-mono text-xs'>{maskApiKeyItem(item)}</code>
-      </TableCell>
-      <TableCell>
-        {item.category === 'api'
-          ? 'API'
-          : item.category === 'all'
-            ? '全部'
-            : 'OAuth'}
       </TableCell>
       <TableCell>
         <StatusMark tone={keyStatusTone(item)} />
       </TableCell>
-      <TableCell className='min-w-[120px]'>
-        <div className='text-xs'>{keyQuotaLabel(item)}</div>
-        {pct != null ? (
-          <Progress
-            value={pct}
-            aria-label={`${keyLabel} 额度使用率`}
-            className='mt-1 h-1.5'
-          />
+      <TableCell className='min-w-40'>
+        <KeyQuota item={item} />
+        {item.quota_requests || item.quota_usd ? (
+          <div className='text-xs tabular-nums'>已用 {keyQuotaLabel(item)}</div>
         ) : null}
-      </TableCell>
-      <TableCell className='text-xs'>
-        {conc ? `${conc} 并发` : '并发不限'} · {rpm ? `RPM ${rpm}` : 'RPM 不限'}
-        <div
-          className={cn(!models.title && 'text-muted-foreground')}
-          title={models.title}
-        >
-          {models.text}
+        <div className='mt-0.5 text-xs text-muted-foreground tabular-nums'>
+          {fmtNum(item.requests || 0)} 请求
+          {item.inflight ? ` · ${item.inflight} 进行中` : ''}
         </div>
       </TableCell>
       <TableCell
@@ -799,6 +961,16 @@ function KeyRow({
                   查看密钥
                 </DropdownMenuItem>
               ) : null}
+              {item.revealable ? (
+                <DropdownMenuItem
+                  aria-label={`换新密钥 ${keyLabel}`}
+                  disabled={busy}
+                  onSelect={() => onRotate(moreRef.current)}
+                >
+                  <RefreshCw aria-hidden='true' />
+                  换新密钥
+                </DropdownMenuItem>
+              ) : null}
               <DropdownMenuItem
                 aria-label={`查看统计 ${keyLabel}`}
                 disabled={busy}
@@ -842,32 +1014,86 @@ function KeyRow({
   )
 }
 
-function scopeText(item: ApiKeyItem): string {
-  if (item.key_mode === 'image_only')
-    return `生图专属 · ${item.image_billing?.mode === 'actual' ? '实际价' : item.image_billing?.mode === 'per_request' ? '按次' : '按张'} · ${item.allowed_pool_ids?.length ?? 0} 池`
-  const defaultPool = item.default_pool_id || item.vm_pool_id
-  const allowedCount = (item.allowed_pool_ids || []).length
-  if (item.pool_binding_mode === 'strict_pool' || defaultPool) {
-    const label =
-      item.default_pool_name || item.vm_pool_name || defaultPool || '未指定'
-    const extra = allowedCount > 1 ? ` +${allowedCount - 1} 池` : ''
-    const modeTag =
-      item.pool_binding_mode === 'strict_pool' ? '严格分组池' : '分组池'
-    return `${modeTag} · ${label}${extra}`
-  }
-  if (item.group_type === 'gemini') {
-    const envCount = item.allowed_gemini_envs?.length || 0
-    return envCount > 0 ? `Gemini · ${envCount} 环境` : 'Gemini · CRAGGemini'
-  }
-  const count = item.allowed_vms?.length || 0
-  const unpinnedMulti =
-    count === 0 &&
-    (item.category === 'all' || item.permission_tier === 'tenant')
-  if (item.group_type === 'anthropic')
-    return unpinnedMulti ? 'Anthropic' : `Anthropic · ${count} 台`
-  if (item.group_type === 'openai')
-    return unpinnedMulti ? 'OpenAI' : `OpenAI · ${count} 台`
-  if (item.permission_tier === 'resource' && count > 0)
-    return `资源级 · ${count} 台`
-  return '全局'
+const TAG =
+  'inline-flex min-h-6 max-w-full items-center gap-1 rounded-md border px-2 text-xs font-medium'
+
+export function ScopeTags({
+  item,
+  isAdmin,
+}: {
+  item: ApiKeyItem
+  isAdmin: boolean
+}) {
+  const view = keyScopeView(item, isAdmin)
+  if (view.kind === 'unknown')
+    return (
+      <span className='text-xs text-muted-foreground'>范围暂时读不出来</span>
+    )
+  if (view.kind === 'image')
+    return (
+      <div className='flex flex-wrap items-center gap-1.5 text-xs'>
+        <span className={cn(TAG, 'bg-card')}>
+          <RowIcon d={ICON.image} />
+          生图专属
+        </span>
+        {item.allowed_models?.length ?? 0} 个模型 ·{' '}
+        {item.pool_binding_mode === 'all_resources'
+          ? '全部可用账号'
+          : `${item.allowed_pool_ids?.length ?? 0} 个分组池`}{' '}
+        ·{' '}
+        {item.image_billing?.mode === 'actual'
+          ? '实际价'
+          : item.image_billing?.mode === 'per_request'
+            ? '按次'
+            : '按张'}
+      </div>
+    )
+  if (view.kind === 'legacy')
+    return (
+      <div className='flex flex-wrap items-center gap-1.5 text-xs'>
+        <span
+          className={cn(
+            TAG,
+            'border-(--status-caution)/40 bg-(--status-caution-bg) text-(--status-caution)'
+          )}
+        >
+          旧配置
+        </span>
+        {view.text}
+      </div>
+    )
+  if (!view.all && !view.platforms.length && !view.pools.length)
+    return (
+      <span className='text-xs text-(--status-caution)'>
+        没有可用资源，请求都会被拒绝
+      </span>
+    )
+  return (
+    <div className='flex flex-wrap items-center gap-1.5'>
+      {view.all ? (
+        <span
+          className={cn(
+            TAG,
+            'border-transparent bg-accent text-accent-foreground'
+          )}
+        >
+          全部可用
+        </span>
+      ) : null}
+      {view.platforms.map((p) => (
+        <span key={p} className={cn(TAG, 'bg-card')}>
+          <KeyPlatformIcon platform={p} className='size-3.5 shrink-0' />
+          {KEY_PLATFORM_LABELS[p]} 全部
+        </span>
+      ))}
+      {view.pools.map((p) => (
+        <span key={p.id} className={cn(TAG, 'border-dashed bg-card')}>
+          <span className='truncate'>{p.name}</span>
+        </span>
+      ))}
+      {view.hasChannels ? (
+        <span className='text-xs text-muted-foreground'>含 API 渠道</span>
+      ) : null}
+    </div>
+  )
 }

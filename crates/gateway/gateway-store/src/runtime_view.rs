@@ -2,9 +2,11 @@ use crate::auth::{current_time_ms, ms_to_iso, parse_iso_to_ms};
 use crate::cache::GatewayCache;
 use crate::config::StoreConfig;
 use crate::db::StoreDatabase;
+use crate::endpoint_proxy::{KeyEgress, ProxyDirectory};
 use crate::error::StoreError;
 use crate::models::{
-    ApiEndpointKeyRecord, ApiEndpointRecord, ModelStateRecord, RoutingSnapshot, VmRuntimeRecord,
+    ApiEndpointKeyRecord, ApiEndpointRecord, GeminiEnvHostProfile, ModelStateRecord,
+    RoutingSnapshot, VmRuntimeRecord,
 };
 use crate::traits::FleetSnapshotStore;
 use arc_swap::ArcSwap;
@@ -12,7 +14,7 @@ use compact_str::CompactString;
 use dashmap::DashMap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,13 +104,20 @@ struct RuntimeViewInner {
     project_root: PathBuf,
     routing_file: PathBuf,
     vms_dir: PathBuf,
-    routing: ArcSwap<RoutingSnapshot>,
+    routing: ArcSwap<RoutingViews>,
+    scheduler_routing: arc_swap::ArcSwapOption<RoutingSnapshot>,
     routing_sig: Mutex<Option<FileStatSig>>,
     routing_version: AtomicU64,
     vms: DashMap<CompactString, Arc<VmRuntimeRecord>>,
     vm_db_states: DashMap<CompactString, VmDbRuntimeOverlay>,
     vm_sigs: DashMap<PathBuf, FileStatSig>,
     api_endpoints: DashMap<CompactString, Arc<ApiEndpointRecord>>,
+    /// Risk scope views by node key, replaced whole by every topology sync.
+    scope_accounts: ArcSwap<HashMap<String, Arc<serde_json::Value>>>,
+    /// Probed models of the Google accounts by node key, replaced whole by a topology sync.
+    gemini_models: ArcSwap<HashMap<String, Arc<Vec<String>>>>,
+    /// Runtime OS/home profiles of Gemini host environments by node key (`gemini_env:*`).
+    gemini_host_profiles: ArcSwap<HashMap<String, Arc<GeminiEnvHostProfile>>>,
     file_cache: DashMap<PathBuf, CachedFileEntry>,
     watched_dirs: Mutex<HashSet<PathBuf>>,
     /// Parent dirs of newly cached files waiting for an inotify watch. They are registered off
@@ -128,11 +137,45 @@ struct RuntimeViewInner {
 ///
 /// Guarantees ZERO per-request synchronous disk I/O on hot paths.
 pub struct RuntimeViewStore {
+    pub overlay: std::sync::OnceLock<Arc<dyn crate::KeyScopeOverlay>>,
     inner: Arc<RuntimeViewInner>,
     db: Option<StoreDatabase>,
 }
 
+struct RoutingViews {
+    source: Arc<RoutingSnapshot>,
+    vendors: [Arc<RoutingSnapshot>; 3],
+}
+
+impl RoutingSnapshot {
+    pub fn for_vendor(self: &Arc<Self>, vendor: &str) -> Arc<Self> {
+        if self.raw.get("vendors").is_none() {
+            return self.clone();
+        }
+        Arc::new(Self {
+            version: self.version,
+            loaded_at_ms: self.loaded_at_ms,
+            raw: vm2_core::routing::vendors::project(&self.raw, vendor),
+        })
+    }
+}
+
+impl RoutingViews {
+    fn new(snapshot: RoutingSnapshot) -> Self {
+        let source = Arc::new(snapshot);
+        let vendors = vm2_core::routing::vendors::NAMES.map(|name| source.for_vendor(name));
+        Self { source, vendors }
+    }
+}
+
 impl RuntimeViewStore {
+    pub fn scheduler_routing(&self) -> Option<Arc<RoutingSnapshot>> {
+        self.inner.scheduler_routing.load_full()
+    }
+
+    pub fn record_scheduler_routing(&self, snapshot: Arc<RoutingSnapshot>) {
+        self.inner.scheduler_routing.store(Some(snapshot));
+    }
     pub fn new(
         config: RuntimeViewConfig,
         db: Option<StoreDatabase>,
@@ -143,17 +186,21 @@ impl RuntimeViewStore {
             project_root: config.project_root,
             routing_file: config.routing_file,
             vms_dir,
-            routing: ArcSwap::from_pointee(RoutingSnapshot {
+            routing: ArcSwap::from_pointee(RoutingViews::new(RoutingSnapshot {
                 version: 0,
                 loaded_at_ms: current_time_ms(),
                 raw: serde_json::Value::Object(serde_json::Map::new()),
-            }),
+            })),
             routing_sig: Mutex::new(None),
+            scheduler_routing: arc_swap::ArcSwapOption::empty(),
             routing_version: AtomicU64::new(0),
             vms: DashMap::new(),
             vm_db_states: DashMap::new(),
             vm_sigs: DashMap::new(),
             api_endpoints: DashMap::new(),
+            scope_accounts: ArcSwap::default(),
+            gemini_models: ArcSwap::default(),
+            gemini_host_profiles: ArcSwap::default(),
             file_cache: DashMap::new(),
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
@@ -165,6 +212,7 @@ impl RuntimeViewStore {
         });
 
         let store = Arc::new(Self {
+            overlay: std::sync::OnceLock::new(),
             inner: Arc::clone(&inner),
             db,
         });
@@ -231,11 +279,20 @@ impl RuntimeViewStore {
                             notified.await;
                             continue;
                         }
-                        if do_ep {
-                            let _ = s.refresh_api_endpoints_from_db().await;
-                        }
+                        let ep_failed = do_ep
+                            && match s.refresh_api_endpoints_from_db().await {
+                                Ok(_) => false,
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "api endpoint refresh failed, keeping the last view");
+                                    true
+                                }
+                            };
                         if do_vm {
                             let _ = s.refresh_vm_runtime_states_from_db().await;
+                        }
+                        if ep_failed {
+                            drop(s);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     }
                 });
@@ -352,15 +409,19 @@ impl RuntimeViewStore {
         self.inner.poll_mtime_fallback();
     }
 
-    /// Manually upsert an `ApiEndpointRecord` into the in-memory view.
-    pub fn upsert_api_endpoint(&self, record: ApiEndpointRecord) {
-        self.inner
-            .api_endpoints
-            .insert(record.id.clone(), Arc::new(record));
+    /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
+    /// On error the last view stays and the refresh worker tries again: a proxy that was edited or
+    /// deleted must not stay in use until some later write.
+    pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
+        let res = self.reload_api_endpoints().await;
+        if res.is_err() {
+            self.inner.refresh_dirty_ep.store(true, Ordering::Release);
+            self.inner.refresh_wake.notify_one();
+        }
+        res
     }
 
-    /// Load hydrated `api_endpoints` + `api_endpoint_keys` + `api_endpoint_models` asynchronously from DB.
-    pub async fn refresh_api_endpoints_from_db(&self) -> Result<usize, StoreError> {
+    async fn reload_api_endpoints(&self) -> Result<usize, StoreError> {
         let Some(ref db) = self.db else {
             return Ok(self.inner.api_endpoints.len());
         };
@@ -452,7 +513,7 @@ impl RuntimeViewStore {
                     &self.inner.project_root,
                     vm_id.as_str(),
                     overlay,
-                    &routing.raw,
+                    &routing.source.raw,
                 );
                 self.inner.vms.insert(vm_id.clone(), Arc::new(rec));
             }
@@ -502,9 +563,47 @@ impl Drop for RuntimeViewStore {
     }
 }
 
+impl RuntimeViewStore {
+    /// Publish the risk scope view of every slot account, keyed by node key.
+    pub fn set_scope_accounts(&self, accounts: HashMap<String, Arc<serde_json::Value>>) {
+        self.inner.scope_accounts.store(Arc::new(accounts));
+    }
+
+    /// Publish the probed models of every Google account, keyed by node key.
+    pub fn set_gemini_models(&self, models: HashMap<String, Arc<Vec<String>>>) {
+        self.inner.gemini_models.store(Arc::new(models));
+    }
+
+    /// Publish the runtime OS/home profiles reported by the Gemini host (`POST /list`),
+    /// keyed by node key (`gemini_env:*`).
+    pub fn set_gemini_host_profiles(&self, profiles: HashMap<String, Arc<GeminiEnvHostProfile>>) {
+        self.inner.gemini_host_profiles.store(Arc::new(profiles));
+    }
+}
+
 impl FleetSnapshotStore for RuntimeViewStore {
+    fn scope_overlay(&self) -> Option<&dyn crate::KeyScopeOverlay> {
+        self.overlay.get().map(Arc::as_ref)
+    }
     fn routing(&self) -> Arc<RoutingSnapshot> {
-        self.inner.routing.load_full()
+        self.inner.routing.load().source.clone()
+    }
+
+    fn routing_for_vendor(
+        &self,
+        snapshot: Arc<RoutingSnapshot>,
+        vendor: &str,
+    ) -> Arc<RoutingSnapshot> {
+        let views = self.inner.routing.load();
+        if Arc::ptr_eq(&views.source, &snapshot)
+            && let Some(i) = vm2_core::routing::vendors::NAMES
+                .iter()
+                .position(|v| *v == vendor)
+        {
+            return views.vendors[i].clone();
+        }
+        // A save raced with classification. Keep the original request version.
+        snapshot.for_vendor(vendor)
     }
 
     fn routing_file_path(&self) -> Option<PathBuf> {
@@ -544,6 +643,22 @@ impl FleetSnapshotStore for RuntimeViewStore {
 
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
+    }
+
+    fn scope_account(&self, node_key: &str) -> Option<Arc<serde_json::Value>> {
+        self.inner.scope_accounts.load().get(node_key).cloned()
+    }
+
+    fn gemini_models(&self, node_key: &str) -> Option<Arc<Vec<String>>> {
+        self.inner.gemini_models.load().get(node_key).cloned()
+    }
+
+    fn gemini_host_profile(&self, node_key: &str) -> Option<Arc<GeminiEnvHostProfile>> {
+        self.inner
+            .gemini_host_profiles
+            .load()
+            .get(node_key)
+            .cloned()
     }
 }
 
@@ -634,13 +749,15 @@ impl RuntimeViewInner {
         };
         let version = self.routing_version.fetch_add(1, Ordering::AcqRel) + 1;
         *previous = Some(sig);
-        let inherited_dataplane_changed = inherited_kernel_dataplane(&self.routing.load().raw)
-            != inherited_kernel_dataplane(&parsed);
-        self.routing.store(Arc::new(RoutingSnapshot {
-            version,
-            loaded_at_ms: current_time_ms(),
-            raw: parsed,
-        }));
+        let inherited_dataplane_changed =
+            inherited_kernel_dataplane(&self.routing.load().source.raw)
+                != inherited_kernel_dataplane(&parsed);
+        self.routing
+            .store(Arc::new(RoutingViews::new(RoutingSnapshot {
+                version,
+                loaded_at_ms: current_time_ms(),
+                raw: parsed,
+            })));
         drop(previous);
         if inherited_dataplane_changed {
             // VM records that omit `dataplane` inherit `routing.inference.dataplane`: re-parse them.
@@ -692,7 +809,7 @@ impl RuntimeViewInner {
         let text = fs::read_to_string(path).ok()?;
         let val: serde_json::Value = serde_json::from_str(&text).ok()?;
         let routing = self.routing.load();
-        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.raw)?;
+        let mut rec = parse_vm_runtime_record(&self.project_root, &val, &routing.source.raw)?;
         let id = rec.vm_id.clone();
         if let Some(overlay) = self.vm_db_states.get(&id) {
             apply_vm_db_overlay(&mut rec, overlay.value());
@@ -848,22 +965,12 @@ pub fn parse_vm_runtime_record(
             .is_some_and(|s| s.eq_ignore_ascii_case("gemini"))
         || obj.get("gemini").is_some();
 
-    let is_codex = !is_gemini_env
-        && (obj
-            .get("platform")
-            .and_then(|v| v.as_str())
-            .map(|s| s.eq_ignore_ascii_case("openai"))
-            .unwrap_or(false)
-            || obj
-                .get("family")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("codex"))
-                .unwrap_or(false)
-            || obj
-                .get("codex_kernel")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            || obj.get("codex").is_some());
+    // Delegate Codex vs Claude classification to the canonical `normalizeVmKind` logic
+    // (`vm2_schedcfg::codex::is_codex_vm`) so Claude slots that still carry a leftover
+    // `"codex": {}` / `{"installation_id": ...}` / `{"has_access": false, ...}` field
+    // (e.g. after credential clear or legacy PG mirroring) are never misclassified as Codex
+    // and pointed at a nonexistent `codex-kernel.sock`.
+    let is_codex = !is_gemini_env && vm2_schedcfg::codex::is_codex_vm(val);
 
     let node_key = if is_gemini_env {
         CompactString::from(format!("gemini_env:{id}"))
@@ -980,15 +1087,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        obj.get("codex")
-            .and_then(|c| c.get("plan_type"))
-            .or_else(|| obj.get("plan_type"))
-            .or_else(|| obj.get("chatgpt_plan_type"))
-            .or_else(|| obj.get("account_tier"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
+        // A fresh login only carries `codex.chatgpt_plan_type` until its first usage refresh.
+        let codex = obj.get("codex");
+        [
+            codex.and_then(|c| c.get("plan_type")),
+            codex.and_then(|c| c.get("chatgpt_plan_type")),
+            obj.get("plan_type"),
+            obj.get("chatgpt_plan_type"),
+            obj.get("account_tier"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
@@ -1157,51 +1270,46 @@ pub fn parse_vm_runtime_record(
             .map(str::to_owned)
     };
 
-    // Effective slot OS family & workspace root from `computer_os` / `target_computer_os` /
-    // `machine_profile` / `fingerprint`. Matches `vm2-slot/src/kernel_config.rs` and CRAG
-    // `principal.rs:merge_dedicated_kvm_identity`: KVM CRAG slots only preserve a configured
-    // non-Linux OS (`darwin` / `win32`) when `computer_os`/`target_computer_os` or
-    // `slot_machine_profile_v1` is set AND the kernel version actually supports KVM non-Linux
-    // profiles (CRAG >= 6.0.34, crag#122). CRAG <= 6.0.33 (and unknown-version KVM CRAG slots)
-    // still lock KVM to Linux and discard stale non-Linux `work_root`.
-    let normalize_os_family = |raw: &str| -> Option<&'static str> {
+    // 3-OS emulation is retired: Linux Docker/KVM Claude VMs always coerce `slot_os_family`
+    // to `"linux"` and discard any stale macOS (`/Users/...`, `/Volumes/...`, `/Applications/...`,
+    // `/Library/...`) or Windows (`C:\...`, `\\...`) `work_root` / `machine_home` persisted on
+    // legacy `vms/*.json` records. Native (non-Docker, non-KVM) hosts preserve their real host OS.
+    let is_native_host = !is_kvm
+        && obj
+            .get("runtime")
+            .and_then(|r| {
+                r.as_str()
+                    .or_else(|| r.get("type").and_then(|v| v.as_str()))
+            })
+            .or_else(|| obj.get("runtime_type").and_then(|v| v.as_str()))
+            .is_some_and(|t| {
+                matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "native" | "host" | "host-kernel"
+                )
+            });
+    let parse_os_family_token = |raw: &str| -> Option<CompactString> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "linux" => Some("linux"),
-            "darwin" | "macos" | "osx" => Some("darwin"),
-            "win32" | "windows" | "win" => Some("win32"),
+            "linux" => Some(CompactString::const_new("linux")),
+            "darwin" | "macos" | "osx" => Some(CompactString::const_new("darwin")),
+            "win32" | "windows" | "win" => Some(CompactString::const_new("win32")),
             _ => None,
         }
     };
-    let normalize_computer_os_choice = |raw: &str| -> Option<&'static str> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some("auto"),
-            other => normalize_os_family(other),
-        }
+    let is_known_os_family = |raw: &str| -> bool {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "linux" | "darwin" | "macos" | "osx" | "win32" | "windows" | "win" | "auto"
+        )
     };
-    let parse_semver = |raw: &str| -> Option<(u64, u64, u64)> {
-        let core = raw
-            .trim()
-            .trim_start_matches(['v', 'V'])
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("");
-        let mut parts = core.split('.');
-        let maj = parts.next()?.parse::<u64>().ok()?;
-        let min = parts.next()?.parse::<u64>().ok()?;
-        let pat = parts.next()?.parse::<u64>().ok()?;
-        parts.next().is_none().then_some((maj, min, pat))
-    };
-    let path_matches_os = |path: &str, os: &str| -> bool {
+    let path_matches_linux = |path: &str| -> bool {
         let trimmed = path.trim();
         if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
             return false;
         }
         let b = trimmed.as_bytes();
-        let is_win = (b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && matches!(b[2], b'\\' | b'/'))
-            || trimmed.starts_with(r"\\");
+        let is_win =
+            (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || trimmed.contains('\\');
         let is_mac_users = trimmed.eq_ignore_ascii_case("/users")
             || trimmed
                 .get(..7)
@@ -1210,91 +1318,33 @@ pub fn parse_vm_runtime_record(
             || trimmed.starts_with("/Volumes/")
             || trimmed.starts_with("/Applications/")
             || trimmed.starts_with("/Library/");
-        let is_linux_home = trimmed == "/home"
-            || trimmed.starts_with("/home/")
-            || trimmed == "/root"
-            || trimmed.starts_with("/root/");
+        trimmed.starts_with('/') && !is_win && !is_mac
+    };
+    let path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+            return false;
+        }
         match os {
-            "win32" => is_win,
-            "darwin" => trimmed.starts_with('/') && !is_linux_home,
-            _ => trimmed.starts_with('/') && !is_mac,
+            "darwin" => {
+                trimmed
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/users/"))
+                    || trimmed.starts_with("/Volumes/")
+                    || trimmed.starts_with("/Applications/")
+                    || trimmed.starts_with("/Library/")
+            }
+            "win32" => {
+                let b = trimmed.as_bytes();
+                (b.len() >= 3
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && matches!(b[2], b'\\' | b'/'))
+                    || trimmed.starts_with(r"\\")
+            }
+            _ => path_matches_linux(trimmed),
         }
     };
-    let concrete_computer_os = obj
-        .get("target_computer_os")
-        .and_then(|v| v.as_str())
-        .and_then(normalize_os_family)
-        .or_else(|| {
-            obj.get("computer_os")
-                .and_then(|v| v.as_str())
-                .and_then(normalize_os_family)
-        });
-    let chose_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
-        obj.get(*k)
-            .and_then(|v| v.as_str())
-            .and_then(normalize_computer_os_choice)
-            .is_some()
-    });
-    let has_slot_machine_profile_cap = kernel_capabilities
-        .iter()
-        .any(|c| c.as_str() == "slot_machine_profile_v1");
-    let detected_kernel_semver = [
-        obj.get("workerStatus"),
-        obj.get("worker_status"),
-        obj.get("runtime"),
-        obj.get("kernel_installation"),
-        obj.get("kernel_installation")
-            .and_then(|k| k.get("manifest")),
-        Some(val),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|holder| {
-        [
-            "software_version",
-            "version",
-            "crag_version",
-            "kernel_version",
-            "release_version",
-        ]
-        .iter()
-        .find_map(|k| {
-            holder
-                .get(*k)
-                .and_then(|v| v.as_str())
-                .and_then(parse_semver)
-        })
-    });
-    let kvm_supports_non_linux_profile = if dataplane.eq_ignore_ascii_case("crag") {
-        (chose_computer_os || has_slot_machine_profile_cap)
-            && detected_kernel_semver.is_some_and(|v| v >= (6, 0, 34))
-    } else {
-        chose_computer_os
-            || has_slot_machine_profile_cap
-            || detected_kernel_semver.is_some_and(|v| v >= (5, 0, 2))
-    };
-    let raw_os_family = obj
-        .get("machine_profile")
-        .and_then(|m| m.get("os_family"))
-        .or_else(|| obj.get("fingerprint").and_then(|f| f.get("os_family")))
-        .or_else(|| obj.get("os_family"))
-        .and_then(|v| v.as_str())
-        .and_then(normalize_os_family);
-    let effective_os = if is_kvm {
-        if kvm_supports_non_linux_profile {
-            concrete_computer_os.or(raw_os_family).unwrap_or("linux")
-        } else {
-            "linux"
-        }
-    } else {
-        concrete_computer_os.or(raw_os_family).unwrap_or("linux")
-    };
-    let slot_os_family = if is_kvm || concrete_computer_os.is_some() || raw_os_family.is_some() {
-        Some(CompactString::const_new(effective_os))
-    } else {
-        None
-    };
-
     let mp_str = |key: &str| -> Option<&str> {
         obj.get("machine_profile")
             .and_then(|m| m.get(key))
@@ -1304,56 +1354,144 @@ pub fn parse_vm_runtime_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
+    let has_computer_os = ["target_computer_os", "computer_os"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(|v| v.as_str())
+            .is_some_and(is_known_os_family)
+    });
+    let raw_os_family_candidates = [
+        obj.get("host_os").and_then(|v| v.as_str()),
+        obj.get("runtime")
+            .and_then(|r| r.get("guest_platform"))
+            .and_then(|v| v.as_str()),
+        obj.get("os").and_then(|v| v.as_str()),
+        obj.get("platform").and_then(|v| v.as_str()),
+        obj.get("machine_profile")
+            .and_then(|m| m.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("fingerprint")
+            .and_then(|f| f.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("os_family").and_then(|v| v.as_str()),
+    ];
+    let has_raw_os_family = [
+        obj.get("host_os").and_then(|v| v.as_str()),
+        obj.get("runtime")
+            .and_then(|r| r.get("guest_platform"))
+            .and_then(|v| v.as_str()),
+        obj.get("machine_profile")
+            .and_then(|m| m.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("fingerprint")
+            .and_then(|f| f.get("os_family"))
+            .and_then(|v| v.as_str()),
+        obj.get("os_family").and_then(|v| v.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_known_os_family);
+    let slot_os_family = if is_native_host {
+        raw_os_family_candidates
+            .into_iter()
+            .flatten()
+            .find_map(parse_os_family_token)
+            .or_else(|| {
+                ["target_computer_os", "computer_os"].iter().find_map(|k| {
+                    obj.get(*k)
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_os_family_token)
+                })
+            })
+            .or_else(|| {
+                mp_str("machine_home")
+                    .or_else(|| mp_str("work_root"))
+                    .or_else(|| mp_str("effective_work_root"))
+                    .and_then(|p| {
+                        if path_matches_os(p, "darwin") {
+                            Some(CompactString::const_new("darwin"))
+                        } else if path_matches_os(p, "win32") {
+                            Some(CompactString::const_new("win32"))
+                        } else if path_matches_linux(p) {
+                            Some(CompactString::const_new("linux"))
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .or_else(|| {
+                (has_computer_os || has_raw_os_family).then_some(CompactString::const_new("linux"))
+            })
+    } else if is_kvm || has_computer_os || has_raw_os_family {
+        Some(CompactString::const_new("linux"))
+    } else {
+        None
+    };
+    let effective_os_str = slot_os_family.as_deref().unwrap_or("linux");
+    let format_home_for_os = |user: &str, os: &str| -> String {
+        match os {
+            "darwin" => format!("/Users/{user}"),
+            "win32" => format!(r"C:\Users\{user}"),
+            _ => format!("/home/{user}"),
+        }
+    };
+    let format_work_root_for_os = |user: &str, os: &str| -> String {
+        match os {
+            "darwin" => format!("/Users/{user}/work"),
+            "win32" => format!(r"C:\Users\{user}\work"),
+            _ => format!("/home/{user}/work"),
+        }
+    };
     let candidate_work_root = mp_str("effective_work_root")
         .or_else(|| mp_str("work_root"))
         .map(str::to_owned)
         .or_else(|| {
-            mp_str("machine_home").map(|home| match effective_os {
-                "win32" => format!(r"{}\work", home.trim_end_matches(['\\', '/'])),
-                _ => format!("{}/work", home.trim_end_matches(['\\', '/'])),
+            mp_str("machine_home").map(|home| {
+                if effective_os_str == "win32" {
+                    format!(r"{}\work", home.trim_end_matches(['\\', '/']))
+                } else {
+                    format!("{}/work", home.trim_end_matches(['\\', '/']))
+                }
             })
         })
-        .or_else(|| {
-            mp_str("username").map(|user| match effective_os {
-                "darwin" => format!("/Users/{user}/work"),
-                "win32" => format!(r"C:\Users\{user}\work"),
-                _ => format!("/home/{user}/work"),
-            })
-        });
+        .or_else(|| mp_str("username").map(|user| format_work_root_for_os(user, effective_os_str)));
     let slot_work_root = candidate_work_root
-        .filter(|root| path_matches_os(root, effective_os))
+        .filter(|root| path_matches_os(root, effective_os_str))
         .or_else(|| {
-            // If KVM had a stale `work_root` from another OS, derive a clean root matching `effective_os`.
-            if is_kvm {
-                mp_str("username")
-                    .map(|user| match effective_os {
-                        "darwin" => format!("/Users/{user}/work"),
-                        "win32" => format!(r"C:\Users\{user}\work"),
-                        _ => format!("/home/{user}/work"),
-                    })
-                    .filter(|root| path_matches_os(root, effective_os))
-            } else {
-                None
-            }
+            // If a legacy Docker/KVM record carried a stale macOS/Windows `work_root`,
+            // discard it and derive a clean root matching `effective_os_str` when `username` is present.
+            mp_str("username")
+                .map(|user| format_work_root_for_os(user, effective_os_str))
+                .filter(|root| path_matches_os(root, effective_os_str))
         });
-    // Actual Linux guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
-    // distinct from `machine_profile`'s independently generated `persona_username`.
+    // Actual guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
+    // falling back to `machine_profile.machine_home` / `machine_profile.username` when absent.
+    let valid_guest_user = |u: &str| -> bool {
+        !u.is_empty()
+            && u.len() <= 32
+            && !matches!(
+                u.to_ascii_lowercase().as_str(),
+                "root" | "nobody" | "daemon" | "bin" | "sys"
+            )
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
     let slot_guest_home = obj
         .get("fingerprint")
         .and_then(|f| f.get("username"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|u| {
-            !u.is_empty()
-                && u.len() <= 32
-                && !matches!(
-                    u.to_ascii_lowercase().as_str(),
-                    "root" | "nobody" | "daemon" | "bin" | "sys"
-                )
-                && u.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .filter(|u| valid_guest_user(u))
+        .map(|user| format_home_for_os(user, effective_os_str))
+        .or_else(|| {
+            mp_str("machine_home")
+                .filter(|h| path_matches_os(h, effective_os_str))
+                .map(|h| h.trim_end_matches(['\\', '/']).to_owned())
         })
-        .map(|user| format!("/home/{user}"));
+        .or_else(|| {
+            mp_str("username")
+                .filter(|u| valid_guest_user(u))
+                .map(|user| format_home_for_os(user, effective_os_str))
+        });
 
     let persona_preset = obj
         .get("persona_preset")
@@ -1451,6 +1589,214 @@ pub fn parse_vm_runtime_record(
         slot_epoch,
         kernel_capabilities,
     })
+}
+
+/// Derives the target slot's real OS family and 2-layer guest home directory from a raw
+/// `KIN_GEMINI_HOST_SOCKET` `POST /list` environment JSON object.
+///
+/// - Preserves real native macOS (`darwin`) / Windows (`win32`) host OS and home paths when
+///   reported via explicit runtime/host fields (`slot_os_family`, `host_os`, `guest_os`,
+///   `runtime.*`, `os`, `os_family`, `machine_profile.*`, `fingerprint.*`, `slot_guest_home`,
+///   `guest_home`, `host_home`, `home`, `agy_home`).
+/// - Intentionally ignores `computer_profile.platform`, which is a spoofed device fingerprint on
+///   Linux bwrap hosts.
+/// - Defaults Linux bwrap `gemini-host.py` environments (`HOME=/home/agy`) to `linux` +
+///   `/home/agy` when no explicit 2-layer home or username is supplied.
+pub fn parse_gemini_env_host_profile(raw_env: &serde_json::Value) -> GeminiEnvHostProfile {
+    let Some(obj) = raw_env.as_object() else {
+        return GeminiEnvHostProfile {
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_guest_home: Some("/home/agy".to_owned()),
+            slot_work_root: None,
+        };
+    };
+
+    let parse_os_token = |raw: &str| -> Option<CompactString> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some(CompactString::const_new("linux")),
+            "darwin" | "macos" | "osx" => Some(CompactString::const_new("darwin")),
+            "win32" | "windows" | "win" => Some(CompactString::const_new("win32")),
+            _ => None,
+        }
+    };
+    fn clean_str(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(|c| c.is_control()))
+    }
+    let valid_username = |u: &str| -> bool {
+        !u.is_empty()
+            && u != "."
+            && u != ".."
+            && u.len() <= 64
+            && !matches!(
+                u.to_ascii_lowercase().as_str(),
+                "root" | "nobody" | "daemon" | "bin" | "sys" | "public" | "default" | "shared"
+            )
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    let two_layer_home_for_os = |path: &str, os: &str| -> Option<String> {
+        let fwd = path.trim().replace('\\', "/");
+        match os {
+            "darwin" => {
+                if fwd
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+                {
+                    let user = fwd[7..].split('/').next().filter(|u| valid_username(u))?;
+                    Some(format!("/Users/{user}"))
+                } else {
+                    None
+                }
+            }
+            "win32" => {
+                let b = fwd.as_bytes();
+                if b.len() >= 9
+                    && b[0].is_ascii_alphabetic()
+                    && b[1] == b':'
+                    && fwd[2..9].eq_ignore_ascii_case("/users/")
+                {
+                    let drive = (b[0] as char).to_ascii_uppercase();
+                    let user = fwd[9..].split('/').next().filter(|u| valid_username(u))?;
+                    Some(format!(r"{drive}:\Users\{user}"))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let rest = fwd.strip_prefix("/home/")?;
+                let user = rest.split('/').next().filter(|u| valid_username(u))?;
+                Some(format!("/home/{user}"))
+            }
+        }
+    };
+    let infer_os_from_path = |path: &str| -> Option<CompactString> {
+        let trimmed = path.trim();
+        let b = trimmed.as_bytes();
+        if (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\")
+        {
+            return Some(CompactString::const_new("win32"));
+        }
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/")
+        {
+            return Some(CompactString::const_new("darwin"));
+        }
+        if trimmed.starts_with("/home/") {
+            return Some(CompactString::const_new("linux"));
+        }
+        None
+    };
+    let work_path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        let b = trimmed.as_bytes();
+        let is_win = (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\");
+        let is_mac = trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("/Users/"))
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/");
+        match os {
+            "darwin" => is_mac,
+            "win32" => is_win,
+            _ => trimmed.starts_with('/') && !is_win && !is_mac,
+        }
+    };
+
+    let home_candidates = [
+        clean_str(obj.get("slot_guest_home")),
+        clean_str(obj.get("guest_home")),
+        clean_str(obj.get("host_home")),
+        clean_str(obj.get("home")),
+        clean_str(obj.get("agy_home")),
+        clean_str(
+            obj.get("machine_profile")
+                .and_then(|m| m.get("machine_home")),
+        ),
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("home"))),
+    ];
+    let work_candidates = [
+        clean_str(obj.get("slot_work_root")),
+        clean_str(obj.get("work_root")),
+        clean_str(obj.get("work_dir")),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("work_root"))),
+    ];
+
+    let explicit_os = [
+        clean_str(obj.get("slot_os_family")),
+        clean_str(obj.get("host_os")),
+        clean_str(obj.get("guest_os")),
+        clean_str(obj.get("runtime").and_then(|r| r.get("guest_platform"))),
+        clean_str(obj.get("runtime").and_then(|r| r.get("os"))),
+        clean_str(obj.get("runtime").and_then(|r| r.get("platform"))),
+        clean_str(obj.get("os")),
+        clean_str(obj.get("os_family")),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("os_family"))),
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("os_family"))),
+        clean_str(obj.get("platform")),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(parse_os_token);
+
+    let resolved_os = explicit_os
+        .or_else(|| {
+            home_candidates
+                .into_iter()
+                .chain(work_candidates)
+                .flatten()
+                .find_map(infer_os_from_path)
+        })
+        .unwrap_or_else(|| CompactString::const_new("linux"));
+
+    let username = [
+        clean_str(obj.get("fingerprint").and_then(|f| f.get("username"))),
+        clean_str(obj.get("machine_profile").and_then(|m| m.get("username"))),
+        clean_str(obj.get("username")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|u| valid_username(u));
+
+    let slot_guest_home = home_candidates
+        .into_iter()
+        .chain(work_candidates)
+        .flatten()
+        .find_map(|p| two_layer_home_for_os(p, resolved_os.as_str()))
+        .or_else(|| {
+            username.map(|u| match resolved_os.as_str() {
+                "darwin" => format!("/Users/{u}"),
+                "win32" => format!(r"C:\Users\{u}"),
+                _ => format!("/home/{u}"),
+            })
+        })
+        .or_else(|| (resolved_os.as_str() == "linux").then(|| "/home/agy".to_owned()));
+
+    let slot_work_root = work_candidates
+        .into_iter()
+        .flatten()
+        .find(|p| work_path_matches_os(p, resolved_os.as_str()))
+        .map(str::to_owned);
+
+    GeminiEnvHostProfile {
+        slot_os_family: Some(resolved_os),
+        slot_guest_home,
+        slot_work_root,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1702,8 +2048,17 @@ fn synthesize_vm_record_from_overlay(
 }
 
 async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    if let Ok(rows) = client
+    try_pg_table_columns(client, table)
+        .await
+        .unwrap_or_default()
+}
+
+/// Keeps "the lookup failed" apart from "an older schema without the column".
+async fn try_pg_table_columns(
+    client: &deadpool_postgres::Object,
+    table: &str,
+) -> Result<HashSet<String>, StoreError> {
+    let rows = client
         .query(
             "SELECT column_name
              FROM information_schema.columns
@@ -1711,14 +2066,8 @@ async fn pg_table_columns(client: &deadpool_postgres::Object, table: &str) -> Ha
             &[&table],
         )
         .await
-    {
-        for r in rows {
-            if let Ok(name) = r.try_get::<_, String>(0) {
-                cols.insert(name);
-            }
-        }
-    }
-    cols
+        .map_err(|e| StoreError::Database(e.to_string()))?;
+    Ok(rows.iter().filter_map(|r| r.try_get(0).ok()).collect())
 }
 
 async fn load_vm_db_overlays_pg(
@@ -1873,10 +2222,11 @@ fn select_legacy_endpoint_key(
     disable_cooling: bool,
     now_ms: u64,
 ) -> (String, Option<String>) {
+    let usable = |k: &&ApiEndpointKeyRecord| !k.disabled && k.proxy_unavailable.is_none();
     let ready = entries.iter().find(|k| {
-        !k.disabled && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
+        usable(k) && (disable_cooling || k.cooldown_until_ms.is_none_or(|until| until <= now_ms))
     });
-    let chosen = ready.or_else(|| entries.iter().find(|k| !k.disabled));
+    let chosen = ready.or_else(|| entries.iter().find(usable));
     chosen
         .map(|k| (k.api_key.clone(), k.proxy_url.clone()))
         .unwrap_or_default()
@@ -1920,7 +2270,7 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
 
-    let ep_cols = pg_table_columns(&client, "api_endpoints").await;
+    let ep_cols = try_pg_table_columns(&client, "api_endpoints").await?;
     if ep_cols.is_empty() {
         return Ok(Vec::new());
     }
@@ -1934,9 +2284,14 @@ async fn load_api_endpoints_pg(
     } else {
         "0"
     };
+    let mc_sel = if ep_cols.contains("max_concurrency") {
+        "max_concurrency"
+    } else {
+        "NULL::integer"
+    };
     let ep_sql = format!(
         "SELECT id, base_url, COALESCE(protocol, 'anthropic'), headers_json, body_policy,
-                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}
+                COALESCE(disabled, 0), {prefix_sel}, {dc_sel}, {mc_sel}
          FROM api_endpoints
          ORDER BY priority DESC, created_at, id"
     );
@@ -1945,14 +2300,19 @@ async fn load_api_endpoints_pg(
         .await
         .map_err(|e| StoreError::Database(e.to_string()))?;
 
-    let key_cols = pg_table_columns(&client, "api_endpoint_keys").await;
+    let key_cols = try_pg_table_columns(&client, "api_endpoint_keys").await?;
     let cd_sel = if key_cols.contains("cooldown_until") {
         "cooldown_until"
     } else {
         "NULL::text"
     };
+    let pid_sel = if key_cols.contains("proxy_id") {
+        "COALESCE(proxy_id, '')"
+    } else {
+        "''::text"
+    };
     let key_sql = format!(
-        "SELECT id, endpoint_id, api_key, proxy_url, {cd_sel}
+        "SELECT id, endpoint_id, api_key, COALESCE(proxy_url, ''), {cd_sel}, {pid_sel}
          FROM api_endpoint_keys
          WHERE COALESCE(disabled, 0) = 0
          ORDER BY created_at, id"
@@ -1960,14 +2320,23 @@ async fn load_api_endpoints_pg(
     let key_rows = if key_cols.is_empty() {
         Vec::new()
     } else {
-        client.query(&key_sql, &[]).await.unwrap_or_default()
+        client
+            .query(&key_sql, &[])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
     };
+    let proxies =
+        ProxyDirectory::load_with(&client, key_rows.iter().map(|r| r.get::<_, &str>(5))).await?;
     let mut keys_by_ep: BTreeMap<String, Vec<ApiEndpointKeyRecord>> = BTreeMap::new();
     for r in key_rows {
         let id: String = r.get(0);
         let ep_id: String = r.get(1);
         let api_key: String = r.get(2);
-        let proxy_url: Option<String> = r.get(3);
+        let (proxy_url, proxy_unavailable) = match proxies.egress(r.get(5), r.get(3)) {
+            KeyEgress::Direct => (None, None),
+            KeyEgress::Proxy(url) => (Some(url), None),
+            KeyEgress::Unavailable(why) => (None, Some(why)),
+        };
         let cooldown_raw: Option<String> = r.get(4);
         let cooldown_until_ms = cooldown_raw.as_deref().and_then(parse_timestamp_str);
         keys_by_ep
@@ -1976,9 +2345,10 @@ async fn load_api_endpoints_pg(
             .push(ApiEndpointKeyRecord {
                 id: CompactString::from(id),
                 api_key,
-                proxy_url: proxy_url.filter(|s| !s.is_empty()),
+                proxy_url,
                 disabled: false,
                 cooldown_until_ms,
+                proxy_unavailable,
             });
     }
 
@@ -2015,6 +2385,7 @@ async fn load_api_endpoints_pg(
         let disabled: i32 = r.get(5);
         let prefix: Option<String> = r.get(6);
         let disable_cooling: i32 = r.get(7);
+        let max_concurrency: Option<i32> = r.get(8);
         let headers: BTreeMap<String, String> = headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -2042,6 +2413,7 @@ async fn load_api_endpoints_pg(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             model_aliases,
+            max_concurrency: max_concurrency.and_then(|n| u32::try_from(n).ok()),
         });
     }
     Ok(out)
@@ -2245,132 +2617,128 @@ mod tests {
         assert!(kvm_stale.accepts_caller_cwd());
     }
 
-    /// P1-1 regression (dofastted/vm2api#4560): KVM CRAG slots only preserve a configured
-    /// macOS/Windows profile when the kernel version actually presents KVM as non-Linux
-    /// (`>= 6.0.34`, crag#122). CRAG `<= 6.0.33` (and unknown-version CRAG KVM slots) must stay
-    /// Linux-aligned even when `slot_machine_profile_v1` or `computer_os: "macos"` is present.
+    /// 3-OS retirement: legacy Docker and KVM Claude VMs on disk carrying `darwin`/`win32`
+    /// `machine_profile` or `computer_os: "macos"`/`"windows"` always coerce `slot_os_family`
+    /// to `"linux"` and discard `/Users/...` and `C:\...` `work_root` paths.
     #[test]
-    fn parse_vm_runtime_record_preserves_macos_kvm_profile_os_and_work_root() {
+    fn parse_vm_runtime_record_coerces_legacy_3os_docker_and_kvm_to_linux() {
         use serde_json::json;
         let root = Path::new("/tmp");
         let parse = |raw| parse_vm_runtime_record(root, &raw, &json!({})).unwrap();
 
-        // CRAG 6.0.33 KVM with `computer_os: "macos"` + `slot_machine_profile_v1` still locks KVM
-        // to Linux (`principal.rs:499` in a942f38) -> must stay Linux-aligned.
-        let crag_6033_kvm = parse(json!({
-            "id": "vm-kvm-macos-6033",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "kernel_installation": {
-                "version": "6.0.33",
-                "capabilities": ["slot_machine_profile_v1"]
-            },
+        for (label, raw) in [
+            (
+                "crag-6033-kvm-macos",
+                json!({
+                    "id": "vm-kvm-macos-6033",
+                    "dataplane": "crag",
+                    "runtime": { "type": "kvm" },
+                    "computer_os": "macos",
+                    "kernel_installation": {
+                        "version": "6.0.33",
+                        "capabilities": ["slot_machine_profile_v1"]
+                    },
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "crag-6034-kvm-macos",
+                json!({
+                    "id": "vm-kvm-macos-6034",
+                    "dataplane": "crag",
+                    "runtime": { "type": "kvm" },
+                    "computer_os": "macos",
+                    "kernel_installation": { "version": "6.0.34" },
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "docker-macos",
+                json!({
+                    "id": "vm-docker-macos",
+                    "dataplane": "crag",
+                    "runtime": { "type": "docker" },
+                    "computer_os": "macos",
+                    "machine_profile": {
+                        "os_family": "darwin",
+                        "username": "macdev",
+                        "machine_home": "/Users/macdev",
+                        "work_root": "/Users/macdev/work"
+                    }
+                }),
+            ),
+            (
+                "docker-win32",
+                json!({
+                    "id": "vm-docker-win32",
+                    "dataplane": "crag",
+                    "runtime": { "type": "docker" },
+                    "computer_os": "windows",
+                    "machine_profile": {
+                        "os_family": "win32",
+                        "username": "macdev",
+                        "machine_home": r"C:\Users\macdev",
+                        "work_root": r"C:\Users\macdev\work"
+                    }
+                }),
+            ),
+        ] {
+            let rec = parse(raw);
+            assert_eq!(rec.slot_os_family.as_deref(), Some("linux"), "{label}");
+            assert_eq!(
+                rec.slot_work_root.as_deref(),
+                Some("/home/macdev/work"),
+                "{label}"
+            );
+        }
+
+        // Legacy non-Linux `work_root` with no username is discarded (`None`), never forwarded.
+        let mac_no_user = parse(json!({
+            "id": "vm-docker-mac-nouser",
+            "runtime": { "type": "docker" },
             "machine_profile": {
                 "os_family": "darwin",
-                "username": "macdev",
-                "machine_home": "/Users/macdev",
-                "work_root": "/Users/macdev/work"
+                "work_root": "/Users/ghost/work"
             }
         }));
-        assert!(crag_6033_kvm.is_kvm);
-        assert_eq!(crag_6033_kvm.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(
-            crag_6033_kvm.slot_work_root.as_deref(),
-            Some("/home/macdev/work")
-        );
+        assert_eq!(mac_no_user.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(mac_no_user.slot_work_root, None);
 
-        // Unknown-version CRAG KVM with macOS profile fails safe to Linux (could be <= 6.0.33).
-        let crag_unknown_kvm = parse(json!({
-            "id": "vm-kvm-macos-unknown-ver",
+        let win_no_user = parse(json!({
+            "id": "vm-docker-win-nouser",
+            "runtime": { "type": "docker" },
+            "machine_profile": {
+                "os_family": "win32",
+                "work_root": r"C:\Users\ghost\work"
+            }
+        }));
+        assert_eq!(win_no_user.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(win_no_user.slot_work_root, None);
+
+        let plain_linux = parse(json!({
+            "id": "vm-4806-linux",
             "dataplane": "crag",
             "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "capabilities": ["slot_machine_profile_v1"],
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "work_root": "/Users/macdev/work"
-            }
+            "fingerprint": { "username": "slotuser" }
         }));
-        assert_eq!(crag_unknown_kvm.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(plain_linux.slot_os_family.as_deref(), Some("linux"));
         assert_eq!(
-            crag_unknown_kvm.slot_work_root.as_deref(),
-            Some("/home/macdev/work")
+            plain_linux.slot_guest_home.as_deref(),
+            Some("/home/slotuser")
         );
-
-        // CRAG >= 6.0.34 (crag#122) KVM with macOS profile aligns as Darwin.
-        let mac_kvm = parse(json!({
-            "id": "vm-kvm-macos-6034",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "macos",
-            "kernel_installation": { "version": "6.0.34" },
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "machine_home": "/Users/macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert!(mac_kvm.is_kvm);
-        assert_eq!(mac_kvm.slot_os_family.as_deref(), Some("darwin"));
         assert_eq!(
-            mac_kvm.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        let mac_kvm_cap = parse(json!({
-            "id": "vm-kvm-macos-cap-6034",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "workerStatus": { "version": "6.0.34" },
-            "capabilities": ["slot_machine_profile_v1"],
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "macdev",
-                "work_root": "/Users/macdev/work"
-            }
-        }));
-        assert_eq!(mac_kvm_cap.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            mac_kvm_cap.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        let auto_target_mac = parse(json!({
-            "id": "vm-kvm-auto-macos-6035",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "computer_os": "auto",
-            "target_computer_os": "macos",
-            "kernel_installation": { "manifest": { "software_version": "6.0.35" } },
-            "machine_profile": {
-                "username": "macdev"
-            }
-        }));
-        assert_eq!(auto_target_mac.slot_os_family.as_deref(), Some("darwin"));
-        assert_eq!(
-            auto_target_mac.slot_work_root.as_deref(),
-            Some("/Users/macdev/work")
-        );
-
-        // Legacy KVM without computer_os or slot_machine_profile_v1 stays Linux even on 6.0.34.
-        let legacy_kvm = parse(json!({
-            "id": "vm-kvm-legacy-stale",
-            "dataplane": "crag",
-            "runtime": { "type": "kvm" },
-            "kernel_installation": { "version": "6.0.34" },
-            "machine_profile": {
-                "os_family": "darwin",
-                "username": "kvmdev",
-                "work_root": "/Users/stale/work"
-            }
-        }));
-        assert_eq!(legacy_kvm.slot_os_family.as_deref(), Some("linux"));
-        assert_eq!(
-            legacy_kvm.slot_work_root.as_deref(),
-            Some("/home/kvmdev/work")
+            plain_linux.slot_work_root.as_deref(),
+            Some("/home/slotuser/work")
         );
     }
 
@@ -2405,6 +2773,106 @@ mod tests {
                 "/opt/vm2api/vms/vm-codex-02/run/codex-kernel.sock"
             ))
         );
+    }
+
+    #[test]
+    fn parse_claude_vm_with_leftover_codex_field_keeps_claude_kind_and_socket() {
+        let root = Path::new("/opt/vm2api");
+        let remote_sock = "/opt/vm2api/data/cluster/node-demo/slots/vm-claude-01/kernel.sock";
+
+        // 1. Explicit Claude slot (`platform: "anthropic"`, `family: "claude"`) carrying an
+        //    empty or stripped `codex` object (e.g. left behind by credential clear or legacy
+        //    record persistence) must stay `claude_vm` and keep `runtime.kernel_socket`.
+        for leftover_codex in [
+            serde_json::json!({}),
+            serde_json::json!({ "has_access": false, "has_refresh": false }),
+            serde_json::json!({ "installation_id": "inst-demo" }),
+            serde_json::Value::Null,
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-claude-01",
+                "status": "running",
+                "platform": "anthropic",
+                "family": "claude",
+                "codex": leftover_codex,
+                "claude": {
+                    "account_uuid": "acct-claude-01",
+                    "account_tier": "max_5x"
+                },
+                "runtime": {
+                    "type": "kvm",
+                    "node_id": "node-demo",
+                    "kernel_socket": remote_sock
+                }
+            });
+            let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({}))
+                .expect("claude vm record");
+            assert_eq!(rec.node_key.as_str(), "claude_vm:vm-claude-01");
+            assert_eq!(rec.kernel_socket.as_deref(), Some(Path::new(remote_sock)));
+            assert_eq!(rec.account_id.as_deref(), Some("acct-claude-01"));
+            assert_eq!(rec.plan_tier.as_deref(), Some("max_5x"));
+        }
+
+        // 2. Unlabeled legacy record with both `claude` and an empty `codex: {}` stays Claude,
+        //    whereas a record with only `codex: { ... }` (no `claude` / no Claude labels) stays Codex.
+        let both = serde_json::json!({
+            "id": "vm-claude-legacy",
+            "status": "running",
+            "claude": { "account_uuid": "acct-legacy" },
+            "codex": {}
+        });
+        let rec_both = parse_vm_runtime_record(root, &both, &serde_json::json!({}))
+            .expect("legacy claude vm record");
+        assert_eq!(rec_both.node_key.as_str(), "claude_vm:vm-claude-legacy");
+        assert_eq!(
+            rec_both.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-claude-legacy/run/kernel.sock"
+            ))
+        );
+
+        let codex_only = serde_json::json!({
+            "id": "vm-codex-legacy",
+            "status": "running",
+            "codex": { "chatgpt_account_id": "acct-codex-01" }
+        });
+        let rec_codex = parse_vm_runtime_record(root, &codex_only, &serde_json::json!({}))
+            .expect("legacy codex vm record");
+        assert_eq!(rec_codex.node_key.as_str(), "codex_vm:vm-codex-legacy");
+        assert_eq!(
+            rec_codex.kernel_socket.as_deref(),
+            Some(Path::new(
+                "/opt/vm2api/vms/vm-codex-legacy/run/codex-kernel.sock"
+            ))
+        );
+        assert_eq!(rec_codex.account_id.as_deref(), Some("acct-codex-01"));
+    }
+
+    #[test]
+    fn a_fresh_codex_login_has_a_plan_before_its_first_usage_refresh() {
+        for (codex, plan) in [
+            (
+                serde_json::json!({"plan_type": null, "chatgpt_plan_type": "plus"}),
+                Some("plus"),
+            ),
+            (
+                serde_json::json!({"plan_type": "", "chatgpt_plan_type": "free"}),
+                Some("free"),
+            ),
+            (
+                serde_json::json!({"plan_type": "pro", "chatgpt_plan_type": "plus"}),
+                Some("pro"),
+            ),
+            (serde_json::json!({}), None),
+        ] {
+            let raw = serde_json::json!({
+                "id": "vm-codex", "account_type": "codex", "codex": codex
+            });
+            let rec =
+                parse_vm_runtime_record(Path::new("/opt/vm2api"), &raw, &serde_json::json!({}))
+                    .expect("codex vm record");
+            assert_eq!(rec.plan_tier.as_deref(), plan, "{raw}");
+        }
     }
 
     #[test]
@@ -2595,6 +3063,217 @@ mod tests {
         let record = parse_vm_runtime_record(Path::new("/tmp"), &raw, &serde_json::json!({}))
             .expect("legacy VM record parses");
         assert_eq!(record.proxy_url.as_deref(), Some("代理出口:1080"));
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_preserves_native_host_os_and_machine_profile_home_fallback() {
+        let root = Path::new("/tmp/gateway-store-native-os-test");
+
+        let native_mac = serde_json::json!({
+            "id": "vm-native-mac",
+            "os": "macos",
+            "runtime": { "type": "native" },
+            "fingerprint": { "username": "techacc" }
+        });
+        let rec_mac = parse_vm_runtime_record(root, &native_mac, &serde_json::json!({}))
+            .expect("native mac record");
+        assert_eq!(rec_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(rec_mac.slot_guest_home.as_deref(), Some("/Users/techacc"));
+        assert_eq!(
+            rec_mac.slot_work_root.as_deref(),
+            Some("/Users/techacc/work")
+        );
+
+        let native_win = serde_json::json!({
+            "id": "vm-native-win",
+            "os": "win32",
+            "runtime": { "type": "native" },
+            "machine_profile": { "username": "techacc" }
+        });
+        let rec_win = parse_vm_runtime_record(root, &native_win, &serde_json::json!({}))
+            .expect("native win record");
+        assert_eq!(rec_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            rec_win.slot_guest_home.as_deref(),
+            Some(r"C:\Users\techacc")
+        );
+        assert_eq!(
+            rec_win.slot_work_root.as_deref(),
+            Some(r"C:\Users\techacc\work")
+        );
+
+        let native_mac_explicit_home = serde_json::json!({
+            "id": "vm-native-mac-home",
+            "os": "darwin",
+            "runtime": { "type": "native" },
+            "machine_profile": { "machine_home": "/Users/custommac" }
+        });
+        let rec_mac_home =
+            parse_vm_runtime_record(root, &native_mac_explicit_home, &serde_json::json!({}))
+                .expect("native mac explicit home");
+        assert_eq!(
+            rec_mac_home.slot_guest_home.as_deref(),
+            Some("/Users/custommac")
+        );
+
+        // `fingerprint.username` keeps precedence over `machine_profile.machine_home`.
+        let fp_wins = serde_json::json!({
+            "id": "vm-kvm-fp-wins",
+            "runtime": { "type": "kvm" },
+            "fingerprint": { "username": "kvmtech" },
+            "machine_profile": { "machine_home": "/home/fallback" }
+        });
+        let rec_fp =
+            parse_vm_runtime_record(root, &fp_wins, &serde_json::json!({})).expect("kvm record");
+        assert_eq!(rec_fp.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(rec_fp.slot_guest_home.as_deref(), Some("/home/kvmtech"));
+
+        // Real vm2api host runtime slots (`runtime_type: "host"` / `"host-kernel"`) preserve
+        // macOS & Windows OS even when `platform` is `"gemini"` or `os_family` is `"auto"`.
+        let host_mac_gemini = serde_json::json!({
+            "id": "genv-host-mac",
+            "platform": "gemini",
+            "runtime_type": "host",
+            "machine_profile": { "os_family": "auto" },
+            "os": "macos",
+            "fingerprint": { "username": "techacc" }
+        });
+        let rec_host_mac = parse_vm_runtime_record(root, &host_mac_gemini, &serde_json::json!({}))
+            .expect("host mac record");
+        assert_eq!(rec_host_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            rec_host_mac.slot_guest_home.as_deref(),
+            Some("/Users/techacc")
+        );
+
+        let host_kernel_inferred = serde_json::json!({
+            "id": "vm-host-kernel-mac",
+            "runtime": { "type": "host-kernel" },
+            "machine_profile": { "machine_home": "/Users/inferredmac" }
+        });
+        let rec_inferred =
+            parse_vm_runtime_record(root, &host_kernel_inferred, &serde_json::json!({}))
+                .expect("host-kernel inferred record");
+        assert_eq!(rec_inferred.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(
+            rec_inferred.slot_guest_home.as_deref(),
+            Some("/Users/inferredmac")
+        );
+
+        let host_win = serde_json::json!({
+            "id": "vm-host-win",
+            "runtime_type": "host",
+            "host_os": "",
+            "machine_profile": { "machine_home": r"C:\Users\wintech" }
+        });
+        let rec_host_win =
+            parse_vm_runtime_record(root, &host_win, &serde_json::json!({})).expect("host win");
+        assert_eq!(rec_host_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            rec_host_win.slot_guest_home.as_deref(),
+            Some(r"C:\Users\wintech")
+        );
+    }
+
+    #[test]
+    fn parse_gemini_env_host_profile_preserves_native_os_and_defaults_linux_bwrap_to_home_agy() {
+        // 1. Bare Linux bwrap `gemini-host.py` env JSON (even with spoofed Windows
+        //    `computer_profile.platform`) defaults to Linux `/home/agy`, never `/home/user`.
+        let bare_bwrap = serde_json::json!({
+            "id": "gemini-bwrap-01",
+            "name": "g1",
+            "computer_profile": { "platform": "windows" }
+        });
+        let p_bwrap = parse_gemini_env_host_profile(&bare_bwrap);
+        assert_eq!(p_bwrap.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_bwrap.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        // 2. Explicit Linux bwrap fields from updated `gemini-host.py` `/list`.
+        let explicit_bwrap = serde_json::json!({
+            "id": "gemini-bwrap-02",
+            "slot_os_family": "linux",
+            "slot_guest_home": "/home/agy",
+            "agy_home": "/accounts/gemini-bwrap-02/home"
+        });
+        let p_exp = parse_gemini_env_host_profile(&explicit_bwrap);
+        assert_eq!(p_exp.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_exp.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        // 3. Shard non-2-layer `agy_home` still yields `/home/agy` on Linux.
+        let shard_linux = serde_json::json!({
+            "id": "gemini-shard-01",
+            "agy_home": "/accounts/gemini-shard-01/home",
+            "work_dir": "/accounts/gemini-shard-01/work"
+        });
+        let p_shard = parse_gemini_env_host_profile(&shard_linux);
+        assert_eq!(p_shard.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_shard.slot_guest_home.as_deref(), Some("/home/agy"));
+        assert_eq!(
+            p_shard.slot_work_root.as_deref(),
+            Some("/accounts/gemini-shard-01/work")
+        );
+
+        // 4. Native macOS Gemini host preserves `darwin` + `/Users/<user>`.
+        let native_mac = serde_json::json!({
+            "id": "gemini-mac-01",
+            "host_os": "macos",
+            "fingerprint": { "username": "mactech" }
+        });
+        let p_mac = parse_gemini_env_host_profile(&native_mac);
+        assert_eq!(p_mac.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mac.slot_guest_home.as_deref(), Some("/Users/mactech"));
+
+        // 5. Native Windows Gemini host inferred from `slot_guest_home` preserves `win32` +
+        //    normalized `C:\Users\<user>`.
+        let native_win = serde_json::json!({
+            "id": "gemini-win-01",
+            "slot_guest_home": "C:/Users/wintech"
+        });
+        let p_win = parse_gemini_env_host_profile(&native_win);
+        assert_eq!(p_win.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(p_win.slot_guest_home.as_deref(), Some(r"C:\Users\wintech"));
+
+        // 6. Native macOS host without explicit home/username does NOT get Linux `/home/agy`.
+        let mac_no_home = serde_json::json!({
+            "id": "gemini-mac-02",
+            "slot_os_family": "darwin"
+        });
+        let p_mac_nh = parse_gemini_env_host_profile(&mac_no_home);
+        assert_eq!(p_mac_nh.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mac_nh.slot_guest_home, None);
+
+        // 7. System/shared usernames (`root`, `nobody`, `Shared`, `Public`) are rejected; Linux
+        //    falls back to `/home/agy` and Windows/macOS extract 2-layer home from `work_root`.
+        let linux_root = serde_json::json!({
+            "id": "gemini-linux-root",
+            "username": "root",
+            "fingerprint": { "username": "nobody" }
+        });
+        let p_lroot = parse_gemini_env_host_profile(&linux_root);
+        assert_eq!(p_lroot.slot_os_family.as_deref(), Some("linux"));
+        assert_eq!(p_lroot.slot_guest_home.as_deref(), Some("/home/agy"));
+
+        let win_work_only = serde_json::json!({
+            "id": "gemini-win-work",
+            "slot_os_family": "win32",
+            "work_root": r"C:\Users\winwork\workspace",
+            "username": "root"
+        });
+        let p_wwork = parse_gemini_env_host_profile(&win_work_only);
+        assert_eq!(p_wwork.slot_os_family.as_deref(), Some("win32"));
+        assert_eq!(
+            p_wwork.slot_guest_home.as_deref(),
+            Some(r"C:\Users\winwork")
+        );
+
+        let mac_shared = serde_json::json!({
+            "id": "gemini-mac-shared",
+            "slot_os_family": "darwin",
+            "slot_guest_home": "/Users/Shared"
+        });
+        let p_mshared = parse_gemini_env_host_profile(&mac_shared);
+        assert_eq!(p_mshared.slot_os_family.as_deref(), Some("darwin"));
+        assert_eq!(p_mshared.slot_guest_home, None);
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

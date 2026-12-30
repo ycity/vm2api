@@ -1,11 +1,11 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import {
   useMutation,
   useQuery,
   useQueryClient,
   type UseMutationResult,
 } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
 import type {
   ComputerSource,
@@ -55,7 +55,6 @@ import {
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
-  VM_COMPUTER_OS_OPTIONS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
@@ -91,8 +90,6 @@ import {
   vmCreateOptionsQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
-import { PendingVmWrite } from './pending-vm-write'
-import { VmDialogActions } from './vm-dialog-actions'
 
 /** 「之后」的 5 档，对齐 index.html `createVmFromPage()` 的派生逻辑。 */
 export type CreateVmAfter = 'idle' | 'start' | 'proxy' | 'active' | 'full'
@@ -189,9 +186,8 @@ export interface CreateVmDraft {
   setRegion: (next: string) => void
   locale: string
   setLocale: (next: string) => void
-  /** 模拟计算机系统（仅 Claude 槽提交）。 */
+  /** 槽位计算机系统（3-OS 模拟已下线，固定为 linux）。 */
   computerOs: ComputerOsOption
-  setComputerOs: (next: ComputerOsOption) => void
   /** 规格来源（仅 Claude 槽提交；builtin 时不发任何新字段）。 */
   computerSource: ComputerSource
   setComputerSource: (next: ComputerSource) => void
@@ -271,10 +267,7 @@ export function resolveCreateVmDefaults(input: {
       : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
   const locale = input.localeOverride ?? input.vmCfg.default_locale
-  const computerOs =
-    input.computerOsOverride ??
-    input.vmCfg.default_computer_os ??
-    DEFAULT_COMPUTER_OS
+  const computerOs: ComputerOsOption = DEFAULT_COMPUTER_OS
   return {
     platform,
     kernel,
@@ -329,6 +322,7 @@ export function useCreateVmDraft({
   nodeId?: string
 } = {}): CreateVmDraft {
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const [platformOverride, setPlatformOverride] = useState<Platform | null>(
     null
   )
@@ -339,8 +333,6 @@ export function useCreateVmDraft({
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
   const [regionOverride, setRegionOverride] = useState<string | null>(null)
   const [localeOverride, setLocaleOverride] = useState<string | null>(null)
-  const [computerOsOverride, setComputerOsOverride] =
-    useState<ComputerOsOption | null>(null)
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
@@ -384,7 +376,6 @@ export function useCreateVmDraft({
     kernelOverride,
     regionOverride,
     localeOverride,
-    computerOsOverride,
     cragDisabledReason: disabledReason,
   })
   const {
@@ -446,14 +437,10 @@ export function useCreateVmDraft({
     !placement.nodeId &&
     kvmAvail.status === 'loading'
   const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
-  const customSpecs = createOptions.data?.custom_specs ?? []
+  const customSpecs = (createOptions.data?.custom_specs ?? []).filter(
+    (s) => s.os === 'linux'
+  )
   const computerDatabase = createOptions.data?.computer_database ?? null
-  const pickedSpec =
-    computerSource === 'custom_spec'
-      ? customSpecs.find((s) => s.id === computerSpecId)
-      : undefined
-  // 指定自定义规格时，规格自己的系统说了算。
-  const submitComputerOs: ComputerOsOption = pickedSpec?.os ?? computerOs
   const computerSourceBlocked =
     platform !== 'anthropic' || computerSource === 'builtin'
       ? null
@@ -475,6 +462,7 @@ export function useCreateVmDraft({
     runtimeType !== 'kvm'
 
   const create = useMutation({
+    meta: { vmWrite: true },
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
@@ -536,14 +524,30 @@ export function useCreateVmDraft({
       if (created.proxyError) {
         toast.warning(`出口未绑定：${created.proxyError}`)
       }
+      // 建完不跳转：连着建好几台时不被打断。要去这台槽里配出口、导账号的，从提示上直接
+      // 进详情；默认 4 秒太短，按钮还没看清就没了。
+      const openCreated = created.id
+        ? {
+            duration: 8000,
+            action: {
+              label: '打开槽位详情',
+              onClick: () =>
+                void navigate({ to: '/vm/$id', params: { id: created.id } }),
+            },
+          }
+        : undefined
       if (created.startError) {
         toast.warning(
           created.id
             ? `已创建 ${created.id}，开机失败：${created.startError}`
-            : `已创建，开机失败：${created.startError}`
+            : `已创建，开机失败：${created.startError}`,
+          openCreated
         )
       } else {
-        toast.success(created.id ? `已创建 ${created.id}` : '已创建')
+        toast.success(
+          created.id ? `已创建 ${created.id}` : '已创建',
+          openCreated
+        )
       }
       setName('')
       await Promise.all([
@@ -554,12 +558,7 @@ export function useCreateVmDraft({
       if (created.id) onCreated?.(created.id)
     },
     onError: (error: Error) => {
-      const message = importErrorMessage(error)
-      toast.error(
-        pinnedAfter
-          ? message
-          : `创建槽位 ${typedName || '（自动编号）'} 失败 · ${message}`
-      )
+      toast.error(importErrorMessage(error))
       // 预检在提交前后可能变了（节点掉线 / 镜像被删），刷新一次让检查项同步。
       if (isApiError(error) && error.code === 'placement_preflight_failed') {
         void placement.preflight.refetch()
@@ -594,8 +593,7 @@ export function useCreateVmDraft({
     setRegion: (next: string) => setRegionOverride(next),
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
-    computerOs: submitComputerOs,
-    setComputerOs: (next: ComputerOsOption) => setComputerOsOverride(next),
+    computerOs,
     computerSource,
     setComputerSource,
     computerSpecId,
@@ -731,9 +729,6 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
         : kernelProfile(d.kernel)?.name || d.kernel,
     },
-    ...(d.platform === 'anthropic'
-      ? [{ label: '模拟计算机', value: computerOsLabel(d.computerOs) }]
-      : []),
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -755,6 +750,7 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
 }
 
 function Section({
+  id,
   title,
   hint,
   action,
@@ -762,6 +758,7 @@ function Section({
   summaryCaution = false,
   children,
 }: {
+  id?: string
   title: string
   hint?: ReactNode
   action?: ReactNode
@@ -805,7 +802,10 @@ function Section({
   )
   if (summary == null) {
     return (
-      <section className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'>
+      <section
+        id={id}
+        className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'
+      >
         <div className='space-y-0.5'>
           {head}
           {hint ? (
@@ -820,6 +820,7 @@ function Section({
   }
   return (
     <Collapsible
+      id={id}
       open={open}
       onOpenChange={setOpen}
       className='space-y-3 border-t pt-5 first:border-t-0 first:pt-0'
@@ -870,27 +871,22 @@ export function CreateVmForm({
       : (d.cragDisabledReason ?? null))
 
   const formId = useId()
-  const submitting = useRef(false)
   const desktopCheckboxId = `${formId}-desktop`
 
   return (
     <form
-      id={formId}
       autoComplete='off'
       className='space-y-5'
       onSubmit={(e) => {
         e.preventDefault()
-        if (d.create.isPending || d.blocked || submitting.current) return
-        if (variant === 'flow') return d.create.mutate()
-        submitting.current = true
-        d.create.mutate(undefined, {
-          onSettled: () => {
-            submitting.current = false
-          },
-        })
+        if (!d.create.isPending && !d.blocked) d.create.mutate()
       }}
     >
-      <Section title='平台' hint='决定槽里跑哪种账号，创建后不能改。'>
+      <Section
+        id='jump-slot-platform'
+        title='平台'
+        hint='决定槽里跑哪种账号，创建后不能改。'
+      >
         <ChoiceTiles
           label='槽位平台'
           value={d.platform}
@@ -985,7 +981,7 @@ export function CreateVmForm({
       {d.platform === 'anthropic' ? (
         <Section
           title='形态'
-          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在详情页「更多操作 → 浏览器桌面」随时开启或关闭。'
+          hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
           action={
             d.desktopAllowed ? (
               <label
@@ -1027,6 +1023,7 @@ export function CreateVmForm({
       {!isHostCodex ? (
         <>
           <Section
+            id='jump-slot-os'
             title='系统'
             hint='客体操作系统，决定槽里的发行版与包管理器。'
           >
@@ -1057,32 +1054,10 @@ export function CreateVmForm({
             ) : null}
           </Section>
 
-          {d.platform === 'anthropic' ? (
-            <Section
-              title='模拟计算机系统'
-              hint='槽位的机器以哪种真机身份出现，创建后固定；自动按槽位均衡落到三种系统之一。'
-            >
-              <Segmented
-                label='模拟计算机系统'
-                value={d.computerOs}
-                onChange={d.setComputerOs}
-                options={VM_COMPUTER_OS_OPTIONS.map(([value, label]) => ({
-                  value,
-                  label,
-                }))}
-              />
-              {d.computerSource === 'custom_spec' && d.computerSpecId ? (
-                <p className='text-xs text-muted-foreground'>
-                  已指定自定义规格，系统按规格固定为{' '}
-                  {computerOsLabel(d.computerOs)}。
-                </p>
-              ) : null}
-            </Section>
-          ) : null}
-
           {d.platform === 'anthropic' ? <ComputerSourceSection d={d} /> : null}
 
           <Section
+            id='jump-slot-size'
             title='规格'
             summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
             summaryCaution={d.memory === '256m' || d.memory === '512m'}
@@ -1095,7 +1070,7 @@ export function CreateVmForm({
               d.isAdmin ? (
                 <Link
                   to='/specs'
-                  className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
+                  className='m-tap text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
                 >
                   修改默认值
                 </Link>
@@ -1171,6 +1146,7 @@ export function CreateVmForm({
       ) : null}
 
       <Section
+        id='jump-slot-env'
         title='环境'
         hint='写进槽位的地区标签与系统语言（LANG）。时区不在这里选：绑定出口并完成地理探测后自动写入。'
       >
@@ -1216,7 +1192,7 @@ export function CreateVmForm({
         </Section>
       ) : null}
 
-      <Section title='名称'>
+      <Section id='jump-slot-name' title='名称'>
         <Input
           aria-label='槽位名称'
           aria-describedby='slot-name-help'
@@ -1234,7 +1210,7 @@ export function CreateVmForm({
           ID。留空或只填中文时自动编号。
         </p>
         <p className='text-xs text-muted-foreground'>
-          并发跟随设置里的全局默认（创建后可在槽位详情钉住单槽值）。
+          并发跟随设置里的全局默认套餐参数，创建后可在槽位详情中自定义。
         </p>
       </Section>
 
@@ -1276,59 +1252,30 @@ export function CreateVmForm({
         />
       ) : null}
 
-      {d.create.error ? (
-        <p
-          role='alert'
-          className='text-xs wrap-anywhere text-[color:var(--status-bad)]'
-        >
-          {importErrorMessage(d.create.error)}
-        </p>
-      ) : null}
-      <VmDialogActions pending={d.create.isPending}>
-        <div
-          className={
-            variant === 'flow'
-              ? 'flex flex-wrap items-center justify-end gap-2 border-t pt-4'
-              : 'contents'
-          }
-        >
-          {!d.create.error && variant === 'flow' ? (
-            <p className='me-auto text-xs text-muted-foreground'>
-              创建后在下面绑出口、导入账号。
-            </p>
-          ) : null}
-          {onCancel ? (
-            <Button type='button' variant='outline' onClick={onCancel}>
-              取消
-            </Button>
-          ) : null}
-          <Button
-            type='submit'
-            form={formId}
-            disabled={d.create.isPending || d.blocked}
-            loading={d.create.isPending}
-          >
-            {variant === 'flow' ? '创建空槽' : '创建槽位'}
+      <div className='flex flex-wrap items-center justify-end gap-2 border-t pt-4'>
+        {d.create.error ? (
+          <p className='me-auto text-xs text-[color:var(--status-bad)]'>
+            {importErrorMessage(d.create.error)}
+          </p>
+        ) : variant === 'flow' ? (
+          <p className='me-auto text-xs text-muted-foreground'>
+            创建后在下面绑出口、导入账号。
+          </p>
+        ) : null}
+        {onCancel ? (
+          <Button type='button' variant='outline' onClick={onCancel}>
+            取消
           </Button>
-        </div>
-      </VmDialogActions>
+        ) : null}
+        <Button
+          type='submit'
+          disabled={d.create.isPending || d.blocked}
+          loading={d.create.isPending}
+        >
+          {variant === 'flow' ? '创建空槽' : '创建'}
+        </Button>
+      </div>
     </form>
-  )
-}
-
-export function CreateVmBody({
-  nodeId,
-  onDone,
-}: {
-  nodeId?: string
-  onDone: () => void
-}) {
-  const draft = useCreateVmDraft({ onCreated: onDone, nodeId })
-  return (
-    <>
-      {draft.create.isPending ? <PendingVmWrite action='创建槽位' /> : null}
-      <CreateVmForm draft={draft} variant='dialog' />
-    </>
   )
 }
 
@@ -1338,8 +1285,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
     d.computerSource === 'user_db' || d.computerSource === 'merged_prefer_user'
   const dbCount = databaseCountForOs(d.computerDatabase, d.computerOs)
   const dbLine = d.computerDatabase
-    ? `共享真机数据库：macOS ${d.computerDatabase.distribution.macos} 条 · PC ${d.computerDatabase.distribution.pc} 条` +
-      (d.computerOs === 'auto' ? '' : `（当前系统可用 ${dbCount} 条）`)
+    ? `共享真机数据库：PC（Linux）${dbCount} 条`
     : '本机未启用共享真机数据库'
   return (
     <Section
@@ -1348,7 +1294,7 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
       action={
         <Link
           to='/specs'
-          className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
+          className='m-tap text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
         >
           管理共享规格
         </Link>

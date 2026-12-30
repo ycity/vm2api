@@ -32,7 +32,7 @@ use crate::wire::error_localize::{is_context_length_exceeded_message, write_erro
 use crate::wire::gemini::is_mock_thought_signature;
 use crate::wire::{
     ClientResponseRenderer, ClientStreamEncoder, InboundParser, RenderedClientResponse,
-    ResponseIds, WireError,
+    ResponseIds, WireError, parse_inline_document_resource,
 };
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -41,7 +41,7 @@ use gateway_ir::{
     CanonicalStreamError, ClientOrigin, CollectedFlatResponse, DirectivePos, DirectiveRole,
     FlatBlock, FlatItem, FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef,
     FlatUsage, MediaKind, MediaSource, NormalizedFlatRequest, RoutingFacts, SealedBlob,
-    SystemDirective, ThinkingMode, ToolChoice, VendorProto, WireProtocol,
+    SystemDirective, ThinkingMode, ToolChoice, UpstreamItem, VendorProto, WireProtocol,
     extract_custom_tool_raw_input,
 };
 use http::{HeaderMap, StatusCode};
@@ -49,16 +49,35 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CODEX_ENC_MIN_CHARS: usize = 8;
 const CODEX_ENC_OWNER_MAX_ENTRIES: usize = 16_384;
 const CODEX_ENC_INVALID_MAX_ENTRIES: usize = 4_096;
+const CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES: usize = 16_384;
+/// As long as the scheduler keeps the mark of a session that switched accounts.
+const CODEX_NAMED_CIPHERTEXT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Default)]
 struct CodexEncryptedOwnerRegistry {
     owners: HashMap<String, CompactString>,
     order: VecDeque<String>,
+}
+
+impl CodexEncryptedOwnerRegistry {
+    fn insert(&mut self, key: String, account: &str) {
+        let known = self
+            .owners
+            .insert(key.clone(), CompactString::from(account));
+        if known.is_none() {
+            if self.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.owners.remove(&oldest);
+            }
+            self.order.push_back(key);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -69,6 +88,43 @@ struct CodexEncryptedInvalidRegistry {
 
 static CODEX_ENCRYPTED_CONTENT_OWNERS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Ciphertext nobody recorded the issuer of, by the account it was first sent to.
+static CODEX_CIPHERTEXT_CLAIMS: LazyLock<RwLock<CodexEncryptedOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(CodexEncryptedOwnerRegistry::default()));
+
+/// Tool arguments a session has named as ciphertext, by [`codex_ciphertext_scope`] and value, with the
+/// time they were last sent. The oldest goes first when full.
+#[derive(Default)]
+struct CodexNamedCiphertext {
+    seen: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl CodexNamedCiphertext {
+    fn holds(&self, key: &str, now: Instant) -> bool {
+        let seen = self.seen.get(key);
+        seen.is_some_and(|at| now.duration_since(*at) < CODEX_NAMED_CIPHERTEXT_TTL)
+    }
+
+    fn insert(&mut self, key: String, now: Instant) {
+        if let Some(at) = self.seen.get_mut(&key) {
+            *at = now;
+            return;
+        }
+        while let Some(oldest) = self.order.front()
+            && (self.order.len() >= CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES || !self.holds(oldest, now))
+        {
+            self.seen.remove(oldest);
+            self.order.pop_front();
+        }
+        self.order.push_back(key.clone());
+        self.seen.insert(key, now);
+    }
+}
+
+static CODEX_NAMED_CIPHERTEXT: LazyLock<RwLock<CodexNamedCiphertext>> =
+    LazyLock::new(|| RwLock::new(CodexNamedCiphertext::default()));
 
 static INVALID_CODEX_ENCRYPTED_CONTENT: LazyLock<RwLock<CodexEncryptedInvalidRegistry>> =
     LazyLock::new(|| RwLock::new(CodexEncryptedInvalidRegistry::default()));
@@ -98,16 +154,7 @@ pub fn record_codex_encrypted_content_owner(raw_enc: &str, account_id: &str) {
         }
     }
     if let Ok(mut guard) = CODEX_ENCRYPTED_CONTENT_OWNERS.write() {
-        let existed = guard.owners.contains_key(&key);
-        guard.owners.insert(key.clone(), CompactString::from(acct));
-        if !existed {
-            if guard.order.len() >= CODEX_ENC_OWNER_MAX_ENTRIES {
-                if let Some(oldest) = guard.order.pop_front() {
-                    guard.owners.remove(&oldest);
-                }
-            }
-            guard.order.push_back(key);
-        }
+        guard.insert(key, acct);
     }
 }
 
@@ -116,6 +163,12 @@ pub fn mark_codex_encrypted_content_invalid(raw_enc: &str) {
     let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
         return;
     };
+    // The account it was sent to could not read it, so it may belong to another one.
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && claims.owners.remove(&key).is_some()
+    {
+        claims.order.retain(|claimed| *claimed != key);
+    }
     if let Ok(guard) = INVALID_CODEX_ENCRYPTED_CONTENT.read() {
         if guard.keys.contains(&key) {
             return;
@@ -151,14 +204,92 @@ pub fn codex_encrypted_content_allowed_on_account(
             return false;
         }
     }
-    let owner = CODEX_ENCRYPTED_CONTENT_OWNERS
-        .read()
-        .ok()
-        .and_then(|g| g.owners.get(&key).cloned());
-    match owner {
+    match codex_encrypted_content_owner(raw_enc) {
         Some(issuing) => issuing.as_str() == target_account_id.trim(),
         None => !switched_or_purified,
     }
+}
+
+/// The account on record as the issuer of `raw_enc`.
+pub fn codex_encrypted_content_owner(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let registry = CODEX_ENCRYPTED_CONTENT_OWNERS.read().ok()?;
+    registry.owners.get(&key).cloned()
+}
+
+/// Ties ciphertext without a recorded issuer to the account it is sent to, unless it is tied already.
+/// Kept apart from the issuers: the markers it was found by come from the client.
+pub fn claim_codex_ciphertext(raw_enc: &str, account_id: &str) {
+    let Some(key) = codex_encrypted_content_owner_key(raw_enc) else {
+        return;
+    };
+    if let Ok(mut claims) = CODEX_CIPHERTEXT_CLAIMS.write()
+        && !claims.owners.contains_key(&key)
+    {
+        claims.insert(key, account_id.trim());
+    }
+}
+
+/// The account [`claim_codex_ciphertext`] tied `raw_enc` to.
+pub fn codex_ciphertext_claim(raw_enc: &str) -> Option<CompactString> {
+    let key = codex_encrypted_content_owner_key(raw_enc)?;
+    let claims = CODEX_CIPHERTEXT_CLAIMS.read().ok()?;
+    claims.owners.get(&key).cloned()
+}
+
+/// One session of one API key, for [`codex_named_ciphertext`]. Empty when either is not known.
+pub fn codex_ciphertext_scope(api_key_id: &str, session_id: &str) -> CompactString {
+    if api_key_id.is_empty() || session_id.is_empty() {
+        return CompactString::default();
+    }
+    let digest = sha256(format!("{api_key_id}\0{session_id}").as_bytes());
+    CompactString::from(&hex_encode_lower(&digest)[..32])
+}
+
+/// Whether `raw` is ciphertext by what the session says: the request at hand does (`named`), or an
+/// earlier one of the same `scope` did. A client can lose the label on the way. What it says counts
+/// for its own session only: elsewhere the same words may be plain text.
+pub fn codex_named_ciphertext(scope: &str, raw: &str, named: bool) -> bool {
+    let key = Some(scope).filter(|scope| !scope.is_empty());
+    let key = key.and_then(|scope| {
+        Some(format!(
+            "{scope}{}",
+            codex_encrypted_content_owner_key(raw)?
+        ))
+    });
+    let Some(key) = key else {
+        return named;
+    };
+    let now = Instant::now();
+    let known = named || (CODEX_NAMED_CIPHERTEXT.read()).is_ok_and(|table| table.holds(&key, now));
+    if known && let Ok(mut table) = CODEX_NAMED_CIPHERTEXT.write() {
+        table.insert(key, now);
+    }
+    known
+}
+
+/// Sealed values of a `function_call`: `encrypted_function_args` only names the parameters, their
+/// ciphertext sits in `arguments`.
+pub fn codex_sealed_function_args(item: &Value) -> Vec<String> {
+    let names = codex_sealed_arg_names(item).unwrap_or_default();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let args: Value = item["arguments"]
+        .as_str()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    names
+        .iter()
+        .filter_map(|name| args.get(name))
+        .map(|arg| arg.as_str().map_or_else(|| arg.to_string(), str::to_owned))
+        .collect()
+}
+
+/// The parameters a `function_call` labels as sealed; `None` without a label.
+pub fn codex_sealed_arg_names(item: &Value) -> Option<Vec<String>> {
+    let names = item["encrypted_function_args"].as_array()?.iter();
+    Some(names.filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
 /// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
@@ -511,17 +642,270 @@ fn unwrap_responses_envelope(root: Value) -> Result<UnwrappedResponsesEnvelope, 
     })
 }
 
+// Codex embeds the current role catalog in this one string. Keep every other
+// field (including strict, required, enums and other descriptions) significant.
+fn spawn_agent_contract(tool: &Value) -> Option<Value> {
+    let mut contract = tool.clone();
+    let description = contract.pointer_mut("/parameters/properties/agent_type/description")?;
+    if !description.is_string() {
+        return None;
+    }
+    *description = Value::Null;
+    Some(contract)
+}
+
+// Count all spellings the parser maps to the same name, including flat
+// declarations. Only the canonical namespace children can be refreshed.
+fn spawn_agent_count(tool: &Value) -> usize {
+    let matches = |namespace: Option<&str>, function: &Value| {
+        function["name"].as_str().is_some_and(|name| {
+            name.trim().ends_with("spawn_agent")
+                && qualify_namespaced_tool(namespace, name) == "collaboration__spawn_agent"
+        })
+    };
+    if tool["type"].as_str().map(str::trim) == Some("namespace") {
+        return tool["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|child| matches(tool["name"].as_str(), child))
+            .count();
+    }
+    let function = tool
+        .get("function")
+        .filter(|f| f.is_object())
+        .unwrap_or(tool);
+    usize::from(matches(tool["namespace"].as_str(), function))
+}
+
+fn additional_tools(item: &Value) -> &[Value] {
+    item["tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .or_else(|| item.get("tool").map(std::slice::from_ref))
+        .unwrap_or_default()
+}
+
+fn has_multiple_snapshots(items: &[Value]) -> bool {
+    items
+        .iter()
+        .filter(|v| v["type"] == "additional_tools")
+        .take(2)
+        .count()
+        == 2
+}
+
+/// Codex replays old MCP catalogs and collaboration role descriptions on resume.
+/// Only roll forward function schemas across *distinct* additional_tools items.
+/// Do this before IR parsing and on the separate native Responses passthrough copy.
+/// Never touch top-level tools, function calls, results, or sealed compactions.
+pub fn reconcile_mcp_snapshots(body: &mut Map<String, Value>) {
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    if !has_multiple_snapshots(items) {
+        return;
+    }
+
+    // A flat tool and a namespace child are separate identities. Never relax
+    // conflicts within a single batch or between different kinds of tools.
+    type Position = (usize, usize, Option<usize>);
+    let mut stale = HashSet::<Position>::new();
+    {
+        let mut catalogs: HashMap<(&str, &str), Vec<(Position, &Value)>> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            if item["type"] != "additional_tools" {
+                continue;
+            }
+            for (j, t) in additional_tools(item).iter().enumerate() {
+                let Some(name) = t["name"].as_str().map(str::trim) else {
+                    continue;
+                };
+                let mcp = name.starts_with("mcp__") && name.len() > 5;
+                if !mcp && name != "collaboration" {
+                    continue;
+                }
+                if t["type"] == "namespace" {
+                    if let Some(children) = t["tools"].as_array() {
+                        for (k, child) in children.iter().enumerate() {
+                            let Some(n) = child["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if (mcp || n == "spawn_agent")
+                                && child["type"] == "function"
+                                && child["parameters"].is_object()
+                            {
+                                catalogs
+                                    .entry((name, n))
+                                    .or_default()
+                                    .push(((i, j, Some(k)), child));
+                            }
+                        }
+                    }
+                } else if mcp
+                    && t["type"] == "function"
+                    && t["parameters"].is_object()
+                    && t.get("namespace").is_none()
+                    && t.get("function").is_none()
+                    && name[5..].contains("__")
+                {
+                    catalogs
+                        .entry(("", name))
+                        .or_default()
+                        .push(((i, j, None), t));
+                }
+            }
+        }
+        for ((namespace, _), entries) in catalogs {
+            let Some(((_, latest), prior)) = entries.split_last() else {
+                continue;
+            };
+            if prior
+                .iter()
+                .all(|(_, tool)| tool["parameters"] == latest["parameters"])
+            {
+                continue;
+            }
+            if entries
+                .windows(2)
+                .any(|pair| (pair[0].0).0 == (pair[1].0).0)
+            {
+                continue;
+            }
+            if namespace == "collaboration" {
+                let declarations = body
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        items
+                            .iter()
+                            .filter(|v| v["type"] == "additional_tools")
+                            .flat_map(additional_tools),
+                    )
+                    .map(spawn_agent_count)
+                    .sum::<usize>();
+                if declarations != entries.len() {
+                    continue;
+                }
+                let Some(contract) = spawn_agent_contract(latest) else {
+                    continue;
+                };
+                if !prior
+                    .iter()
+                    .all(|(_, tool)| spawn_agent_contract(tool).as_ref() == Some(&contract))
+                {
+                    continue;
+                }
+            }
+            stale.extend(prior.iter().map(|(pos, _)| *pos));
+        }
+    }
+    if stale.is_empty() {
+        return;
+    }
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    fn keep(tool: &mut Value, i: usize, j: usize, stale: &HashSet<Position>) -> bool {
+        if stale.contains(&(i, j, None)) {
+            return false;
+        }
+        if tool["type"] == "namespace" {
+            if let Some(children) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                let was_empty = children.is_empty();
+                let mut k = 0;
+                children.retain(|_| {
+                    let retain = !stale.contains(&(i, j, Some(k)));
+                    k += 1;
+                    retain
+                });
+                return was_empty || !children.is_empty();
+            }
+        }
+        true
+    }
+
+    let mut n = 0;
+    items.retain_mut(|item| {
+        let i = n;
+        n += 1;
+        if item["type"] != "additional_tools" {
+            return true;
+        }
+        if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            let was_empty = tools.is_empty();
+            let mut j = 0;
+            tools.retain_mut(|tool| {
+                let result = keep(tool, i, j, &stale);
+                j += 1;
+                result
+            });
+            was_empty || !tools.is_empty()
+        } else {
+            item.get_mut("tool")
+                .is_none_or(|tool| keep(tool, i, 0, &stale))
+        }
+    });
+}
+
 fn parse_responses_full(
     raw: &[u8],
     headers: &HeaderMap,
 ) -> Result<NormalizedFlatRequest, WireError> {
     let root: Value = serde_json::from_slice(raw)?;
+    parse_responses_dom(root, headers)
+}
+
+// Keep the shared DOM immutable. Only envelopes and competing MCP
+// snapshots need the original owned rewrite path.
+pub(crate) fn parse_cached_responses(
+    root: &Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    if let Some(obj) = root.as_object()
+        && !obj.get("type").is_some_and(Value::is_string)
+        && !obj
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|a| has_multiple_snapshots(a))
+    {
+        return parse_responses_payload(
+            obj,
+            false,
+            obj.get("generate").and_then(Value::as_bool),
+            headers,
+        );
+    }
+    parse_responses_dom(root.clone(), headers)
+}
+
+fn parse_responses_dom(
+    root: Value,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
     let UnwrappedResponsesEnvelope {
-        payload: raw_obj,
+        payload: mut raw_obj,
         is_ws: is_ws_envelope,
         generate: generate_flag,
     } = unwrap_responses_envelope(root)?;
-    let merged_obj = super::merge_extra_body(&raw_obj)?;
+    reconcile_mcp_snapshots(&mut raw_obj);
+    parse_responses_payload(&raw_obj, is_ws_envelope, generate_flag, headers)
+}
+
+fn parse_responses_payload(
+    raw_obj: &Map<String, Value>,
+    is_ws_envelope: bool,
+    generate_flag: Option<bool>,
+    headers: &HeaderMap,
+) -> Result<NormalizedFlatRequest, WireError> {
+    let merged_obj = super::merge_extra_body(raw_obj)?;
     let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let model = obj
@@ -815,7 +1199,7 @@ fn parse_responses_full(
 
     preview.apply_to(&mut facts);
     facts.client_origin = detect_non_cc_client_origin(headers, &facts.system_preview);
-    if is_agy_cli_identity_text(&facts.system_preview) {
+    if !facts.client_origin.is_agy_cli() && is_agy_cli_identity_text(&facts.system_preview) {
         facts.client_origin = ClientOrigin::AgyCli { version: None };
     }
     facts.session_key = body_session.or_else(|| extract_header_session_key(headers));
@@ -1073,6 +1457,13 @@ fn parse_responses_input_items(
                     serde_json::to_string(&json!({ "input": raw_input }))
                         .unwrap_or_else(|_| "{}".to_owned())
                 } else {
+                    if let Some(sealed) = codex_sealed_arg_names(item_val) {
+                        req.passthrough
+                            .sealed_tool_args
+                            .entry(call_id.clone())
+                            .or_default()
+                            .extend(sealed);
+                    }
                     normalize_responses_arguments(iobj.get("arguments"))
                 };
 
@@ -1285,6 +1676,7 @@ fn parse_responses_input_items(
             }
             "input_image" | "output_image" | "input_file" | "input_audio" | "output_audio"
             | "audio_url" | "video_url" | "input_video" => {
+                validate_responses_media_part(itype, iobj)?;
                 if let Some(media) = parse_responses_media_part(itype, iobj) {
                     req.items.push(FlatItem {
                         turn_index: 0,
@@ -1624,6 +2016,39 @@ fn parse_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<
     }
 }
 
+fn validate_responses_media_part(ptype: &str, pobj: &Map<String, Value>) -> Result<(), WireError> {
+    if ptype != "input_file" {
+        return Ok(());
+    }
+    let filename = pobj.get("filename").and_then(Value::as_str);
+    let raw = pobj
+        .get("file_url")
+        .or_else(|| pobj.get("file_data"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    if !gateway_ir::is_local_file_reference(raw) {
+        return Ok(());
+    }
+    let looks_like_pdf = |value: &str| {
+        value
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(value)
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+    };
+    if filename.is_some_and(looks_like_pdf) || looks_like_pdf(raw) {
+        return Err(WireError::InvalidRequest(
+            "unsupported_media_type: local PDF input_file references are not allowed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_responses_message_content(
     role: FlatRole,
     content: Option<&Value>,
@@ -1706,7 +2131,22 @@ fn parse_responses_message_content(
                     }
                     "input_image" | "output_image" | "input_file" | "input_audio"
                     | "output_audio" | "audio_url" | "video_url" | "input_video" => {
+                        validate_responses_media_part(ptype, pobj)?;
                         if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                            req.items.push(FlatItem {
+                                turn_index: 0,
+                                role,
+                                block: FlatBlock::Media(media),
+                                block_boundary: true,
+                                cache_ttl: None,
+                                cache_scope: None,
+                                is_system_context: false,
+                                readonly_protected: true,
+                            });
+                        }
+                    }
+                    "resource" | "resource_link" => {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
                             req.items.push(FlatItem {
                                 turn_index: 0,
                                 role,
@@ -1803,8 +2243,15 @@ fn extract_responses_tool_output(
                     if let Some(t) = pobj.get("text").and_then(Value::as_str) {
                         texts.push(t.to_owned());
                     }
-                } else if let Some(media) = parse_responses_media_part(ptype, pobj) {
-                    attachments.push(media);
+                } else {
+                    validate_responses_media_part(ptype, pobj)?;
+                    if let Some(media) = parse_responses_media_part(ptype, pobj) {
+                        attachments.push(media);
+                    } else if matches!(ptype, "resource" | "resource_link") {
+                        if let Some(media) = parse_inline_document_resource(pobj)? {
+                            attachments.push(media);
+                        }
+                    }
                 }
             }
             Ok((texts.join("\n"), attachments))
@@ -1813,7 +2260,7 @@ fn extract_responses_tool_output(
     }
 }
 
-fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
+pub fn parse_responses_tools(arr: &[Value], out: &mut Vec<FlatToolDef>) -> Result<(), WireError> {
     for (idx, tool_val) in arr.iter().enumerate() {
         let tobj = tool_val.as_object().ok_or_else(|| {
             WireError::InvalidRequest(format!("tools[{idx}] must be a JSON object"))
@@ -2153,7 +2600,9 @@ pub fn is_responses_tool_search_item(item: &Value) -> bool {
 /// Native Responses callback items that reserve an output index on `.added` and emit their
 /// final payload as `SealedBlob::Opaque(OpenAiResponses)` on `.done`.
 pub fn is_responses_callback_item(item: &Value) -> bool {
-    is_responses_video_item(item) || is_responses_tool_search_item(item)
+    is_responses_video_item(item)
+        || is_responses_tool_search_item(item)
+        || gateway_ir::is_responses_local_tool_item(item)
 }
 
 #[derive(Debug)]
@@ -2174,6 +2623,7 @@ enum ActiveResponsesItem {
         text_buf: String,
         phase: Option<CompactString>,
         annotations: Vec<Value>,
+        has_logprobs: bool,
     },
 }
 
@@ -2398,7 +2848,27 @@ struct ActiveToolCallItem {
     is_custom: bool,
     args_buf: String,
     custom_stream: CustomInputStreamState,
+    /// `*.done` for the arguments went out; `output_item.done` may still wait for the upstream item.
+    args_done: bool,
     closed: bool,
+}
+
+/// Text of every part when all of them have `kind`, the only shape official clients can replay.
+fn joined_part_text(parts: &Value, kind: &str) -> Option<String> {
+    parts
+        .as_array()?
+        .iter()
+        .map(|part| part["text"].as_str().filter(|_| part["type"] == kind))
+        .collect()
+}
+
+/// Overwrites `fields` with the upstream values, so the next turn replays them as issued.
+fn restore_upstream_fields(target: &mut Map<String, Value>, upstream: &Value, fields: &[&str]) {
+    for field in fields {
+        if !upstream[*field].is_null() {
+            target.insert((*field).to_owned(), upstream[*field].clone());
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2412,6 +2882,10 @@ pub struct OpenAiResponsesStreamEncoder {
     custom_tool_names: HashSet<String>,
     namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pending_reasoning_item_ids: HashMap<u32, String>,
+    pending_item_ids: HashMap<u32, String>,
+    pending_revised_prompts: HashMap<u32, String>,
+    pending_text_logprobs: HashSet<u32>,
+    upstream_items: HashMap<u32, UpstreamItem>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -2465,10 +2939,6 @@ impl OpenAiResponsesStreamEncoder {
     ) -> Self {
         self.namespaced_tools = tools;
         self
-    }
-
-    pub fn is_websocket_mode(&self) -> bool {
-        self.ws_bare_json
     }
 
     /// Encodes a single [`FlatStreamEvent`] into individual bare JSON strings ready to transmit
@@ -2532,6 +3002,14 @@ impl OpenAiResponsesStreamEncoder {
     }
 
     fn emit_event(&mut self, out: &mut BytesMut, event_type: &str, mut fields: Map<String, Value>) {
+        if matches!(
+            event_type,
+            "response.completed" | "response.incomplete" | "response.failed"
+        ) && let Some(image) = self.usage.image_tool
+            && let Some(response) = fields.get_mut("response")
+        {
+            response["tool_usage"] = json!({"image_gen":image});
+        }
         let seq = self.seq;
         self.seq += 1;
         fields.insert("type".to_owned(), Value::String(event_type.to_owned()));
@@ -2565,20 +3043,34 @@ impl OpenAiResponsesStreamEncoder {
         self.emit_event(out, "response.in_progress", in_prog_fields);
     }
 
+    fn take_upstream_item(&mut self, upstream_index: u32) -> Option<Box<Value>> {
+        match self.upstream_items.remove(&upstream_index) {
+            Some(UpstreamItem::Done(item)) => Some(item),
+            _ => None,
+        }
+    }
+
+    // The upstream original is used only when the client received exactly its text. Masking,
+    // redaction, translation or truncation in between keeps the rebuilt item.
     fn close_active_item(&mut self, out: &mut BytesMut) {
         let Some(active) = self.active_item.take() else {
             return;
         };
         match active {
             ActiveResponsesItem::Reasoning {
+                upstream_index,
                 output_index,
                 item_id,
                 summary_opened,
                 text_buf,
                 encrypted_content,
                 preset_summary,
-                ..
             } => {
+                let upstream = self.take_upstream_item(upstream_index).filter(|item| {
+                    // Raw `reasoning_text` also reaches the client as summary text and stays there:
+                    // replayed as `content`, the upstream would refuse it.
+                    joined_part_text(&item["summary"], "summary_text").as_ref() == Some(&text_buf)
+                });
                 if summary_opened {
                     let mut done_txt = Map::new();
                     done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
@@ -2607,14 +3099,19 @@ impl OpenAiResponsesStreamEncoder {
                     self.emit_event(out, "response.reasoning_summary_part.done", done_part);
                 }
 
-                let summary_arr: Vec<Value> = if !text_buf.is_empty() {
-                    vec![json!({ "type": "summary_text", "text": text_buf })]
-                } else {
+                let use_preset = !preset_summary.is_empty()
+                    && (text_buf.is_empty()
+                        || (preset_summary.len() > 1 && preset_summary.concat() == text_buf));
+                let summary_arr: Vec<Value> = if use_preset {
                     preset_summary
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .map(|s| json!({ "type": "summary_text", "text": s }))
                         .collect()
+                } else if !text_buf.is_empty() {
+                    vec![json!({ "type": "summary_text", "text": text_buf })]
+                } else {
+                    Vec::new()
                 };
 
                 let mut item_obj = Map::new();
@@ -2623,6 +3120,13 @@ impl OpenAiResponsesStreamEncoder {
                 item_obj.insert("summary".to_owned(), Value::Array(summary_arr));
                 if let Some(enc) = encrypted_content {
                     item_obj.insert("encrypted_content".to_owned(), Value::String(enc));
+                }
+                if let Some(item) = upstream {
+                    restore_upstream_fields(
+                        &mut item_obj,
+                        &item,
+                        &["summary", "encrypted_content"],
+                    );
                 }
                 let item_val = Value::Object(item_obj);
 
@@ -2636,13 +3140,17 @@ impl OpenAiResponsesStreamEncoder {
                 self.completed_output.push((output_index, item_val));
             }
             ActiveResponsesItem::Message {
+                upstream_index,
                 output_index,
                 item_id,
                 text_buf,
                 phase,
                 annotations,
-                ..
+                has_logprobs,
             } => {
+                let upstream = self.take_upstream_item(upstream_index).filter(|item| {
+                    joined_part_text(&item["content"], "output_text").as_ref() == Some(&text_buf)
+                });
                 let mut done_txt = Map::new();
                 done_txt.insert("item_id".to_owned(), Value::String(item_id.clone()));
                 done_txt.insert(
@@ -2653,11 +3161,14 @@ impl OpenAiResponsesStreamEncoder {
                 done_txt.insert("text".to_owned(), Value::String(text_buf.clone()));
                 self.emit_event(out, "response.output_text.done", done_txt);
 
-                let part_val = json!({
-                    "type": "output_text",
-                    "text": text_buf,
-                    "annotations": annotations,
-                });
+                let mut part_obj = Map::new();
+                part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+                part_obj.insert("text".to_owned(), Value::String(text_buf));
+                part_obj.insert("annotations".to_owned(), Value::Array(annotations));
+                if has_logprobs {
+                    part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+                }
+                let part_val = Value::Object(part_obj);
                 let mut done_part = Map::new();
                 done_part.insert("item_id".to_owned(), Value::String(item_id.clone()));
                 done_part.insert(
@@ -2677,6 +3188,18 @@ impl OpenAiResponsesStreamEncoder {
                     item_obj.insert("phase".to_owned(), Value::String(p.to_string()));
                 }
                 item_obj.insert("content".to_owned(), Value::Array(vec![part_val]));
+                if let Some(mut item) = upstream {
+                    for part in item["content"].as_array_mut().into_iter().flatten() {
+                        if part["annotations"].is_null() {
+                            part["annotations"] = json!([]);
+                        }
+                    }
+                    restore_upstream_fields(
+                        &mut item_obj,
+                        &item,
+                        &["status", "phase", "content", "encrypted_content"],
+                    );
+                }
                 let item_val = Value::Object(item_obj);
                 let mut done_item = Map::new();
                 done_item.insert(
@@ -2687,6 +3210,23 @@ impl OpenAiResponsesStreamEncoder {
                 self.emit_event(out, "response.output_item.done", done_item);
                 self.completed_output.push((output_index, item_val));
             }
+        }
+    }
+
+    fn close_open_tools(
+        &mut self,
+        out: &mut BytesMut,
+        select: impl Fn(&ActiveToolCallItem) -> bool,
+    ) {
+        let mut open: Vec<(usize, u32)> = self
+            .tool_items
+            .iter()
+            .filter(|(_, slot)| !slot.closed && select(slot))
+            .map(|(index, slot)| (slot.output_index, *index))
+            .collect();
+        open.sort_unstable();
+        for (_, index) in open {
+            self.close_tool_call(out, index);
         }
     }
 
@@ -2702,19 +3242,16 @@ impl OpenAiResponsesStreamEncoder {
         output_index
     }
 
-    fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
+    fn finish_tool_args(&mut self, out: &mut BytesMut, upstream_index: u32) {
         let Some(slot) = self.tool_items.get_mut(&upstream_index) else {
             return;
         };
-        if slot.closed {
+        if slot.args_done {
             return;
         }
-        slot.closed = true;
+        slot.args_done = true;
         let output_index = slot.output_index;
         let item_id = slot.item_id.clone();
-        let call_id = slot.call_id.clone();
-        let name = slot.name.clone();
-        let namespace = slot.namespace.clone();
         let is_custom = slot.is_custom;
         let args_buf = slot.args_buf.clone();
         let emitted_input = slot.custom_stream.emitted_input.clone();
@@ -2746,14 +3283,52 @@ impl OpenAiResponsesStreamEncoder {
             }
 
             let mut input_done = Map::new();
-            input_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
+            input_done.insert("item_id".to_owned(), Value::String(item_id));
             input_done.insert(
                 "output_index".to_owned(),
                 Value::Number(output_index.into()),
             );
-            input_done.insert("input".to_owned(), Value::String(final_input.clone()));
+            input_done.insert("input".to_owned(), Value::String(final_input));
             self.emit_event(out, "response.custom_tool_call_input.done", input_done);
+            return;
+        }
 
+        let args = if args_buf.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            args_buf
+        };
+        let mut args_done = Map::new();
+        args_done.insert("item_id".to_owned(), Value::String(item_id));
+        args_done.insert(
+            "output_index".to_owned(),
+            Value::Number(output_index.into()),
+        );
+        args_done.insert("arguments".to_owned(), Value::String(args));
+        self.emit_event(out, "response.function_call_arguments.done", args_done);
+    }
+
+    fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
+        self.finish_tool_args(out, upstream_index);
+        let upstream = self.take_upstream_item(upstream_index);
+        let Some(slot) = self.tool_items.get_mut(&upstream_index) else {
+            return;
+        };
+        if slot.closed {
+            return;
+        }
+        slot.closed = true;
+        let output_index = slot.output_index;
+        let item_id = slot.item_id.clone();
+        let call_id = slot.call_id.clone();
+        let name = slot.name.clone();
+        let namespace = slot.namespace.clone();
+        let is_custom = slot.is_custom;
+        let args_buf = slot.args_buf.clone();
+
+        if is_custom {
+            let final_input = extract_custom_tool_raw_input(&args_buf);
+            let upstream = upstream.filter(|item| item["input"] == final_input);
             let mut completed_obj = Map::new();
             completed_obj.insert(
                 "type".to_owned(),
@@ -2767,6 +3342,13 @@ impl OpenAiResponsesStreamEncoder {
             }
             completed_obj.insert("input".to_owned(), Value::String(final_input));
             completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+            if let Some(item) = upstream {
+                restore_upstream_fields(
+                    &mut completed_obj,
+                    &item,
+                    &["status", "encrypted_content"],
+                );
+            }
             let completed_item = Value::Object(completed_obj);
             let mut item_done = Map::new();
             item_done.insert(
@@ -2779,21 +3361,12 @@ impl OpenAiResponsesStreamEncoder {
             return;
         }
 
+        let upstream = upstream.filter(|item| item["arguments"] == args_buf);
         let args = if args_buf.trim().is_empty() {
             "{}".to_owned()
         } else {
             args_buf
         };
-
-        let mut args_done = Map::new();
-        args_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
-        args_done.insert(
-            "output_index".to_owned(),
-            Value::Number(output_index.into()),
-        );
-        args_done.insert("arguments".to_owned(), Value::String(args.clone()));
-        self.emit_event(out, "response.function_call_arguments.done", args_done);
-
         let mut completed_obj = Map::new();
         completed_obj.insert("type".to_owned(), Value::String("function_call".to_owned()));
         completed_obj.insert("id".to_owned(), Value::String(item_id));
@@ -2804,6 +3377,18 @@ impl OpenAiResponsesStreamEncoder {
         }
         completed_obj.insert("arguments".to_owned(), Value::String(args));
         completed_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+        if let Some(item) = upstream {
+            restore_upstream_fields(
+                &mut completed_obj,
+                &item,
+                &[
+                    "arguments",
+                    "status",
+                    "encrypted_function_args",
+                    "encrypted_content",
+                ],
+            );
+        }
         let completed_item = Value::Object(completed_obj);
         let mut item_done = Map::new();
         item_done.insert(
@@ -2875,9 +3460,50 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     }
                 }
             }
+            FlatStreamEvent::ItemMeta {
+                index,
+                item_id,
+                revised_prompt,
+                has_output_logprobs,
+                upstream_item,
+            } => {
+                match upstream_item {
+                    Some(UpstreamItem::Pending) => {
+                        self.upstream_items
+                            .entry(index)
+                            .or_insert(UpstreamItem::Pending);
+                    }
+                    Some(done) => {
+                        self.upstream_items.insert(index, done);
+                        if self.tool_items.get(&index).is_some_and(|s| s.args_done) {
+                            self.close_tool_call(out, index);
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(id) = item_id.filter(|s| !s.trim().is_empty()) {
+                    self.pending_item_ids.insert(index, id);
+                }
+                if let Some(rp) = revised_prompt.filter(|s| !s.is_empty()) {
+                    self.pending_revised_prompts.insert(index, rp);
+                }
+                if has_output_logprobs {
+                    if let Some(ActiveResponsesItem::Message {
+                        upstream_index,
+                        has_logprobs,
+                        ..
+                    }) = self.active_item.as_mut()
+                        && *upstream_index == index
+                    {
+                        *has_logprobs = true;
+                    } else {
+                        self.pending_text_logprobs.insert(index);
+                    }
+                }
+            }
             FlatStreamEvent::SearchResult { .. } => {}
 
-            FlatStreamEvent::MediaOutput { media, .. } => {
+            FlatStreamEvent::MediaOutput { index, media } => {
                 if let MediaSource::Base64 { data } = media.source {
                     let trimmed = data.trim();
                     if !trimmed.is_empty() {
@@ -2886,7 +3512,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
 
                         let output_index = self.next_output_index;
                         self.next_output_index += 1;
-                        let item_id = self.ids.synth("ig_", output_index);
+                        let item_id = self
+                            .pending_item_ids
+                            .remove(&index)
+                            .unwrap_or_else(|| self.ids.synth("ig_", output_index));
+                        let revised_prompt = self.pending_revised_prompts.remove(&index);
 
                         let mut added = Map::new();
                         added.insert(
@@ -2911,12 +3541,18 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         ig_done.insert("item_id".to_owned(), Value::String(item_id.clone()));
                         self.emit_event(out, "response.image_generation_call.completed", ig_done);
 
-                        let done_item_val = json!({
-                            "id": item_id,
-                            "type": "image_generation_call",
-                            "status": "completed",
-                            "result": trimmed,
-                        });
+                        let mut done_obj = Map::new();
+                        done_obj.insert("id".to_owned(), Value::String(item_id));
+                        done_obj.insert(
+                            "type".to_owned(),
+                            Value::String("image_generation_call".to_owned()),
+                        );
+                        done_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
+                        if let Some(rp) = revised_prompt {
+                            done_obj.insert("revised_prompt".to_owned(), Value::String(rp));
+                        }
+                        done_obj.insert("result".to_owned(), Value::String(trimmed.to_owned()));
+                        let done_item_val = Value::Object(done_obj);
                         let mut done_item = Map::new();
                         done_item.insert(
                             "output_index".to_owned(),
@@ -3256,7 +3892,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     self.close_active_item(out);
                     let output_index = self.next_output_index;
                     self.next_output_index += 1;
-                    let item_id = self.ids.synth("msg_", output_index);
+                    let item_id = self
+                        .pending_item_ids
+                        .remove(&index)
+                        .unwrap_or_else(|| self.ids.synth("msg_", output_index));
+                    let has_logprobs = self.pending_text_logprobs.remove(&index);
 
                     let mut added_item = Map::new();
                     added_item.insert("type".to_owned(), Value::String("message".to_owned()));
@@ -3276,6 +3916,13 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     added.insert("item".to_owned(), Value::Object(added_item));
                     self.emit_event(out, "response.output_item.added", added);
 
+                    let mut part_obj = Map::new();
+                    part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+                    part_obj.insert("text".to_owned(), Value::String(String::new()));
+                    part_obj.insert("annotations".to_owned(), Value::Array(Vec::new()));
+                    if has_logprobs {
+                        part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+                    }
                     let mut part_added = Map::new();
                     part_added.insert("item_id".to_owned(), Value::String(item_id.clone()));
                     part_added.insert(
@@ -3283,14 +3930,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         Value::Number(output_index.into()),
                     );
                     part_added.insert("content_index".to_owned(), Value::Number(0.into()));
-                    part_added.insert(
-                        "part".to_owned(),
-                        json!({
-                            "type": "output_text",
-                            "text": "",
-                            "annotations": [],
-                        }),
-                    );
+                    part_added.insert("part".to_owned(), Value::Object(part_obj));
                     self.emit_event(out, "response.content_part.added", part_added);
 
                     self.active_item = Some(ActiveResponsesItem::Message {
@@ -3300,6 +3940,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         text_buf: String::new(),
                         phase: norm_phase.clone(),
                         annotations: Vec::new(),
+                        has_logprobs,
                     });
                 }
 
@@ -3373,9 +4014,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 } else {
                     call_id
                 };
-                let item_id = self
-                    .ids
-                    .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index);
+                let item_id = self.pending_item_ids.remove(&index).unwrap_or_else(|| {
+                    self.ids
+                        .synth(if effective_custom { "ctc_" } else { "fc_" }, output_index)
+                });
 
                 let mut added = Map::new();
                 added.insert(
@@ -3427,6 +4069,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         is_custom: effective_custom,
                         args_buf: String::new(),
                         custom_stream: CustomInputStreamState::default(),
+                        args_done: false,
                         closed: false,
                     },
                 );
@@ -3452,7 +4095,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     },
                 }
                 let maybe_delta = if let Some(slot) = self.tool_items.get_mut(&index) {
-                    if !slot.closed {
+                    if !slot.args_done {
                         slot.args_buf.push_str(&partial_json);
                         if slot.is_custom {
                             let piece = slot.custom_stream.push_json_chunk(&partial_json);
@@ -3529,7 +4172,10 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 if self.ignored_indices.contains(&index) {
                     return Ok(());
                 }
-                self.close_tool_call(out, index);
+                self.finish_tool_args(out, index);
+                if self.upstream_items.get(&index) != Some(&UpstreamItem::Pending) {
+                    self.close_tool_call(out, index);
+                }
             }
             FlatStreamEvent::Usage(u) => {
                 self.usage.merge_from(&u);
@@ -3542,17 +4188,7 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
             FlatStreamEvent::Stop { reason, .. } => {
                 self.ensure_preamble(out);
                 self.close_active_item(out);
-
-                let mut unclosed_tools: Vec<(usize, u32)> = self
-                    .tool_items
-                    .iter()
-                    .filter(|(_, s)| !s.closed)
-                    .map(|(u_idx, s)| (s.output_index, *u_idx))
-                    .collect();
-                unclosed_tools.sort_unstable_by_key(|(o_idx, _)| *o_idx);
-                for (_, u_idx) in unclosed_tools {
-                    self.close_tool_call(out, u_idx);
-                }
+                self.close_open_tools(out, |_| true);
 
                 self.completed_output.sort_by_key(|(idx, _)| *idx);
                 let output_items: Vec<Value> = self
@@ -3590,6 +4226,8 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                 self.saw_stop = true;
             }
             FlatStreamEvent::Error(err) => {
+                // Calls that already ended are complete, even if the upstream item never came.
+                self.close_open_tools(out, |slot| slot.args_done);
                 let id = self.effective_response_id();
                 let code = responses_error_code(&err);
                 let mut fields = Map::new();
@@ -3605,6 +4243,11 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         }
                     }),
                 );
+                if self.usage.openai_write.is_some()
+                    && let Some(response) = fields.get_mut("response")
+                {
+                    response["usage"] = build_responses_usage_json(&self.usage);
+                }
                 self.emit_event(out, "response.failed", fields);
                 self.saw_error = true;
             }
@@ -3675,13 +4318,19 @@ fn responses_error_code(err: &CanonicalStreamError) -> &str {
 
 fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let input = u.input_tokens.unwrap_or(0);
-    let cached =
-        u.cache_read_input_tokens.unwrap_or(0) + u.cache_creation_input_tokens.unwrap_or(0);
-    let prompt = input + cached;
+    let read = u.cache_read_input_tokens.unwrap_or(0);
+    let write = u.cache_creation_input_tokens.unwrap_or(0);
+    let cached = if u.openai_write.is_some() {
+        read
+    } else {
+        read + write
+    };
+    let prompt = input + read + write;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
     let mut input_details = Map::new();
     input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    u.write_openai_cache(&mut input_details);
     if let Some(img_in) = u.image_input_tokens {
         input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
     }
@@ -3747,27 +4396,41 @@ impl OpenAiResponsesResponseRenderer {
 
         let mut pending_phase: Option<CompactString> = None;
         let mut pending_annotations = Vec::<Value>::new();
+        let mut pending_msg_id: Option<String> = None;
+        let mut pending_has_logprobs = false;
         let flush_text = |text_open: &mut bool,
                           pending_text: &mut String,
                           pending_phase: &mut Option<CompactString>,
                           pending_annotations: &mut Vec<Value>,
+                          pending_msg_id: &mut Option<String>,
+                          pending_has_logprobs: &mut bool,
                           output_items: &mut Vec<Value>| {
             if !*text_open {
                 return;
             }
-            let msg_id = ids.synth("msg_", output_items.len());
+            let msg_id = pending_msg_id
+                .take()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| ids.synth("msg_", output_items.len()));
             let txt = std::mem::take(pending_text);
+            let has_logprobs = std::mem::take(pending_has_logprobs);
             *text_open = false;
+            let mut part_obj = Map::new();
+            part_obj.insert("type".to_owned(), Value::String("output_text".to_owned()));
+            part_obj.insert("text".to_owned(), Value::String(txt));
+            part_obj.insert(
+                "annotations".to_owned(),
+                Value::Array(std::mem::take(pending_annotations)),
+            );
+            if has_logprobs {
+                part_obj.insert("logprobs".to_owned(), Value::Array(Vec::new()));
+            }
             let mut msg = json!({
                 "type": "message",
                 "id": msg_id,
                 "role": "assistant",
                 "status": "completed",
-                "content": [{
-                    "type": "output_text",
-                    "text": txt,
-                    "annotations": std::mem::take(pending_annotations),
-                }]
+                "content": [Value::Object(part_obj)]
             });
             if let Some(phase) = pending_phase.take() {
                 msg["phase"] = Value::String(phase.to_string());
@@ -3794,6 +4457,8 @@ impl OpenAiResponsesResponseRenderer {
                             &mut pending_text,
                             &mut pending_phase,
                             &mut pending_annotations,
+                            &mut pending_msg_id,
+                            &mut pending_has_logprobs,
                             &mut output_items,
                         );
                         output_items.push(payload.clone());
@@ -3830,20 +4495,27 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_text,
                         &mut pending_phase,
                         &mut pending_annotations,
+                        &mut pending_msg_id,
+                        &mut pending_has_logprobs,
                         &mut output_items,
                     );
                     let rs_id = item_id
                         .filter(|id| !id.trim().is_empty())
                         .or_else(|| response.reasoning_item_ids.get(&idx).cloned())
                         .unwrap_or_else(|| ids.synth("rs_", output_items.len()));
-                    let summary_arr: Vec<Value> = if !thought_txt.is_empty() {
-                        vec![json!({ "type": "summary_text", "text": thought_txt })]
-                    } else {
+                    let use_preset = !preset_sum.is_empty()
+                        && (thought_txt.is_empty()
+                            || (preset_sum.len() > 1 && preset_sum.concat() == thought_txt));
+                    let summary_arr: Vec<Value> = if use_preset {
                         preset_sum
                             .into_iter()
                             .filter(|s| !s.is_empty())
                             .map(|s| json!({ "type": "summary_text", "text": s }))
                             .collect()
+                    } else if !thought_txt.is_empty() {
+                        vec![json!({ "type": "summary_text", "text": thought_txt })]
+                    } else {
+                        Vec::new()
                     };
                     let mut r_obj = Map::new();
                     r_obj.insert("type".to_owned(), Value::String("reasoning".to_owned()));
@@ -3868,18 +4540,29 @@ impl OpenAiResponsesResponseRenderer {
                     }
                     if !text.is_empty() {
                         let norm_phase = phase.as_ref().filter(|s| !s.trim().is_empty()).cloned();
-                        if text_open && pending_phase != norm_phase {
+                        let block_msg_id = response.item_ids.get(&idx).cloned();
+                        let block_has_logprobs = response.text_logprobs_blocks.contains(&idx);
+                        if text_open
+                            && (pending_phase != norm_phase
+                                || (block_msg_id.is_some() && pending_msg_id != block_msg_id))
+                        {
                             flush_text(
                                 &mut text_open,
                                 &mut pending_text,
                                 &mut pending_phase,
                                 &mut pending_annotations,
+                                &mut pending_msg_id,
+                                &mut pending_has_logprobs,
                                 &mut output_items,
                             );
                         }
                         if !text_open {
                             pending_phase = norm_phase;
+                            pending_msg_id = block_msg_id;
+                        } else if pending_msg_id.is_none() {
+                            pending_msg_id = block_msg_id;
                         }
+                        pending_has_logprobs |= block_has_logprobs;
                         if let Some(citations) = response.text_citations.get(&idx) {
                             let offset = pending_text.chars().count() as u64;
                             for value in citations.iter().filter(|v| is_response_annotation(v)) {
@@ -3917,6 +4600,8 @@ impl OpenAiResponsesResponseRenderer {
                         &mut pending_text,
                         &mut pending_phase,
                         &mut pending_annotations,
+                        &mut pending_msg_id,
+                        &mut pending_has_logprobs,
                         &mut output_items,
                     );
                     let (wire_name, wire_namespace) = resolve_responses_wire_tool_name(
@@ -3935,7 +4620,12 @@ impl OpenAiResponsesResponseRenderer {
                     let is_custom = response.custom_tool_blocks.contains(&idx)
                         || custom_tool_names.contains(name.as_str());
                     if is_custom {
-                        let ctc_id = ids.synth("ctc_", output_items.len());
+                        let ctc_id = response
+                            .item_ids
+                            .get(&idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| ids.synth("ctc_", output_items.len()));
                         let raw_input = extract_custom_tool_raw_input(args_json);
                         let mut ctc_obj = Map::new();
                         ctc_obj.insert(
@@ -3952,7 +4642,12 @@ impl OpenAiResponsesResponseRenderer {
                         ctc_obj.insert("status".to_owned(), Value::String("completed".to_owned()));
                         output_items.push(Value::Object(ctc_obj));
                     } else {
-                        let fc_id = ids.synth("fc_", output_items.len());
+                        let fc_id = response
+                            .item_ids
+                            .get(&idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| ids.synth("fc_", output_items.len()));
                         let args = if args_json.trim().is_empty() {
                             "{}"
                         } else {
@@ -3980,15 +4675,30 @@ impl OpenAiResponsesResponseRenderer {
                                 &mut pending_text,
                                 &mut pending_phase,
                                 &mut pending_annotations,
+                                &mut pending_msg_id,
+                                &mut pending_has_logprobs,
                                 &mut output_items,
                             );
-                            let ig_id = ids.synth("ig_", output_items.len());
-                            output_items.push(json!({
-                                "id": ig_id,
-                                "type": "image_generation_call",
-                                "status": "completed",
-                                "result": trimmed,
-                            }));
+                            let ig_id = response
+                                .item_ids
+                                .get(&idx)
+                                .filter(|s| !s.trim().is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| ids.synth("ig_", output_items.len()));
+                            let mut ig_obj = Map::new();
+                            ig_obj.insert("id".to_owned(), Value::String(ig_id));
+                            ig_obj.insert(
+                                "type".to_owned(),
+                                Value::String("image_generation_call".to_owned()),
+                            );
+                            ig_obj
+                                .insert("status".to_owned(), Value::String("completed".to_owned()));
+                            if let Some(rp) = response.image_revised_prompts.get(&idx) {
+                                ig_obj
+                                    .insert("revised_prompt".to_owned(), Value::String(rp.clone()));
+                            }
+                            ig_obj.insert("result".to_owned(), Value::String(trimmed.to_owned()));
+                            output_items.push(Value::Object(ig_obj));
                         }
                     }
                 }
@@ -4000,6 +4710,8 @@ impl OpenAiResponsesResponseRenderer {
             &mut pending_text,
             &mut pending_phase,
             &mut pending_annotations,
+            &mut pending_msg_id,
+            &mut pending_has_logprobs,
             &mut output_items,
         );
         if let Some(fallback_sig) = fallback_gemini_sig {
@@ -4046,6 +4758,9 @@ impl OpenAiResponsesResponseRenderer {
             "usage".to_owned(),
             build_responses_usage_json(&response.usage),
         );
+        if let Some(image) = response.usage.image_tool {
+            body_map.insert("tool_usage".into(), json!({"image_gen":image}));
+        }
         if let Some(inc_reason) = incomplete_reason {
             body_map.insert(
                 "incomplete_details".to_owned(),

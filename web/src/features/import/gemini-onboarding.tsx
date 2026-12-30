@@ -20,15 +20,13 @@ import type { GeminiEnvironment } from './gemini-environments'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
-  useGeminiWrite,
+  trackVmWrite,
 } from './gemini-operations'
 
 export type GeminiOnboardingStepName =
   'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
 export type GeminiOnboardingStatus =
   'pending' | 'running' | 'completed' | 'failed'
-export type GeminiOnboardingGate =
-  'onboarding_in_progress' | 'onboarding_failed'
 
 export type GeminiOnboardingStep = {
   status: GeminiOnboardingStatus
@@ -120,7 +118,7 @@ export function onboardingErrorText(step: GeminiOnboardingStep): string {
 
 /** The onboarding state of an environment as the list shows it (`null` = not gated). */
 export function onboardingNotice(
-  environment: Pick<GeminiEnvironment, 'onboarding' | 'onboarding_gate'>
+  environment: Pick<GeminiEnvironment, 'onboarding'>
 ): { tone: 'progress' | 'failed'; text: string } | null {
   const ob = environment.onboarding
   if (!ob || ob.status === 'completed') return null
@@ -380,8 +378,8 @@ export function GeminiOnboardingProgress({
   const client = useQueryClient()
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
+  // 按钮重新渲染成禁用之前，也要拦住连点。
   const retryPending = useRef(false)
-  const begin = useGeminiWrite()
   const [attempt, setAttempt] = useState(initial)
   const [generation, setGeneration] = useState(0)
   const [polledRun, setPolledRun] = useState<{
@@ -474,14 +472,13 @@ export function GeminiOnboardingProgress({
     syncedFailureKeyRef.current = null
     setRetrying(true)
     setRetryError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
-      const reset = await retryGeminiOnboarding(environmentId, true)
-      finish?.('success')
+      const reset = await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environmentId, true)
+      )
       setAttempt(reset.onboarding)
       setGeneration((previous) => previous + 1)
     } catch (error) {
-      finish?.('error')
       setRetryError(retryErrorText(error))
     } finally {
       retryPending.current = false
@@ -594,10 +591,7 @@ export function GeminiOnboardingPanel({
 export function GeminiOnboardingNotice({
   environment,
 }: {
-  environment: Pick<
-    GeminiEnvironment,
-    'id' | 'onboarding' | 'onboarding_gate'
-  > & {
+  environment: Pick<GeminiEnvironment, 'id' | 'onboarding'> & {
     validation_url?: string | null
     appeal_url?: string | null
     account?: {
@@ -611,7 +605,6 @@ export function GeminiOnboardingNotice({
   const retryPending = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const notice = onboardingNotice(environment)
-  const begin = useGeminiWrite()
   if (!notice) return null
   const ob = environment.onboarding
   const failedStep =
@@ -643,13 +636,12 @@ export function GeminiOnboardingNotice({
     retryPending.current = true
     setBusy(true)
     setError(null)
-    const finish = begin?.('重试账号接入验证')
     try {
-      await retryGeminiOnboarding(environment.id, true)
+      await trackVmWrite(client, () =>
+        retryGeminiOnboarding(environment.id, true)
+      )
       await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      finish?.('success')
     } catch (e) {
-      finish?.('error')
       setError(retryErrorText(e))
     } finally {
       retryPending.current = false

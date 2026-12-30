@@ -38,6 +38,7 @@ impl TailOutput {
         flush_stream_tail(
             tx,
             events,
+            None,
             &mut self.restorer,
             &mut no_limiter,
             &mut self.encoder,
@@ -50,6 +51,7 @@ impl TailOutput {
             truncated,
             None,
             &mut noop_mask,
+            None,
         )
         .await
     }
@@ -345,12 +347,14 @@ pub(super) fn make_qa_endpoint(
     }
 }
 
-pub(super) async fn spawn_qa_mock_server<F, Fut>(
+pub(super) async fn spawn_qa_mock_server<F, Fut, B>(
     handler: F,
 ) -> (String, tokio::task::JoinHandle<()>)
 where
     F: Fn(http::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = http::Response<http_body_util::Full<Bytes>>> + Send + 'static,
+    Fut: std::future::Future<Output = http::Response<B>> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     use hyper::server::conn::http1 as hyper_http1;
     use hyper::service::service_fn;

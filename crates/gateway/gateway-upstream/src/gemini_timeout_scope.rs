@@ -24,6 +24,19 @@ pub const GATEWAY_POLICY_MIN_MS: u64 = 100;
 /// The Rust UDS wait outlives the kernel's own first-byte deadline by this much, so the kernel
 /// answers `504 first_byte_timeout` and cancels its turn before the socket is dropped.
 pub const KERNEL_FIRST_BYTE_GRACE_MS: u64 = 5_000;
+/// Minimum viable remaining first-byte budget (excluding `KERNEL_FIRST_BYTE_GRACE_MS`) before
+/// launching a Gemini attempt when the configured base budget is at least that large. Prevents
+/// a 55s pre-commit cap from shrinking Attempt 2/3 down to `100ms` and amplifying fake
+/// `504 first_byte_timeout` errors onto healthy accounts.
+pub const MIN_RETRY_FIRST_BYTE_MS: u64 = 10_000;
+
+/// Returns `true` on a retry hop when prior attempts already consumed at least `GRACE + MIN_RETRY`
+/// and the remaining pre-commit budget `rem_ms` is too small for another viable Gemini turn.
+/// Attempt 1 and tight-deadline callers/tests (`elapsed_ms < GRACE + MIN_RETRY`) are unaffected.
+pub fn gemini_retry_budget_insufficient(elapsed_ms: u64, rem_ms: u64) -> bool {
+    let min_total = KERNEL_FIRST_BYTE_GRACE_MS.saturating_add(MIN_RETRY_FIRST_BYTE_MS);
+    elapsed_ms >= min_total && rem_ms < min_total
+}
 
 const BYTES_PER_TOKEN: u64 = 4;
 const MAX_COUNTED_BYTES: u64 = 16 * 1024 * 1024;
@@ -112,12 +125,16 @@ pub fn estimate_input_tokens(body: &Value) -> u64 {
 /// Token estimate straight from raw request bytes. Bodies too small to exceed the adaptive base
 /// (bytes / 4 <= base) are not parsed at all.
 pub fn estimate_input_tokens_from_raw(raw: &[u8]) -> u64 {
-    if (raw.len() as u64) / BYTES_PER_TOKEN <= ADAPTIVE_FIRST_BYTE_BASE_TOKENS {
+    if !needs_token_estimate(raw.len()) {
         return 0;
     }
     serde_json::from_slice::<Value>(raw)
         .map(|v| estimate_input_tokens(&v))
         .unwrap_or(0)
+}
+
+pub(crate) fn needs_token_estimate(raw_len: usize) -> bool {
+    (raw_len as u64) / BYTES_PER_TOKEN > ADAPTIVE_FIRST_BYTE_BASE_TOKENS
 }
 
 /// `adaptiveFirstByteTimeoutMs(baseMs, estimatedInputTokens)`.
@@ -212,5 +229,17 @@ mod tests {
             p,
             json!({"queue_wait_ms": 20_000, "first_byte_timeout_ms": 180_000, "stream_idle_timeout_ms": 180_000})
         );
+    }
+
+    #[test]
+    fn remaining_budget_guard_prevents_doomed_100ms_retry_without_affecting_tight_tests() {
+        // Production: Attempt 1 burned 50s of 55s cap, leaving 5.03s for Attempt 2.
+        assert!(gemini_retry_budget_insufficient(49_963, 5_030));
+        assert!(gemini_retry_budget_insufficient(40_000, 14_999));
+        // Healthy remaining budget still proceeds.
+        assert!(!gemini_retry_budget_insufficient(40_000, 15_000));
+        // Attempt 1 or tight-deadline callers/tests are unaffected.
+        assert!(!gemini_retry_budget_insufficient(0, 150));
+        assert!(!gemini_retry_budget_insufficient(300, 150));
     }
 }

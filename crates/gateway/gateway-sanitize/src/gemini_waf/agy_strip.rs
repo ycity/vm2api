@@ -10,8 +10,10 @@ use super::waf_v2::{
 };
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
-    FlatRole, OfficialHarnessKind, transform_with_protection,
+    FlatRole, OfficialHarnessKind, ReminderWrapper, TargetChannel, transform_with_protection,
 };
+use gateway_proto::body_prep::{scrub_internal_leaks_with_context, strip_official_env_tags};
+use gateway_proto::wire::anthropic::strip_official_boilerplate_from_text;
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -20,16 +22,48 @@ use std::sync::LazyLock;
 pub(super) fn apply_agy_cli_strip_with_config(
     draft: &mut AttemptDraft,
     cfg: &GeminiWafConfig,
+    target_channel: TargetChannel,
 ) -> bool {
     let origin_is_agy = draft.facts().client_origin.is_agy_cli();
+    let strip_all_leading_system_for_crag_agy =
+        origin_is_agy && target_channel == TargetChannel::GeminiCrag;
     let strip_cc_codex =
         cfg.waf_enabled || cfg.inbound_system_mode == InboundSystemMode::StrictPure;
 
-    // 1. Strip official prompts from ALL directives (`Leading` AND `AfterItem`), preserving
-    //    mixed custom instructions and `turn_controls` metadata.
+    // 1. Strip official prompts from directives:
+    //    - For verified official Antigravity CLI requests targeting `TargetChannel::GeminiCrag`,
+    //      strip ALL inbound caller `DirectivePos::Leading` directives completely (preserving
+    //      operator-injected directives tracked by `gateway_injected_system_indices` and any
+    //      `turn_controls` metadata), because `craggemini` injects its own official Agy system
+    //      instruction and any residual inbound system text causes double-system leakage.
+    //    - For non-`AgyCli` requests, `GoogleAiPlan`, or mid-turn `AfterItem` directives,
+    //      strip official boilerplate tags while preserving mixed custom instructions.
+    let operator_indices = draft.gateway_injected_system_indices.clone();
     let mut dir_updates: Vec<Option<String>> = Vec::with_capacity(draft.directives().len());
     let mut any_dir_mutated = false;
-    for dir in draft.directives() {
+    for (dir_idx, dir) in draft.directives().iter().enumerate() {
+        let is_operator_leading =
+            dir.position == DirectivePos::Leading && operator_indices.contains(&dir_idx);
+        if strip_all_leading_system_for_crag_agy
+            && dir.position == DirectivePos::Leading
+            && !is_operator_leading
+        {
+            if !dir.text.is_empty() {
+                any_dir_mutated = true;
+                dir_updates.push(Some(String::new()));
+            } else {
+                // Ensure empty caller leading directives without `turn_controls` are pruned too.
+                if !dir
+                    .turn_controls
+                    .as_ref()
+                    .is_some_and(|tc| tc.has_any_control())
+                {
+                    any_dir_mutated = true;
+                }
+                dir_updates.push(None);
+            }
+            continue;
+        }
         let is_agy_origin =
             dir.origin == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::AgyCliIdentity);
         let is_cc_origin = matches!(
@@ -44,15 +78,25 @@ pub(super) fn apply_agy_cli_strip_with_config(
         // `<skills>` (otherwise `is_agy_cli_system_text` sees already-stripped text and fails).
         let raw_is_agy = is_agy_cli_system_text(&dir.text);
         let strip_full_agy = raw_is_agy || is_agy_origin || origin_is_agy;
-        let stripped =
-            strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy);
-        let next = if is_cc_origin && strip_cc_codex && stripped == dir.text {
-            // Pure official CC/Env/Attribution block that did not carry mixed custom remainder.
+        // The classifier marks the whole directive as soon as it contains an environment block, so
+        // cut that block out instead of treating the caller's surrounding rules as official text.
+        let is_env_block = strip_cc_codex
+            && dir.origin
+                == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock);
+        let stripped = if is_env_block {
+            strip_env_block_from_directive(&dir.text, strip_full_agy)
+        } else {
+            strip_inbound_official_text_with_agy(&dir.text, strip_cc_codex, strip_full_agy)
+        };
+        let next = if is_cc_origin && strip_cc_codex && !is_env_block && stripped == dir.text {
+            // Pure official CC/Attribution block that did not carry mixed custom remainder.
             String::new()
         } else {
             stripped
         };
-        if next != dir.text {
+        // Env directives are always updated: their origin must be reset below even when the only
+        // match was a fenced example, otherwise the native builder drops the caller's text.
+        if is_env_block || next != dir.text {
             any_dir_mutated = true;
             dir_updates.push(Some(next));
         } else {
@@ -61,8 +105,13 @@ pub(super) fn apply_agy_cli_strip_with_config(
     }
     if any_dir_mutated {
         let mut idx = 0usize;
+        let mut kept_idx = 0usize;
+        let mut next_operator_indices: Vec<usize> = Vec::with_capacity(operator_indices.len());
         draft.retain_directives_mut(|dir| {
-            if let Some(updated) = dir_updates[idx].take() {
+            let old_idx = idx;
+            idx += 1;
+            let is_operator = operator_indices.contains(&old_idx);
+            if let Some(updated) = dir_updates[old_idx].take() {
                 dir.text = updated;
                 // RC-3: When official boilerplate is peeled off an `OfficialHarness` directive
                 // and custom user instructions remain, downgrade `dir.origin` so downstream
@@ -76,46 +125,127 @@ pub(super) fn apply_agy_cli_strip_with_config(
                     };
                 }
             }
-            idx += 1;
-            !dir.text.trim().is_empty()
+            let keep = !dir.text.trim().is_empty()
                 || dir
                     .turn_controls
                     .as_ref()
-                    .is_some_and(|tc| tc.has_any_control())
+                    .is_some_and(|tc| tc.has_any_control());
+            if keep {
+                if is_operator {
+                    next_operator_indices.push(kept_idx);
+                }
+                kept_idx += 1;
+            }
+            keep
         });
+        draft.gateway_injected_system_indices = next_operator_indices;
     }
 
     // 2. Strip official prompts inside user-message `is_system_context` items and paired
     //    `<system-reminder>` / context envelopes across ALL turns (`..len()`), keeping fenced
-    //    code and benign custom prose intact. For verified `AgyCli` traffic, also unwrap
-    //    `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`, and strip
-    //    nested `Created At / Completed At` wrappers on inbound tool results so outer
-    //    `agy 1.5.20` never double-wraps them.
+    //    code and benign custom prose intact.
+    //    For verified `AgyCli` traffic targeting `TargetChannel::GeminiCrag`:
+    //    - Strip ALL leading system content before the user's actual request in Turn 1
+    //      (leading `is_system_context` items, leading `<system-reminder>`/`<system_prompt>`/
+    //      `[System Context]`/`[System Instructions]`/Agy XML blocks, and any text items or
+    //      preamble strictly before the first unprotected `<USER_REQUEST>`).
+    //    - Across all turns, unwrap `<USER_REQUEST>`, strip `<ADDITIONAL_METADATA>` /
+    //      `<USER_SETTINGS_CHANGE>` / `<SYSTEM_MESSAGE>`, and strip nested
+    //      `Created At / Completed At` wrappers on inbound tool results so `craggemini`
+    //      never double-wraps them.
+    let first_assistant = draft.first_assistant_index().unwrap_or(draft.items().len());
+    let turn1_user_request_idx = if strip_all_leading_system_for_crag_agy {
+        draft.items()[..first_assistant]
+            .iter()
+            .enumerate()
+            .find_map(|(idx, it)| {
+                if it.readonly_protected || it.role != FlatRole::User {
+                    return None;
+                }
+                if let FlatBlock::Text {
+                    text,
+                    signature: None,
+                    ..
+                } = &it.block
+                {
+                    if has_unprotected_paired_xml_tag(text, "USER_REQUEST") {
+                        return Some(idx);
+                    }
+                }
+                None
+            })
+    } else {
+        None
+    };
+
     let mut item_updates: Vec<(usize, String)> = Vec::new();
     let mut tool_result_updates: Vec<(usize, String)> = Vec::new();
+    let mut seen_turn1_real_user = false;
     for (idx, it) in draft.items().iter().enumerate() {
         if it.readonly_protected {
+            if idx < first_assistant
+                && it.role == FlatRole::User
+                && matches!(it.block, FlatBlock::Media(_))
+            {
+                seen_turn1_real_user = true;
+            }
             continue;
         }
         match &it.block {
+            FlatBlock::Media(_) if idx < first_assistant && it.role == FlatRole::User => {
+                seen_turn1_real_user = true;
+            }
             FlatBlock::Text {
                 text,
                 signature: None,
                 ..
             } if it.role == FlatRole::User => {
-                let item_has_agy_identity = is_agy_cli_system_text(text);
-                let mut cleaned = strip_inbound_official_from_user_item(
-                    text,
-                    it.is_system_context,
-                    strip_cc_codex,
-                    item_has_agy_identity,
-                    &cfg.system_prompt_tag,
-                );
-                if origin_is_agy || item_has_agy_identity {
-                    cleaned = strip_agy_cli_user_envelopes(&cleaned);
-                }
-                if cleaned != *text {
-                    item_updates.push((idx, cleaned));
+                if strip_all_leading_system_for_crag_agy && idx < first_assistant {
+                    let cleaned = if let Some(req_idx) = turn1_user_request_idx {
+                        if idx < req_idx {
+                            String::new()
+                        } else if idx == req_idx {
+                            let without_preamble =
+                                strip_prefix_before_first_unprotected_user_request(text);
+                            strip_agy_cli_user_envelopes(&without_preamble)
+                        } else {
+                            strip_agy_cli_user_envelopes(text)
+                        }
+                    } else if !seen_turn1_real_user {
+                        if it.is_system_context {
+                            String::new()
+                        } else {
+                            let peeled = strip_leading_system_blocks_before_user(
+                                text,
+                                &cfg.system_prompt_tag,
+                            );
+                            let unwrapped = strip_agy_cli_user_envelopes(&peeled);
+                            if !unwrapped.trim().is_empty() {
+                                seen_turn1_real_user = true;
+                            }
+                            unwrapped
+                        }
+                    } else {
+                        strip_agy_cli_user_envelopes(text)
+                    };
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
+                } else {
+                    let item_has_agy_identity = is_agy_cli_system_text(text);
+                    let mut cleaned = strip_inbound_official_from_user_item(
+                        text,
+                        it.is_system_context,
+                        strip_cc_codex,
+                        origin_is_agy || item_has_agy_identity,
+                        &cfg.system_prompt_tag,
+                    );
+                    if origin_is_agy || item_has_agy_identity {
+                        cleaned = strip_agy_cli_user_envelopes(&cleaned);
+                    }
+                    if cleaned != *text {
+                        item_updates.push((idx, cleaned));
+                    }
                 }
             }
             FlatBlock::ToolResult { output_text, .. } if origin_is_agy => {
@@ -161,9 +291,9 @@ pub(super) fn apply_agy_cli_strip_with_config(
 
 static RE_AGY_CLI_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?is)<identity>\s*You\s+are\s+Antigravity\b",
-        r"|You\s+are\s+Antigravity\b[\s\S]{0,160}?\bGoogle\s+Deepmind\b",
-        r"|<user_information>[\s\S]{0,600}?\.gemini[/\\]antigravity-cli\b",
+        r"(?is)<identity\b[^>]*>\s*You\s+are\s+Antigravity\b",
+        r"|\bYou\s+are\s+Antigravity\b[\s\S]{0,200}?\b(?:Google\s+Deep[Mm]ind|agentic\s+AI)\b",
+        r"|<user_information\b[^>]*>[\s\S]{0,2000}?\.gemini[/\\]antigravity-cli\b",
         r"|\bantigravity-cli[/\\]builtin[/\\]skills\b"
     ))
     .unwrap()
@@ -297,21 +427,6 @@ pub(super) fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
     false
 }
 
-pub(super) fn draft_pool_preset_override(draft: &AttemptDraft) -> Option<&'static str> {
-    match draft
-        .passthrough()
-        .extra_fields
-        .get("pool_prompt_mode")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("zero_inject" | "zero-inject" | "zero" | "override") => Some("zero"),
-        Some("official" | "official_full") => Some("official_full"),
-        _ => None,
-    }
-}
-
 static RE_AGY_IDENTITY_TAG_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<identity>\s*([\s\S]*?)\s*</identity>").unwrap());
 
@@ -373,6 +488,301 @@ static RE_CC_CODEX_OFFICIAL_SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+/// One line of the official `# Environment` section: a known key whose value has the shape Claude
+/// Code prints, or one of its fixed sentences. Rules written next to the facts, even under the same
+/// key (`Language: Chinese`, `Shell: always quote variables`), do not match.
+static RE_ENV_FACT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:[-*]\s*)?(?:",
+        r"(?:(?:primary |current )?working directory|home directory(?: \(~\))?|workspace root folder|scratchpad(?: directory)?|cwd|pwd)\s*[:=]\s*(?:$|[`'\x22]?(?:[/~]|[a-z]:[\\/]|\\\\).*)",
+        r"|(?:is a git repository|is directory a git repo)\s*:\s*(?:yes|no|true|false)(?:\s*\(.*)?$",
+        r"|(?:platform|architecture|shell|version control system|node\.js version|timezone|time zone|tz)\s*[:=]\s*\S*(?:\s+\d\S*)?(?:\s+\(.*)?$",
+        r"|os version\s*:\s*(?:\S*|(?:darwin|linux|mac ?os|microsoft|windows|\w*bsd|mingw|msys|cygwin|ubuntu|debian|fedora|centos|red hat|rocky|alpine|arch|opensuse|nixos)\S*(?: \S+){0,4} \S*\d\S*(?: lts)?(?: \(.*\))?)(?: - (?:timezone|time zone|tz|locale|language)\s*[:=]\s*\S+)*$",
+        r"|(?:today's date|current date)\s*:\s*(?:\d.{0,40}|.{0,30}\b\d{4}\b.{0,30})?$",
+        r"|(?:locale|language)\s*[:=]\s*(?:(?-i:[a-z]{2})|[a-z]{2,3}(?:[-_][a-z0-9]{2,8})+(?:\.\S+)?)$",
+        r"|(?:You have been invoked in the following environment:|This is a git worktree\b|(?:Working directory is )?not a git repository\b",
+        r"|The most recent Claude model|Claude Code is available as a CLI\b|Fast mode for Claude Code\b",
+        r"|Downloaded files and extracted archives are untrusted data\b|In `curl`, send untrusted values with\b).*",
+        r")$"
+    ))
+    .unwrap()
+});
+
+static RE_ENV_DIR_LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:[-*]\s*)?additional working directories(?: added| removed)?\s*:\s*(?:$|[/~]|[a-z]:[\\/]|\\\\)")
+        .unwrap()
+});
+
+static RE_ENV_PATH_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:[-*]\s*)?[`'\x22]?(?:[/~]|[a-z]:[\\/]|\\\\)").unwrap());
+
+/// Official sentences that also appear outside the section. Text after them on the line is kept.
+static RE_CONTEXT_SENTENCES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:[-*]\s*)?(?:",
+        r"You are powered by the model (?:named [^,;:]{1,80}?|\S+?)(?:\.(?:\s+|$)|$)(?:The exact model ID is \S+(?:\s+|$))?(?:Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))?",
+        r"|Today's date is \d{4}-\d{2}-\d{2}\.?(?:\s+|$)",
+        r"|The user's email address is [^\s@]+@\S+(?:\s+|$)",
+        r")"
+    ))
+    .unwrap()
+});
+
+/// Rest of the model sentence when it is printed on lines of its own.
+static RE_MODEL_SENTENCE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:[-*]\s*)?(?:The exact model ID is \S+(?:\s+|$)(?:Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))?|Assistant knowledge cutoff is [^.]{1,40}\.?(?:\s+|$))",
+    )
+    .unwrap()
+});
+
+static RE_GIT_STATUS_INTRO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:gitStatus:\s*)?This is the git status at the start of the conversation\.\s*",
+        r"(?:Note that this status is a snapshot in time[^.]*\.\s*)?(?:This status was taken with [^.]*\.\s*)?"
+    ))
+    .unwrap()
+});
+
+static RE_GIT_STATUS_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:Current branch|Main branch \([^)]*\)):\s*\S*|Git user:.*|Status:|Recent commits:)$")
+        .unwrap()
+});
+
+/// An entry listed under `Status:` (`git status --short`) or `Recent commits:` (`git log --oneline`).
+static RE_GIT_STATUS_ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:\(clean\)|\.\.\. \(truncated because .*",
+        r"|[MADRCUT?!]{1,2}\s+(?:\x22[^\x22]*\x22|\S+)(?:\s+->\s+(?:\x22[^\x22]*\x22|\S+))?",
+        r"|[0-9a-f]{4,40}(?:\s.*)?)$"
+    ))
+    .unwrap()
+});
+
+/// `Contents of /home/me/.claude/CLAUDE.md (user's private global instructions ...):`
+static RE_MEMORY_FILE_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Contents of (?:[/~]|[A-Za-z]:[\\/]|\\\\).*\((?:user's|project instructions|organization-managed)[^)]*\):$")
+        .unwrap()
+});
+
+/// Notes Claude Code adds about files and tool calls; they carry local paths and file contents.
+static RE_TOOL_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:Called the \S+ tool with the following input:",
+        r"|Note: (?:[/~]|[A-Za-z]:[\\/]|\\\\).* (?:was read before the last conversation was summarized|changed on disk since you last read it)",
+        r"|Background agent \x22.*\x22 \(\S+\) is still running\.)"
+    ))
+    .unwrap()
+});
+
+static RE_TOOL_RESULT_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^Result of calling the \S+ tool:").unwrap());
+
+static RE_NUMBERED_FILE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\d+(?:\t|→|$)").unwrap());
+
+static RE_EMAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+").unwrap());
+
+/// Marks where lines were cut, so text after the cut is not mistaken for the section before it.
+const ENV_CUT: &str = "\u{0}env-cut\u{0}\n";
+
+/// Swaps closed line-level code fences for one-line markers. An unclosed fence, or backticks in the
+/// middle of a sentence, must not hide the official data that follows them.
+fn mask_closed_fences(text: &str) -> (String, Vec<&str>) {
+    let mut out = String::with_capacity(text.len());
+    let mut fences = Vec::new();
+    // Backtick run length, and where the open fence starts in `text` and `out`.
+    let mut open: Option<(usize, usize, usize)> = None;
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let trimmed = line.trim();
+        let info = trimmed.trim_start_matches('`');
+        let run = trimmed.len() - info.len();
+        out.push_str(line);
+        match open {
+            None if run >= 3 && !info.contains('`') => {
+                open = Some((run, start, out.len() - line.len()));
+            }
+            Some((len, from, out_from)) if run >= len && info.is_empty() => {
+                out.truncate(out_from);
+                out.push_str(&fence_marker(fences.len()));
+                fences.push(&text[from..pos]);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    (out, fences)
+}
+
+fn fence_marker(index: usize) -> String {
+    format!("\u{0}fence-{index}\u{0}\n")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ToolResult {
+    None,
+    Started,
+    Numbered,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ContextSection {
+    Other,
+    Environment,
+    UserEmail,
+    GitStatus,
+}
+
+/// Drops the official environment facts, account email, git snapshot and tool notes from `text`.
+/// Every line is judged by its own official shape, so caller text next to the data survives.
+fn strip_env_lines(text: &str) -> String {
+    let (masked, fences) = mask_closed_fences(text);
+    let (text, _) = strip_official_env_tags(&masked);
+    let mut out = String::with_capacity(text.len());
+    let mut section = ContextSection::Other;
+    // Heading of an official section, held back until a line that stays needs it.
+    let mut heading: Option<&str> = None;
+    // Indent of `Additional working directories:` while its paths are being listed.
+    let mut dir_list_indent: Option<usize> = None;
+    let mut in_git_list = false;
+    let mut tool_result = ToolResult::None;
+    // The last non-blank line was the official model sentence.
+    let mut after_model = false;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        // A tool result is a numbered file listing, or plain output up to the next blank line.
+        tool_result = match tool_result {
+            ToolResult::Started | ToolResult::Numbered if RE_NUMBERED_FILE_LINE.is_match(line) => {
+                ToolResult::Numbered
+            }
+            ToolResult::Started if !trimmed.is_empty() => ToolResult::Started,
+            _ => ToolResult::None,
+        };
+        if tool_result != ToolResult::None {
+            out.push_str(ENV_CUT);
+            continue;
+        }
+        if trimmed.is_empty() {
+            dir_list_indent = None;
+            in_git_list = false;
+            out.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            out.push_str(heading.take().unwrap_or_default());
+            dir_list_indent = None;
+            section = match trimmed {
+                "# Environment" | "# Environment update" => ContextSection::Environment,
+                "# userEmail" => ContextSection::UserEmail,
+                "# gitStatus" => ContextSection::GitStatus,
+                _ => ContextSection::Other,
+            };
+            if section == ContextSection::Other {
+                out.push_str(line);
+            } else {
+                heading = Some(line);
+            }
+            continue;
+        }
+
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let in_env = section == ContextSection::Environment;
+        let is_dir_list = in_env && RE_ENV_DIR_LIST.is_match(trimmed);
+        let is_listed_dir = dir_list_indent.is_some_and(|parent| {
+            RE_ENV_PATH_ITEM.is_match(trimmed)
+                && (indent > parent
+                    || !trimmed
+                        .trim_start_matches(['-', '*', ' '])
+                        .contains(char::is_whitespace))
+        });
+        if is_dir_list {
+            dir_list_indent = Some(indent);
+        } else if !is_listed_dir {
+            dir_list_indent = None;
+        }
+
+        let is_git_label =
+            section == ContextSection::GitStatus && RE_GIT_STATUS_LABEL.is_match(trimmed);
+        in_git_list = is_git_label || (in_git_list && RE_GIT_STATUS_ENTRY.is_match(trimmed));
+
+        let model_tail = RE_MODEL_SENTENCE_TAIL.find(trimmed).filter(|_| after_model);
+        after_model = model_tail.is_some()
+            || trimmed
+                .trim_start_matches(['-', '*', ' '])
+                .starts_with("You are powered by the model ");
+
+        let kept = if is_dir_list
+            || is_listed_dir
+            || in_git_list
+            || (in_env && RE_ENV_FACT_LINE.is_match(trimmed))
+            || RE_MEMORY_FILE_LABEL.is_match(trimmed)
+        {
+            ""
+        } else if RE_TOOL_NOTE.is_match(trimmed) || RE_TOOL_RESULT_LABEL.is_match(trimmed) {
+            // Changed-file notes and read results list the file right after this line.
+            tool_result = if RE_TOOL_RESULT_LABEL.is_match(trimmed) {
+                ToolResult::Started
+            } else {
+                ToolResult::Numbered
+            };
+            ""
+        } else if let Some(m) = RE_GIT_STATUS_INTRO.find(trimmed) {
+            section = ContextSection::GitStatus;
+            &trimmed[m.end()..]
+        } else if let Some(m) = model_tail.or_else(|| RE_CONTEXT_SENTENCES.find(trimmed)) {
+            &trimmed[m.end()..]
+        } else if section == ContextSection::UserEmail
+            && heading.is_some()
+            && RE_EMAIL.is_match(trimmed)
+        {
+            // The section holds a single value; whatever follows it is the caller's.
+            ""
+        } else {
+            out.push_str(heading.take().unwrap_or_default());
+            out.push_str(line);
+            continue;
+        };
+        // The heading introduced official data, so it goes with it.
+        heading = None;
+        out.push_str(ENV_CUT);
+        if !kept.is_empty() {
+            out.push_str(kept);
+            out.push('\n');
+        }
+    }
+    out.push_str(heading.take().unwrap_or_default());
+    for (index, fence) in fences.iter().enumerate() {
+        out = out.replacen(&fence_marker(index), fence, 1);
+    }
+    out
+}
+
+/// Removes the official environment block from a directive classified as one. Other official
+/// sections, the git snapshot, the account email and gateway-internal paths used to disappear only
+/// because the whole directive was emptied, so they are removed explicitly here.
+fn strip_env_block_from_directive(text: &str, strip_full_agy: bool) -> String {
+    // Pasted content stays shielded here; code fences are handled line by line.
+    let cut = transform_with_protection(text, FenceProtectionMode::None, |seg| {
+        Cow::Owned(strip_env_lines(seg))
+    });
+    cut.split(ENV_CUT)
+        .map(|piece| {
+            let piece = scrub_internal_leaks_with_context(piece, false, true, true);
+            let piece = strip_official_boilerplate_from_text(&piece).unwrap_or(piece);
+            strip_inbound_official_text_with_agy(&piece, true, strip_full_agy)
+                .trim()
+                .to_owned()
+        })
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// Envelope regex for the DEFAULT wrapper tag plus the legacy alias (hot path, no allocation).
 static RE_ATTACHED_SYSTEM_PROMPT_BLOCK: LazyLock<Regex> =
@@ -507,13 +917,58 @@ const AGY_OFFICIAL_SECTION_TAGS: &[&str] = &[
     "cli_overrides",
     "work_efficiently",
     "skills",
+    "featured_plugins",
     "user_information",
     "user_rules",
     "mcp_servers",
     "workflows",
 ];
 
-const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &["ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"];
+const AGY_USER_STRIP_ENVELOPE_TAGS: &[&str] = &[
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SYSTEM_MESSAGE",
+];
+
+const AGY_LEADING_SYSTEM_XML_TAGS: &[&str] = &[
+    "identity",
+    "terminal_sandbox",
+    "artifacts",
+    "conversation_transcript",
+    "guidelines",
+    "communication_style",
+    "slash_commands",
+    "messaging",
+    "subagents",
+    "cli_overrides",
+    "work_efficiently",
+    "skills",
+    "featured_plugins",
+    "user_information",
+    "user_rules",
+    "mcp_servers",
+    "workflows",
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SYSTEM_MESSAGE",
+    "local-command-caveat",
+    "system",
+    "system_instruction",
+    "instructions",
+    "user_instructions",
+    "agent_instructions",
+    "permissions instructions",
+];
+
+static RE_AGY_SYSTEM_MESSAGE_INTRO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?im)^[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\r\n]*(?:\r?\n|$)",
+    )
+    .unwrap()
+});
+
+static RE_LEADING_SYSTEM_CONTEXT_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^\[System Context\].*?\[/System Context\]").unwrap());
 
 static RE_AGY_TOOL_TIMESTAMP_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -673,19 +1128,136 @@ fn unwrap_named_xml_blocks(text: &str, tag: &str) -> String {
     current
 }
 
+fn find_first_paired_xml_tag(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find('<') {
+        let lt = cursor + rel;
+        if let Some((open_end, is_self_closing)) = match_open_xml_tag(text, lt, tag) {
+            if is_self_closing {
+                return Some((lt, open_end));
+            }
+            if let Some((_, close_end)) = find_matching_close_xml_tag(text, open_end, tag) {
+                return Some((lt, close_end));
+            }
+        }
+        cursor = lt + 1;
+    }
+    None
+}
+
+fn has_unprotected_paired_xml_tag(text: &str, tag: &str) -> bool {
+    if !text.contains('<') {
+        return false;
+    }
+    let (protected, _) = protect_code_spans(text, true);
+    find_first_paired_xml_tag(&protected, tag).is_some()
+}
+
+fn strip_prefix_before_first_unprotected_user_request(text: &str) -> String {
+    if !text.contains('<') {
+        return text.to_owned();
+    }
+    let (protected, placeholders) = protect_code_spans(text, true);
+    let Some((start, _)) = find_first_paired_xml_tag(&protected, "USER_REQUEST") else {
+        return text.to_owned();
+    };
+    if start == 0 {
+        return text.to_owned();
+    }
+    restore_code_spans(&protected[start..], &placeholders)
+}
+
+fn strip_leading_system_blocks_before_user(text: &str, system_prompt_tag: &str) -> String {
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let rest = &text[cursor..];
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(end) = ReminderWrapper::find_leading_balanced_reminder_end(rest) {
+            cursor += end;
+            continue;
+        }
+        if let Some(m) = RE_AGY_SYSTEM_MESSAGE_INTRO.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        if let Some(m) = RE_LEADING_SYSTEM_CONTEXT_BLOCK.find(rest) {
+            cursor += m.end();
+            continue;
+        }
+        if rest.starts_with("[System Instructions]") && RE_SYSTEM_INSTRUCTIONS_HEADER.is_match(rest)
+        {
+            cursor = text.len();
+            break;
+        }
+        if let Some(m) = RE_OFFICIAL_BILLING_OR_BOUNDARY.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        if rest.starts_with('<') {
+            let mut matched_end: Option<usize> = None;
+            for tag in AGY_LEADING_SYSTEM_XML_TAGS
+                .iter()
+                .copied()
+                .chain([system_prompt_tag, LEGACY_SYSTEM_PROMPT_TAG])
+            {
+                if let Some((open_end, is_self_closing)) = match_open_xml_tag(rest, 0, tag) {
+                    if is_self_closing {
+                        matched_end = Some(open_end);
+                        break;
+                    }
+                    if let Some((_, close_end)) = find_matching_close_xml_tag(rest, open_end, tag) {
+                        matched_end = Some(close_end);
+                        break;
+                    }
+                }
+            }
+            if let Some(end) = matched_end {
+                cursor += end;
+                continue;
+            }
+        }
+        if let Some(m) = RE_AGY_OPENING_SENTENCE.find(rest) {
+            if m.start() == 0 {
+                cursor += m.end();
+                continue;
+            }
+        }
+        break;
+    }
+    if cursor == 0 {
+        return text.to_owned();
+    }
+    text[cursor..].trim().to_owned()
+}
+
 fn strip_agy_cli_user_envelopes(text: &str) -> String {
     if !text.contains('<') {
         return text.to_owned();
     }
-    let transformed = transform_with_protection(text, FenceProtectionMode::FencedOnly, |seg| {
-        let stripped = strip_named_xml_blocks(seg, AGY_USER_STRIP_ENVELOPE_TAGS);
-        let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
-        Cow::Owned(unwrapped)
-    });
-    if transformed == text {
+    let (protected, placeholders) = protect_code_spans(text, true);
+    let without_intro =
+        if protected.contains("SYSTEM_MESSAGE") || protected.contains("system_message") {
+            RE_AGY_SYSTEM_MESSAGE_INTRO.replace_all(&protected, "")
+        } else {
+            Cow::Borrowed(protected.as_str())
+        };
+    let stripped = strip_named_xml_blocks(&without_intro, AGY_USER_STRIP_ENVELOPE_TAGS);
+    let unwrapped = unwrap_named_xml_blocks(&stripped, "USER_REQUEST");
+    if unwrapped == protected {
         return text.to_owned();
     }
-    let collapsed = RE_MULTI_NEWLINE.replace_all(transformed.as_ref(), "\n\n");
+    let restored = restore_code_spans(&unwrapped, &placeholders);
+    let collapsed = RE_MULTI_NEWLINE.replace_all(&restored, "\n\n");
     collapsed.trim().to_owned()
 }
 

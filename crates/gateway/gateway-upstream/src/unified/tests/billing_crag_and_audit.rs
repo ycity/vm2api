@@ -52,6 +52,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         config_version: Some(1),
         config_snapshot: scheduler_proto::ConfigSnapshot {
             config_version: 1,
+            gemini_turn_bindings: [("gemini_env:gemini-1".into(), Default::default())].into(),
             nodes: vec![
                 make_test_node(
                     "claude_vm:vm-a-01",
@@ -102,7 +103,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let crag_usage = gateway_ir::FlatUsage {
         input_tokens: Some(120),
@@ -168,7 +168,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     record_usage_and_billing_standalone(
         Some(&test_engine),
@@ -232,7 +231,6 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         raw_body: Bytes::from_static(br#"{"reasoning_effort":"ultra"}"#),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     record_usage_and_billing_standalone(
         Some(&test_engine),
@@ -420,10 +418,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         },
     )
     .await;
-    assert_eq!(
-        log_sink.take_attempt_rows()[0].cooldown_until,
-        Some(until as i64)
-    );
+    assert_eq!(log_sink.take_attempt_rows()[0].cooldown_until, None);
     log_sink.take_usage_rows();
 
     // Pre-commit switch failure also emits a structured request_attempts row.
@@ -700,17 +695,24 @@ pub(super) fn reasoning_effort_and_upstream_error_type_resolution_parity() {
 }
 
 pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_switched_turns() {
-    let owned = "sig_ant_policy_owner_a_111122223333";
-    record_anthropic_signature_owner(owned, "policy-a");
+    let owned_a = "sig_ant_policy_owner_a_111122223333";
+    let owned_b = "sig_ant_policy_owner_b_444455556666";
+    record_anthropic_signature_owner(owned_a, "policy-a");
+    record_anthropic_signature_owner(owned_b, "policy-b");
     let body = json!({
         "model":"claude-sonnet-4-6", "max_tokens":2048,
         "thinking":{"type":"enabled","budget_tokens":1024},
         "messages":[
             {"role":"user","content":"hello"},
             {"role":"assistant","content":[
-                {"type":"thinking","thinking":"plan","signature":owned},
+                {"type":"thinking","thinking":"plan-a","signature":owned_a},
                 {"type":"redacted_thinking","data":"sealed_policy_data"},
                 {"type":"text","text":"answer"}
+            ]},
+            {"role":"user","content":"follow-up"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"plan-b","signature":owned_b},
+                {"type":"text","text":"answer-b"}
             ]},
             {"role":"user","content":"continue"}
         ]
@@ -738,10 +740,27 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
             ctx.slot_switched = switched;
             ctx.session_purified = purified;
             ctx.needs_signature_strip = purified;
-            for setting in [None, Some(true), Some(false)] {
-                let mut routing = json!({"compatibility":{"craggemini_preserve_thought_signatures":setting != Some(true)}});
-                if let Some(enabled) = setting {
+            // Omitted keys (`None, None`) default to `(false, false)`, plus all 4 explicit combinations.
+            for (inbound_opt, switch_opt) in [
+                (None, None),
+                (Some(true), Some(false)),
+                (Some(true), Some(true)),
+                (Some(false), Some(false)),
+                (Some(false), Some(true)),
+            ] {
+                let eff_inbound = inbound_opt.unwrap_or(false);
+                let eff_switch = switch_opt.unwrap_or(false);
+                let mut routing = json!({
+                    "compatibility": {
+                        "craggemini_preserve_thought_signatures": !eff_inbound
+                    }
+                });
+                if let Some(enabled) = inbound_opt {
                     routing["compatibility"]["preserve_thinking_signatures"] = json!(enabled);
+                }
+                if let Some(enabled) = switch_opt {
+                    routing["compatibility"]["preserve_thinking_signatures_on_switch"] =
+                        json!(enabled);
                 }
                 let mut draft = AttemptDraft::from_shared(parsed.clone());
                 let pending = run_sanitizer_with_prefix_cache(
@@ -778,14 +797,38 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                     )
                     .unwrap()
                 };
-                assert!(wire.contains("answer"));
-                for value in [owned, "sealed_policy_data"] {
-                    assert_eq!(
-                        wire.contains(value),
-                        setting == Some(true),
-                        "{channel:?} {account} {setting:?} {value}"
-                    );
-                }
+                assert!(wire.contains("answer") && wire.contains("answer-b"));
+                // Foreign-owned signatures are always rejected even under PreserveAll:
+                // - on `policy-a` (normal): `owned_b` is foreign (`policy-b != policy-a`)
+                // - on `policy-b` (switched/purified): `owned_a` is foreign (`policy-a != policy-b`)
+                let (expect_a, expect_sealed, expect_b) = if switched {
+                    (false, eff_switch, eff_switch)
+                } else if purified {
+                    if eff_switch {
+                        (false, true, true)
+                    } else if eff_inbound {
+                        (false, false, true)
+                    } else {
+                        (false, false, false)
+                    }
+                } else {
+                    (eff_inbound, eff_inbound, false)
+                };
+                assert_eq!(
+                    wire.contains(owned_a),
+                    expect_a,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {owned_a}"
+                );
+                assert_eq!(
+                    wire.contains("sealed_policy_data"),
+                    expect_sealed,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} sealed_policy_data"
+                );
+                assert_eq!(
+                    wire.contains(owned_b),
+                    expect_b,
+                    "{channel:?} {account} sw={switched} pur={purified} in={inbound_opt:?} on_sw={switch_opt:?} {owned_b}"
+                );
             }
         }
     }
@@ -917,7 +960,7 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
     impl FleetSnapshotStore for CragVmFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "compatibility": { "count_tokens": true } }),
+                raw: json!({ "compatibility": { "count_tokens": true, "home_path_unify": false } }),
                 ..Default::default()
             })
         }
@@ -1191,7 +1234,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1261,7 +1303,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1304,7 +1345,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1352,7 +1392,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: pt_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1410,7 +1449,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -1450,7 +1488,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1491,7 +1528,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1586,7 +1622,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1820,7 +1855,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -1965,7 +1999,6 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -2071,7 +2104,6 @@ pub(super) fn client_cancel_drop_guard_persists_499_only_when_armed_and_dispatch
         },
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Disarmed guard must NOT emit a 499 row.
@@ -2156,7 +2188,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     impl FleetSnapshotStore for Stage3VmFleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
             Arc::new(gateway_store::RoutingSnapshot {
-                raw: json!({ "compatibility": { "count_tokens": true } }),
+                raw: json!({ "compatibility": { "count_tokens": true, "home_path_unify": false } }),
                 ..Default::default()
             })
         }
@@ -2405,7 +2437,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2467,7 +2498,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2589,7 +2619,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2636,7 +2665,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2674,7 +2702,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -2727,6 +2754,17 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     vm_none.kernel_capabilities.push(CompactString::const_new(
         gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
     ));
+    // The previous live report advertises count_tokens only. An installed capability
+    // is a fallback only before a runtime report arrives (#4718).
+    assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none));
+    engine
+        .config_snapshot()
+        .get_node_rt(vm.node_key.as_str())
+        .unwrap()
+        .inner
+        .lock()
+        .runtime_capabilities
+        .clear();
     assert!(vm_supports_request_cache_ttl_none(&engine, &vm_none));
     let mut vm_none_shm = vm_none.clone();
     vm_none_shm.dataplane = CompactString::const_new("shm");
@@ -2830,7 +2868,6 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -2958,7 +2995,10 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
     struct R3Fleet(std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>);
     impl FleetSnapshotStore for R3Fleet {
         fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
-            Arc::new(gateway_store::RoutingSnapshot::default())
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({ "compatibility": { "home_path_unify": false } }),
+                ..Default::default()
+            })
         }
         fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
             self.0
@@ -3183,7 +3223,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
-                enabled_platforms: EnabledTargetPlatforms::all(),
             })
             .await
             .unwrap();
@@ -3254,12 +3293,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             "caller_cwd_env_passthrough_v1"
         ]
     });
-    let vm_win = gateway_store::parse_vm_runtime_record(
+    let mut vm_win = gateway_store::parse_vm_runtime_record(
         std::path::Path::new("/virtual"),
         &raw_win_vm,
         &json!({}),
     )
     .expect("parse win32 vm record");
+    // 3-OS retirement: Docker/KVM VM records on disk are transparently coerced to Linux.
+    assert_eq!(vm_win.slot_os_family.as_deref(), Some("linux"));
+    assert_eq!(vm_win.slot_work_root.as_deref(), Some("/home/slotwin/work"));
+    // Explicitly test generic Win32 SSE `# Memory` reverse-mapping for native non-Docker nodes.
+    vm_win.slot_os_family = Some("win32".into());
+    vm_win.slot_work_root = Some(r"C:\Users\slotwin\work".into());
     fleet.0.lock().unwrap()[0] = vm_win;
     mode_win.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -3288,7 +3333,6 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
             api_key,
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -3325,18 +3369,18 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
     srv_handle.abort();
 }
 
-struct CaptureBillingAuthStore {
+pub(super) struct CaptureBillingAuthStore {
     deltas: std::sync::Mutex<Vec<BillingDelta>>,
 }
 
 impl CaptureBillingAuthStore {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             deltas: std::sync::Mutex::new(Vec::new()),
         }
     }
 
-    fn take_deltas(&self) -> Vec<BillingDelta> {
+    pub(super) fn take_deltas(&self) -> Vec<BillingDelta> {
         std::mem::take(&mut *self.deltas.lock().unwrap())
     }
 }
@@ -3420,7 +3464,6 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
         raw_body: Bytes::from_static(b"{}"),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Disconnected AFTER observing real non-zero usage + persona hide deduction.
@@ -3516,6 +3559,67 @@ pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_
     assert!(!lc_deltas[0].is_success);
     assert_eq!(lc_deltas[0].input_tokens, 1_000);
     assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
+
+    // An unsplit cache write on the cancellation path uses the same outbound TTL
+    // decision as a completed request.
+    let mut unsplit_ctx = ctx.clone();
+    unsplit_ctx.request_id = CompactString::const_new("req-499-unsplit");
+    let unsplit = FlatUsage {
+        cache_creation_input_tokens: Some(1_000),
+        ..Default::default()
+    };
+    let (unsplit_delta, unsplit_staged) = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        None,
+        &unsplit_ctx,
+        "claude-sonnet-4-6",
+        Some("claude-sonnet-4-6"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-cancel-unsplit"),
+        Some("acct-cancel-unsplit"),
+        Some("claude:acct-cancel-unsplit"),
+        Some("api-direct"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            observed_usage: Some(&unsplit),
+            extra_billing: None,
+            persona_hide: None,
+            cache_ttl: Some(ProtoCacheTtl::OneHour),
+            fast_mode: false,
+            service_tier: None,
+            upstream_service_tier: None,
+        }),
+    )
+    .expect("unsplit cancellation with observed usage must emit billing delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(unsplit_delta, unsplit_staged)
+        .await
+        .unwrap();
+    let unsplit_rows = log_sink.take_usage_rows();
+    assert_eq!(unsplit_rows.len(), 1);
+    assert_eq!(unsplit_rows[0].cache_creation_tokens, Some(1_000));
+    assert_eq!(unsplit_rows[0].cache_creation_5m_tokens, 0);
+    assert_eq!(unsplit_rows[0].cache_creation_1h_tokens, 1_000);
+    assert!((unsplit_rows[0].cache_creation_cost.unwrap() - 0.006).abs() < 1e-12);
+    let unsplit_billed = auth_store.take_deltas();
+    assert_eq!(unsplit_billed.len(), 1);
+    assert!((unsplit_billed[0].cost_usd - 0.009).abs() < 1e-12);
 
     // A Gemini prefix hit is already excluded from uncached input by the decoder.
     let observed_google = FlatUsage {
@@ -3686,7 +3790,8 @@ pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_o
 pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
-    let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+    let billing = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store: Arc<dyn gateway_store::AuthStore> = billing.clone();
     let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
 
     let inbound = json!({
@@ -3711,7 +3816,6 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
         raw_body: Bytes::from(serde_json::to_vec(&inbound).unwrap()),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let mut extra = ExtraBillingUsage::default();
     extra.merge_from_json(&json!({
@@ -3724,14 +3828,46 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
                     "output_tokens": 4160,
                     "total_tokens": 4280,
                     "input_tokens_details": {
-                        "text_tokens": 120,
-                        "image_tokens": 0,
-                        "cached_tokens": 0
+                        "text_tokens": 40, "image_tokens": 80
+                    },
+                    "cached_tokens":30, "cached_tokens_details": {
+                        "cached_text_tokens":10,"cached_image_tokens":20
                     }
                 }
             }
         }
     }));
+    for terminal in ["response.completed", "response.failed"] {
+        let mut partial = ExtraBillingUsage::default();
+        let mut aggregate = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":50,"image_tokens":50}});
+        for (cache, expected, incomplete) in [
+            (None, 0.00665, true),
+            (Some(0), 0.00665, false),
+            (Some(20), 0.006, true),
+        ] {
+            if let Some(n) = cache {
+                aggregate["cached_tokens"] = json!(n);
+            }
+            partial.merge_from_json(
+                &json!({"type":terminal,"response":{"tool_usage":{"image_gen":aggregate}}}),
+            );
+            assert_eq!(
+                partial
+                    .image_usage_json
+                    .as_deref()
+                    .unwrap()
+                    .contains("image_usage_incomplete"),
+                incomplete
+            );
+            assert_eq!(
+                price_catalog
+                    .image_cost_from_usage(partial.image.as_ref().unwrap(), 0)
+                    .image_cost,
+                Some(expected),
+                "{terminal}"
+            );
+        }
+    }
     let usage = FlatUsage {
         input_tokens: Some(1_000),
         output_tokens: Some(250),
@@ -3772,7 +3908,10 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
     assert_eq!(row.image_input_tokens, 120);
     assert_eq!(row.image_output_tokens, 4_160);
     assert!(row.image_usage.is_some());
-    assert!(row.image_cost.unwrap_or(0.0) > 0.0);
+    assert_eq!(row.image_cost, Some(0.1254825));
+    let debits = billing.take_deltas();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(row.actual_cost, Some(debits[0].cost_usd));
     assert_eq!(row.service_tier.as_deref(), Some("fast"));
     assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
 }
@@ -3827,7 +3966,6 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
         raw_body: Bytes::from_static(b"{}"),
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1. Observed usage + persona_hide deducted & billed on Drop.
@@ -3882,6 +4020,58 @@ pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_
     assert_eq!(deltas.len(), 1);
     assert_eq!(deltas[0].tokens_in, 1_000);
     assert_eq!(deltas[0].cache_read, 400);
+
+    // An observed Responses snapshot must settle once even if the downstream disappears.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "gpt-6.3-astra".into();
+        st.upstream_model = Some(st.requested_model.clone());
+        st.target_channel = Some(TargetChannel::CodexOAuth);
+        let mut tel = RawAttemptTelemetry::default();
+        let mut diag = AttemptDiagnostics::default();
+        let event = json!({"type":"response.incomplete","response":{"usage":{"input_tokens":90,"output_tokens":12,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":20,"cache_write_tokens_details":{"ttl_30m_tokens":5,"ttl_12h_tokens":15}}}}});
+        tel.observe(format!("data: {event}\n\n").as_bytes(), &mut diag);
+        tel.finish(&mut diag);
+        st.observe_usage(&tel.observed_usage);
+        st.observe_usage(&tel.observed_usage);
+    }
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, Some(499));
+    assert_eq!(rows[0].actual_cost, Some(0.000934));
+    assert!(
+        rows[0]
+            .intercept
+            .as_deref()
+            .unwrap()
+            .contains("ttl_12h_tokens")
+    );
+    let debits = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let d = auth_store.take_deltas();
+            if !d.is_empty() {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(debits.len(), 1);
+    assert_eq!(Some(debits[0].cost_usd), rows[0].actual_cost);
 
     // 2. reset_attempt_observed_billing clears stale usage after retry/failover -> 0 billed.
     {
@@ -4186,7 +4376,6 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         },
         client_ip: Some(CompactString::const_new("127.0.0.1")),
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     let wait_for_delta = |auth_store: &Arc<CaptureBillingAuthStore>| {
@@ -4599,6 +4788,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         bindings.insert(
             NodeKey::from("gemini_env:genv-cancel"),
             GeminiTurnBinding {
+                credential_generation: None,
                 api_key: false,
                 resources: vec![crate::gemini_turn::digest("proxy:proxy-1")],
             },
@@ -4657,6 +4847,14 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             },
             ..Default::default()
         });
+        for node in engine.live_snapshot().nodes {
+            engine.observe_health(scheduler_proto::HealthObserveRequest {
+                node_key: node.node_key,
+                source: "model_test".into(),
+                http_status: Some(200),
+                ..Default::default()
+            });
+        }
         let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GemCancelFleet {
             vm: gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("genv-cancel"),
@@ -4740,7 +4938,6 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
             },
             client_ip: Some(CompactString::const_new("127.0.0.1")),
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         }
     };
 
@@ -4927,6 +5124,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     struct ModeGate {
         block_mode: std::sync::atomic::AtomicBool,
+        downgrade_mode: std::sync::atomic::AtomicBool,
+        out_of_scope: std::sync::atomic::AtomicBool,
+        reviews: AtomicUsize,
+        write_backs: AtomicUsize,
+        accounts: Mutex<Vec<Value>>,
     }
 
     #[async_trait::async_trait]
@@ -4938,25 +5140,72 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             Ok(PreDispatchDecision::Allow)
         }
 
-        async fn evaluate_for_selection(
+        fn applicability(
             &self,
             _: &gateway_risk::PreDispatchInput<'_>,
+            _: bool,
+        ) -> RiskApplicability {
+            if self.out_of_scope.load(Ordering::SeqCst) {
+                RiskApplicability::OutOfScope
+            } else {
+                RiskApplicability::InScope
+            }
+        }
+
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _: &RiskPrincipal,
+            _: &str,
+            _: u16,
+            _: Option<&str>,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+            self.write_backs.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+
+        async fn evaluate_for_selection(
+            &self,
+            input: &gateway_risk::PreDispatchInput<'_>,
             _: &PreDispatchBodyContext<'_>,
-        ) -> Result<PreDispatchSelectionOutcome, gateway_risk::RiskError> {
+        ) -> Result<gateway_risk::PreDispatchSelectionOutcome, gateway_risk::RiskError> {
+            self.reviews.fetch_add(1, Ordering::SeqCst);
+            self.accounts
+                .lock()
+                .unwrap()
+                .extend(input.account.as_deref().cloned());
+            if self.downgrade_mode.load(Ordering::SeqCst) {
+                return Ok(gateway_risk::PreDispatchSelectionOutcome {
+                    decision: PreDispatchDecision::Downgrade {
+                        pool_id: None,
+                        model: Some(CompactString::const_new("claude-haiku-4-5")),
+                        reason: CompactString::const_new("jev:model"),
+                    },
+                    intercept: Some(PASS_INTERCEPT.to_owned()),
+                    block_labels: None,
+                    refusal_kind: None,
+                    block_details: None,
+                });
+            }
             if self.block_mode.load(Ordering::SeqCst) {
-                Ok(PreDispatchSelectionOutcome {
+                Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Block {
                         http_status: 400,
                         code: CompactString::const_new("policy_blocked"),
                         message: "请求被协议拦截: 决策模型判定违规".to_owned(),
                     },
-                    account_review: None,
+                    block_labels: None,
+                    refusal_kind: None,
+                    block_details: None,
                     intercept: Some(BLOCK_INTERCEPT.to_owned()),
                 })
             } else {
-                Ok(PreDispatchSelectionOutcome {
+                Ok(gateway_risk::PreDispatchSelectionOutcome {
                     decision: PreDispatchDecision::Allow,
-                    account_review: None,
+                    block_labels: None,
+                    refusal_kind: None,
+                    block_details: None,
                     intercept: Some(PASS_INTERCEPT.to_owned()),
                 })
             }
@@ -4965,8 +5214,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     let mode = Arc::new(AtomicUsize::new(0));
     let mode_srv = Arc::clone(&mode);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
     let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
         let cur = mode_srv.load(Ordering::SeqCst);
+        hits_srv.fetch_add(1, Ordering::SeqCst);
         async move {
             match cur {
                 0 => {
@@ -5076,6 +5328,11 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let gate = Arc::new(ModeGate {
         block_mode: std::sync::atomic::AtomicBool::new(false),
+        downgrade_mode: std::sync::atomic::AtomicBool::new(false),
+        out_of_scope: std::sync::atomic::AtomicBool::new(false),
+        reviews: AtomicUsize::new(0),
+        write_backs: AtomicUsize::new(0),
+        accounts: Mutex::new(Vec::new()),
     });
     let runner = FailoverRunner::new(
         Arc::clone(&engine),
@@ -5134,7 +5391,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
 
     // 1a. Non-streaming (native Anthropic JSON) -> persists PASS_INTERCEPT
@@ -5168,7 +5424,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5213,7 +5468,6 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
             api_key: api_key.clone(),
             client_ip: None,
             device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
         })
         .await
         .unwrap();
@@ -5236,7 +5490,55 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     assert_eq!(rows_err.len(), 1);
     assert_eq!(rows_err[0].intercept.as_deref(), Some(PASS_INTERCEPT));
 
-    // 4. Pre-dispatch block (via unified/pre_dispatch.rs) -> persists BLOCK_INTERCEPT
+    assert_eq!(gate.write_backs.load(Ordering::SeqCst), 1);
+
+    // 3b. The same upstream 400 from an account outside the scope writes nothing back.
+    gate.out_of_scope.store(true, Ordering::SeqCst);
+    let out_scope = runner
+        .execute_unified(make_anthropic_req("req-int-out-of-scope", false))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(out_scope) = out_scope else {
+        panic!("expected immediate upstream 400");
+    };
+    assert!(String::from_utf8_lossy(&out_scope.body).contains("bad prompt parameter"));
+    assert_eq!(gate.write_backs.load(Ordering::SeqCst), 1);
+    gate.out_of_scope.store(false, Ordering::SeqCst);
+    wait_for_usage(Arc::clone(&log_sink)).await;
+
+    // 3c. A downgrade releases the reviewed lease and reselects once with the new model.
+    mode.store(0, Ordering::SeqCst);
+    gate.downgrade_mode.store(true, Ordering::SeqCst);
+    let (reviews, dispatched) = (
+        gate.reviews.load(Ordering::SeqCst),
+        hits.load(Ordering::SeqCst),
+    );
+    let out_down = runner
+        .execute_unified(make_anthropic_req("req-int-downgrade", false))
+        .await
+        .unwrap();
+    assert!(matches!(out_down, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    assert_eq!(gate.reviews.load(Ordering::SeqCst), reviews + 1);
+    assert_eq!(hits.load(Ordering::SeqCst), dispatched + 1);
+    let rows_down = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(
+        rows_down[0].jev_state.as_deref(),
+        Some("jev:model:model=claude-haiku-4-5")
+    );
+    assert_eq!(
+        rows_down[0].upstream_model.as_deref(),
+        Some("claude-haiku-4-5")
+    );
+    assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
+    gate.downgrade_mode.store(false, Ordering::SeqCst);
+
+    // The gate judges the selected account, whose platform comes from the node.
+    let account = gate.accounts.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(account["id"], "ant-int");
+    assert_eq!(account["platform"], "anthropic");
+
+    // 4. Post-selection block -> BLOCK_INTERCEPT, nothing dispatched, lease released
+    let dispatched = hits.load(Ordering::SeqCst);
     gate.block_mode.store(true, Ordering::SeqCst);
     let out_blk = runner
         .execute_unified(make_anthropic_req("req-int-pre-block", false))
@@ -5246,6 +5548,9 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     let rows_blk = wait_for_usage(Arc::clone(&log_sink)).await;
     assert_eq!(rows_blk.len(), 1);
     assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
+    assert_eq!(rows_blk[0].vm_id.as_deref(), Some("ant-int"));
+    assert_eq!(hits.load(Ordering::SeqCst), dispatched);
+    assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
 
     srv_handle.abort();
 }
@@ -5272,7 +5577,6 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
         api_key: api_key.clone(),
         client_ip: None,
         device_id: None,
-        enabled_platforms: EnabledTargetPlatforms::all(),
     };
     let usage = FlatUsage {
         input_tokens: Some(100_000),

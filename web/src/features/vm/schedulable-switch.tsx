@@ -16,6 +16,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { usePanelCapabilities } from '@/features/auth/capabilities'
 import {
   GEMINI_INVENTORY_KEY,
   geminiResource,
@@ -36,7 +37,10 @@ export function vmSchedulableProps(vm: Vm) {
   return {
     vmId: vm.id,
     isGemini: Boolean(vm.gemini),
-    disabled: vm.gemini?.auth_state === 'disabled',
+    disabled:
+      Boolean(vm.siwc) ||
+      vm.gemini?.auth_state === 'disabled' ||
+      vm.gemini?.auth_method === 'api_key',
     // 二态口径：available（含受限）开关为开；unavailable 中 off/unschedulable 为关。
     schedulable: available
       ? true
@@ -63,6 +67,7 @@ export function SchedulableSwitch({
   restrictionUntil,
   unschedulableText,
   className,
+  readOnly: readOnlyProp,
 }: {
   vmId: string
   isGemini?: boolean
@@ -75,12 +80,17 @@ export function SchedulableSwitch({
   restrictionReason?: string | null
   unschedulableText?: string | null
   className?: string
+  /** 只读视图不出现开关。列表行从 VmActionsContext 传入；不传时读页面能力。 */
+  readOnly?: boolean
 }) {
+  const caps = usePanelCapabilities()
+  const readOnly = readOnlyProp ?? caps.readOnly
   const qc = useQueryClient()
   const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
   const checked = optimistic ?? schedulable
   const mutation = useMutation({
+    meta: { vmWrite: true },
     mutationFn: (next: boolean) =>
       api(
         isGemini
@@ -133,6 +143,7 @@ export function SchedulableSwitch({
           ? '点击关闭调度'
           : '点击开启调度'
 
+  if (readOnly) return null
   return (
     <Tooltip>
       <TooltipTrigger asChild>

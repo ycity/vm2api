@@ -2,25 +2,54 @@ use gateway_store::{PgPool, build_pg_pool, hmac_sha256_hex, resolve_api_key_hash
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn test_pg_url() -> Option<String> {
-    ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
+// Startup loads sticky routes and credential health together. The minimal PG
+// fixtures need the same penalty columns as the deployed scheduler schema.
+pub(crate) const SCHEDULER_HEALTH_SCHEMA: &str = concat!(
+    include_str!("../../../../../../migrations/034_credential_health_states.sql"),
+    include_str!("../../../../../../migrations/043_codex_slot_revision.sql"),
+    include_str!("../../../../../../migrations/046_codex_grant.sql"),
+    include_str!("../../../../../../migrations/047_codex_penalty_grant.sql"),
+    include_str!("../../../../../../migrations/048_codex_health_grant.sql"),
+    include_str!("../../../../../../migrations/055_codex_drain_order.sql"),
+);
+
+use gateway_store::test_pg_url;
 
 pub(crate) struct TestPg {
     base_url: String,
     pub(crate) schema: String,
     pub(crate) url: String,
     pub(crate) pool: PgPool,
+    /// Set when the database is this test's own: the address to drop it from.
+    server_url: Option<String>,
 }
 
 impl TestPg {
     pub(crate) async fn open(tag: &str) -> Option<Self> {
-        let base_url = test_pg_url()?;
+        Some(Self::open_at(test_pg_url()?, tag).await)
+    }
+
+    /// A database of its own. NOTIFY reaches every listener in a database, whatever its schema, so
+    /// a gateway in the shared one also reloads for the writes of all tests running beside it.
+    pub(crate) async fn open_own_database(tag: &str) -> Option<Self> {
+        let server_url = test_pg_url()?;
+        let name = Self::unique_name(tag);
+        let admin = build_pg_pool(&server_url, 2).expect("build admin pg pool");
+        let client = admin.get().await.expect("connect admin pg");
+        client
+            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .await
+            .expect("create isolated e2e database");
+        drop(client);
+        admin.close();
+        let mut own = url::Url::parse(&server_url).expect("VM2API_TEST_PG_URL is a URL");
+        own.set_path(&name);
+        let mut pg = Self::open_at(own.into(), tag).await;
+        pg.server_url = Some(server_url);
+        Some(pg)
+    }
+
+    fn unique_name(tag: &str) -> String {
         static SEQ: AtomicUsize = AtomicUsize::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -32,11 +61,15 @@ impl TestPg {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(14)
             .collect();
-        let schema = format!(
+        format!(
             "e2e_{clean}_{}_{}_{n}",
             std::process::id(),
             nanos % 1_000_000
-        );
+        )
+    }
+
+    async fn open_at(base_url: String, tag: &str) -> Self {
+        let schema = Self::unique_name(tag);
         let admin = build_pg_pool(&base_url, 2).expect("build admin pg pool");
         let client = admin.get().await.expect("connect admin pg");
         client
@@ -49,24 +82,34 @@ impl TestPg {
         let sep = if base_url.contains('?') { '&' } else { '?' };
         let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
         let pool = build_pg_pool(&url, 2).expect("build e2e test pg pool");
-        Some(Self {
+        Self {
             base_url,
             schema,
             url,
             pool,
-        })
+            server_url: None,
+        }
     }
 
     pub(crate) async fn cleanup(self) {
         self.pool.close();
-        if let Ok(admin) = build_pg_pool(&self.base_url, 2) {
+        let (admin_url, sql) = match &self.server_url {
+            Some(server_url) => {
+                let own = url::Url::parse(&self.base_url).expect("own database URL");
+                let name = own.path().trim_start_matches('/');
+                (
+                    server_url,
+                    format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+                )
+            }
+            None => (
+                &self.base_url,
+                format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema),
+            ),
+        };
+        if let Ok(admin) = build_pg_pool(admin_url, 2) {
             if let Ok(client) = admin.get().await {
-                let _ = client
-                    .batch_execute(&format!(
-                        "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
-                        self.schema
-                    ))
-                    .await;
+                let _ = client.batch_execute(&sql).await;
             }
             admin.close();
         }
@@ -393,6 +436,17 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 alias_key TEXT PRIMARY KEY,
                 device_key TEXT NOT NULL REFERENCES refusal_device_blocks(device_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS policy_device_cooldowns (
+                device_id TEXT PRIMARY KEY,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                cooldown_expires_at TEXT NOT NULL,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                strike_count BIGINT NOT NULL DEFAULT 0,
+                distinct_fingerprints TEXT NOT NULL DEFAULT '[]',
+                last_category TEXT,
+                last_reason TEXT
+            );
             CREATE TABLE IF NOT EXISTS refusal_session_blocks (
                 session_id TEXT PRIMARY KEY,
                 first_seen_at TEXT NOT NULL,
@@ -408,6 +462,37 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
         )
         .await
         .expect("seed pg e2e schema");
+    client.batch_execute(SCHEDULER_HEALTH_SCHEMA).await.unwrap();
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/057_request_quota_holds.sql"
+        ))
+        .await
+        .expect("seed request quota holds");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/063_request_recovery.sql"
+        ))
+        .await
+        .expect("seed request recovery");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/064_execution_board_epochs.sql"
+        ))
+        .await
+        .expect("seed execution board epochs");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/066_api_endpoint_max_concurrency.sql"
+        ))
+        .await
+        .expect("seed api endpoint max concurrency");
+    client
+        .batch_execute(include_str!(
+            "../../../../../../migrations/067_request_commit_order.sql"
+        ))
+        .await
+        .expect("seed request commit order");
     client
         .execute(
             "INSERT INTO api_keys (id, name, key, key_hash, status, max_concurrency, group_id) VALUES ($1, 'e2e', $2, $3, 'active', 4, 1)",

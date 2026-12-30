@@ -1,11 +1,11 @@
 import type { Vm } from '@/types/panel-vm'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { CodexCredentialPanel } from './codex-credential-panel'
-import { BladeCallout } from './vm-rack-blade'
-import { bladeState } from './vm-rack-model'
+import { OpenaiQuotaActions } from './openai-quota-actions'
+import { slotQuota } from './vm-brief-model'
 
 type Mutation = {
   mutationFn: () => Promise<unknown>
@@ -55,7 +55,9 @@ describe('GPT quota after login', () => {
       expect(mocks.invalidateQueries).toHaveBeenCalledTimes(3)
       expect(toast.warning).not.toHaveBeenCalled()
       expect(committed).toHaveBeenCalledTimes(1)
-      expect(bladeState({ ...vm, codex_usage: { windows } } as Vm)).toBe('live')
+      expect(
+        slotQuota({ ...vm, codex_usage: { windows } } as Vm, 0)
+      ).toMatchObject({ items: [{ key: '7d', left: 100, note: null }] })
     }
   )
   it.each(['empty', 'timeout'])(
@@ -67,7 +69,12 @@ describe('GPT quota after login', () => {
       expect(committed).toHaveBeenCalledTimes(1)
       expect(toast.warning).toHaveBeenCalledTimes(1)
       expect(mocks.invalidateQueries).toHaveBeenCalledTimes(3)
-      expect(bladeState(vm)).toBe('unprobed')
+      expect(slotQuota(vm, 0)).toMatchObject({
+        items: [
+          { key: '5h', left: null, note: '未探测' },
+          { key: '7d', left: null, note: '未探测' },
+        ],
+      })
     }
   )
 })
@@ -81,7 +88,11 @@ vi.mock('@/features/vm/vm-actions-context', () => ({
 it('offers a quota-only retry for an unprobed GPT slot', async () => {
   vi.clearAllMocks()
   mocks.mutations.length = 0
-  const html = renderToStaticMarkup(<BladeCallout vm={vm} state='unprobed' />)
+  const stream = await renderToReadableStream(
+    <OpenaiQuotaActions vm={vm} compact now={0} />
+  )
+  await stream.allReady
+  const html = await new Response(stream).text()
   expect(html).toContain('刷新额度')
   expect(html).not.toContain('刷新并探测')
   vi.mocked(api).mockResolvedValue({})

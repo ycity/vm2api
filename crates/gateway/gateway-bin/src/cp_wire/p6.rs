@@ -276,6 +276,13 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         self.credentials.sync_slot_credentials(id, &slot_dir).await
     }
 
+    async fn sync_account_warm(&self, id: &str) -> Value {
+        self.host
+            .codex_supervisor
+            .reload_account_warm(&(self.host.routing)(), id)
+            .await
+    }
+
     async fn project_kernel_config(&self, vm: &Value) -> bool {
         let ops = vm2_hostports::execution::HostInstallOps {
             deps: self.host.exec_deps.clone(),
@@ -396,29 +403,15 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
     }
 
     fn proxy_row(&self, proxy_id: &str) -> Option<Value> {
-        let svc = self.proxies.clone();
-        let id = proxy_id.to_owned();
-        let run = move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                let ctl = svc.ctl.lock().await;
-                ctl.pool
-                    .rows()
-                    .iter()
-                    .find(|r| {
-                        r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str())
-                    })
-                    .map(|r| to_serde(&JsValue::Object(r.clone())))
-            })
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(run)
-            }
-            _ => None,
-        }
+        super::p6r::PoolProxies(self.proxies.clone()).binding_row(proxy_id)
     }
 
-    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String> {
+    async fn rebind_exit(
+        &self,
+        vm_id: &str,
+        proxy_id: Option<&str>,
+        degraded_switch: bool,
+    ) -> Result<(), String> {
         let Some(vm) = self.slots.vm_store.read(vm_id).ok().flatten() else {
             return Err("vm_not_found".to_owned());
         };
@@ -440,7 +433,10 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         match proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pid) => {
                 let (bound_id, bound_row, pool_config) = {
-                    let mut ctl = self.proxies.ctl.lock().await;
+                    let mut ctl = self.proxies.write_pool().await;
+                    if degraded_switch && !ctl.pool.allows_degraded_switch(pid) {
+                        return Err("degraded_pool_changed".to_owned());
+                    }
                     let out = ctl
                         .explicit_bind(pid, vm_id, "slot_patch")
                         .map_err(|e| e.to_string())?;
@@ -589,7 +585,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             }
             None => {
                 let (to_stop, pool_config) = {
-                    let mut ctl = self.proxies.ctl.lock().await;
+                    let mut ctl = self.proxies.write_pool().await;
                     let pool_proxy_ids: Vec<String> = ctl
                         .pool
                         .rows()
@@ -758,6 +754,7 @@ pub fn migrations(
             vm_store: plane.vm_store.clone(),
         });
     };
+    let proxies = plane.proxies.clone();
     let boot = Arc::new(vm2_cluster::node_runtime::LifecycleBootPort {
         lifecycle: plane.lifecycle.clone(),
         runtime: node,
@@ -790,7 +787,9 @@ pub fn migrations(
                 .sum()
         }),
         allow_tcg: plane.allow_tcg,
-        ipv6_enabled: false,
+        ipv6_enabled: Arc::new(move || {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&proxies))
+        }),
         node_arches: vm2_cluster::preflight::AMD64,
     });
     let ops = Arc::new(vm2_cluster::node_migration::NodeMigrationOps {
@@ -840,7 +839,7 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             Ok((rows, cfg)) => {
                 let now = vm2_jscompat::time::now_millis() as i64;
                 let mut ctl = self.plane.proxies.ctl.lock().await;
-                ctl.pool = vm2_slot::proxy_pool::Pool::load(&rows, cfg.as_ref(), now);
+                ctl.reload_rows(&rows, cfg.as_ref(), now);
             }
             Err(e) => tracing::warn!(error = %e, "[backup-restore] proxy pool reload failed"),
         }

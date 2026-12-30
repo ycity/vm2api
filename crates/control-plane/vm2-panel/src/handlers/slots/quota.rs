@@ -508,11 +508,11 @@ pub fn gate_zone(util: f64, limit: f64, g: Gate) -> &'static str {
 fn tier_defaults(key: &str) -> Value {
     match key {
         "max" => json!({
-            "max_concurrency": 4, "max_rpm": 0, "limit_5h": 0.95, "limit_7d": 0.95,
+            "max_concurrency": vm2_core::routing::capacity::STANDARD["anthropic_max"]["max_concurrency"], "max_rpm": 0, "limit_5h": 0.95, "limit_7d": 0.95,
             "safety_ratio": 0.95, "weekly_safety_ratio": 0.95, "warn_ratio": 0.85
         }),
         _ => json!({
-            "max_concurrency": 2, "max_rpm": 0, "limit_5h": 0.85, "limit_7d": 0.8,
+            "max_concurrency": vm2_core::routing::capacity::STANDARD["anthropic_pro"]["max_concurrency"], "max_rpm": 0, "limit_5h": 0.85, "limit_7d": 0.8,
             "safety_ratio": 0.85, "weekly_safety_ratio": 0.8, "warn_ratio": 0.75
         }),
     }
@@ -596,19 +596,20 @@ pub fn resolve_tier_policy(tiers: Option<&Value>, tier: &str) -> Value {
 
 // ----------------------------------------------------------------------- vm-quota-override.mjs
 
-const QUOTA_FIELDS: [&str; 6] = [
+const QUOTA_FIELDS: [&str; 7] = [
     "limit_5h",
     "limit_7d",
     "block_on_5h",
     "block_on_7d",
     "weekly_split",
     "daily_session_limit",
+    "daily_image_limit",
 ];
 
 fn parse_quota_field(key: &str, v: &Value) -> Option<Value> {
     match key {
         "block_on_5h" | "block_on_7d" | "weekly_split" => v.as_bool().map(Value::Bool),
-        "daily_session_limit" => match v {
+        "daily_session_limit" | "daily_image_limit" => match v {
             Value::Number(n) => {
                 let f = n.as_f64()?;
                 (f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)).then(|| num(f))
@@ -669,6 +670,9 @@ pub fn apply_vm_quota_policy(policy: &Value, ov: Option<&Value>) -> Value {
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
     }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
+    }
     Value::Object(next)
 }
 
@@ -697,6 +701,9 @@ pub fn apply_vm_quota_config(quota: Option<&Value>, ov: Option<&Value>) -> Value
     }
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
+    }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
     }
     Value::Object(next)
 }
@@ -973,6 +980,26 @@ pub fn automatic_schedule_level_from_ms(
     (7.0 - full_days).clamp(1.0, 7.0)
 }
 
+/// List, detail and pool projections share the same clock and plugin verdict. A generic
+/// `restricted` flag includes unrelated quota and concurrency limits.
+pub(crate) fn codex_weight(
+    vm: Option<&Value>,
+    state: Option<&Value>,
+    live: Option<&Value>,
+    now: f64,
+) -> (f64, &'static str) {
+    let degraded = state
+        .map(vm2_schedcfg::codex::needs_recovery)
+        .unwrap_or_else(|| live.is_some_and(|n| n["openai_degraded"] == true));
+    if degraded {
+        return (1.0, "fixed");
+    }
+    let reset = live
+        .and_then(|n| n["quota_reset_7d_at_ms"].as_f64())
+        .or_else(|| vm.and_then(|v| codex_weekly_reset_ms(v, now)));
+    (automatic_schedule_level_from_ms(reset, true, now), "auto")
+}
+
 /// Extract a Codex / OpenAI slot's 7-day quota reset timestamp (epoch ms) from summary,
 /// `codex_usage` (`limits` / `quota` / `windows`), or raw `codex.extra` fields.
 /// Prefers the first valid future (`> now`) candidate so a stale expired `vm.reset_7d` cannot
@@ -1230,107 +1257,7 @@ pub fn resolve_credential_schedule_level(
 
 // -------------------------------------------------------------------------- slot-model-gate.mjs
 
-/// `resolveSlotTier(vm, account)` (vm = the listVms summary).
-fn resolve_slot_tier(vm: &Value, account: Option<&Value>) -> &'static str {
-    let vm_plan = if truthy(path(Some(vm), &["claude", "account_tier"])) {
-        vm.get("claude").unwrap_or(vm)
-    } else {
-        vm
-    };
-    let is_profile = |r: &Value| {
-        r.get("account_tier_source").and_then(Value::as_str) == Some("profile")
-            && matches!(
-                r.get("account_tier").and_then(Value::as_str),
-                Some("pro" | "max")
-            )
-    };
-    if is_profile(vm_plan) {
-        return if vm_plan.get("account_tier").and_then(Value::as_str) == Some("max") {
-            "max"
-        } else {
-            "pro"
-        };
-    }
-    let unified = match at(account, "unified") {
-        Some(v @ Value::Object(_)) => Some(v),
-        _ => None,
-    };
-    let fable = or(&[
-        at(unified, "fable"),
-        path(Some(vm), &["claude", "fable"]),
-        vm.get("fable"),
-    ])
-    .cloned()
-    .filter(|v| truthy(Some(v)))
-    .unwrap_or_else(|| json!({}));
-    let tier = or(&[
-        at(unified, "account_tier"),
-        path(Some(vm), &["claude", "account_tier"]),
-        vm.get("account_tier"),
-    ])
-    .cloned();
-    let tier_source = if truthy(at(unified, "account_tier")) {
-        at(unified, "account_tier_source").cloned()
-    } else if truthy(path(Some(vm), &["claude", "account_tier"])) {
-        path(Some(vm), &["claude", "account_tier_source"]).cloned()
-    } else {
-        vm.get("account_tier_source").cloned()
-    };
-    let quota = json!({
-        "fable": fable,
-        "utilization_7d_oi": coalesce(&[at(unified, "utilization_7d_oi"), path(unified, &["7d_oi", "utilization"]), vm.get("utilization_7d_oi")]).cloned(),
-        "reset_7d_oi": or(&[at(unified, "reset_7d_oi"), path(unified, &["7d_oi", "reset"]), vm.get("reset_7d_oi")]).cloned(),
-        "status_7d_oi": or(&[at(unified, "status_7d_oi"), path(unified, &["7d_oi", "status"]), vm.get("status_7d_oi")]).cloned(),
-        "7d_oi": at(unified, "7d_oi").cloned(),
-        "account_tier": tier,
-        "account_tier_source": tier_source,
-        "rate_limit_tier": super::js::or_null(&[path(Some(vm), &["claude", "rate_limit_tier"]), vm.get("rate_limit_tier"), at(unified, "rate_limit_tier")]),
-        "usage_has_fable": super::js::coalesce_null(&[at(unified, "usage_has_fable"), vm.get("usage_has_fable")]),
-    });
-    if is_profile(&quota) {
-        return if quota.get("account_tier").and_then(Value::as_str) == Some("max") {
-            "max"
-        } else {
-            "pro"
-        };
-    }
-    if string_or_empty(or(&[
-        path(Some(vm), &["claude", "account_tier"]),
-        vm.get("account_tier"),
-    ]))
-    .to_lowercase()
-        == "pro"
-        || string_or_empty(at(unified, "account_tier")).to_lowercase() == "pro"
-    {
-        return "pro";
-    }
-    let probe_vm = json!({
-        "has_token": true,
-        "account_tier": quota["account_tier"],
-        "rate_limit_tier": quota["rate_limit_tier"],
-        "fable": quota["fable"],
-        "utilization_7d_oi": quota["utilization_7d_oi"],
-        "reset_7d_oi": quota["reset_7d_oi"],
-        "status_7d_oi": quota["status_7d_oi"],
-        "usage_has_fable": quota["usage_has_fable"],
-    });
-    infer_claude_tier(&strip_nulls_for_undefined(probe_vm), &quota)
-}
-
-/// Fields built from `undefined` would be JSON `null` here; `inferClaudeTier` only tests them with
-/// `??` / `||` / `!= null`, which treat null and undefined alike.
-fn strip_nulls_for_undefined(v: Value) -> Value {
-    v
-}
-
-/// `slotDeniesFableForPlan({ vm, account, fableRequiresMax })`.
-pub fn slot_denies_fable_for_plan(vm: &Value, account: Option<&Value>, routing: &Value) -> bool {
-    let requires = path(Some(routing), &["pool", "fable_requires_max"]) == Some(&Value::Bool(true));
-    if !requires {
-        return false;
-    }
-    resolve_slot_tier(vm, account) != "max"
-}
+pub use vm2_sched_helpers::panel::slots::quota::slot_denies_fable_for_plan;
 
 // ------------------------------------------------------------------- panel-api.mjs quota view
 

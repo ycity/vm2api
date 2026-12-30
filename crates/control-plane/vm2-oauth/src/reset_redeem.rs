@@ -23,9 +23,10 @@ use std::sync::{Arc, LazyLock};
 use crate::js::{self, truthy};
 use crate::mode::{is_api_key_mode, normalize_mode_value};
 use crate::reset_credits::{
-    CALL_TIMEOUT_MS, canonical_uuid, claim_outcome, claude_reset_card_ref, claude_reset_grant_kind,
-    claude_reset_grant_redeemable, claude_reset_operation_id, claude_reset_org_id,
-    parse_claude_reset_status, project_claude_reset_credits, redeem_body, worker_problem,
+    CALL_TIMEOUT_MS, canonical_uuid, claim_not_sent, claim_outcome, claude_reset_card_ref,
+    claude_reset_grant_kind, claude_reset_grant_redeemable, claude_reset_operation_id,
+    claude_reset_org_id, parse_claude_reset_status, project_claude_reset_credits, redeem_body,
+    worker_problem,
 };
 
 const LEASE_TTL_MS: i64 = 90_000;
@@ -177,10 +178,7 @@ fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Va
             400,
         ));
     }
-    let account = js::get(vm.get("claude"), "account_uuid")
-        .filter(|v| truthy(Some(v)))
-        .map(|v| js::to_string(Some(v)))
-        .unwrap_or_else(|| js::str_or_empty(vm.get("id")));
+    let account = vm2_sched_helpers::claude::account_session_key_for_vm(&vm);
     Ok((vm, account))
 }
 
@@ -420,7 +418,6 @@ fn read_state(file: &Path) -> Option<Value> {
 fn write_state(file: &Path, state: &Value) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
     let text = js::stringify_pretty(state);
     crate::credfile::atomic_write(file, format!("{text}\n").as_bytes(), 0o600)
@@ -718,6 +715,31 @@ async fn write_fence(host: &dyn ResetHost, org_key: &str, marker: Value) -> Resu
     .map(|_| ())
 }
 
+/// Put back what `operation`'s fence replaced; a fence written by another operation stays.
+async fn undo_fence(
+    host: &dyn ResetHost,
+    org_key: &str,
+    operation: &str,
+    previous: Value,
+) -> Result<(), Value> {
+    let (k, op) = (org_key.to_owned(), operation.to_owned());
+    mutate_state(host, move |state| {
+        if state["fences"][&k]["operation"] != json!(op) {
+            return (false, Value::Null);
+        }
+        if let Some(Value::Object(f)) = state.get_mut("fences") {
+            if previous.is_null() {
+                f.remove(&k);
+            } else {
+                f.insert(k, previous);
+            }
+        }
+        (true, Value::Null)
+    })
+    .await
+    .map(|_| ())
+}
+
 /// `redeemOnce({ projectRoot, vmId, operation, card, exec, transport, now })`.
 async fn redeem_once(
     host: &dyn ResetHost,
@@ -813,6 +835,12 @@ async fn redeem_org_leased(
     }
     let body = redeem_body(org, &js::to_string(grant.get("id")), operation);
     let res = call_worker(t, vm_id, "reset-redeem", Some(&body)).await;
+    if let Some((code, msg, st)) = claim_not_sent(&res) {
+        return match undo_fence(host, org_key, operation, fence).await {
+            Ok(()) => fail(code, msg, st),
+            Err(e) => e,
+        };
+    }
     let mut claimed = claim_outcome(&res);
     claimed["kind"] = json!(kind);
     let mut marker = Map::new();
@@ -839,4 +867,26 @@ async fn redeem_org_leased(
         }
     }
     with_ok(public_outcome(&claimed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// `data/` is shared: the Gemini host's unprivileged sandbox must be able to pass through it.
+    #[test]
+    fn write_state_keeps_the_shared_data_dir_mode() {
+        let dir = std::env::temp_dir().join(format!("vm2-reset-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = dir.join("claude-reset-state.json");
+
+        write_state(&file, &json!({ "operations": {}, "fences": {} })).unwrap();
+
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let got = (mode(&dir), mode(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, (0o755, 0o600));
+    }
 }

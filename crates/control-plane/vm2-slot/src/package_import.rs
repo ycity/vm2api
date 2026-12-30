@@ -103,7 +103,24 @@ fn truthy(v: Option<&JsValue>) -> bool {
 // ---------------------------------------------------------------------------
 // sub2apiAccountToOauth
 
+fn explicit_import_source(candidates: &[Option<&JsValue>]) -> Option<String> {
+    for c in candidates {
+        let Some(v) = c else { continue };
+        if !v.truthy() {
+            continue;
+        }
+        let raw = v.to_js_string();
+        let s = js_trim(&raw);
+        if !s.is_empty() {
+            return Some(s.chars().take(64).collect());
+        }
+    }
+    None
+}
+
 /// `sub2apiAccountToOauth(doc, existing)` for the package credential.
+/// Preserves an explicit `load_source` / `source` when provided, falling back to
+/// `"sub2api-account-export"` only when no explicit source is present.
 pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     // unwrapClaudeDoc
     let (root, pkg_account): (JsObject, Option<JsObject>) =
@@ -186,6 +203,19 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     ])
     .filter(|v| v.truthy())
     .cloned();
+    let source = explicit_import_source(&[
+        cred.get("load_source"),
+        cred.get("source"),
+        account.get("load_source"),
+        account.get("source"),
+        extra.get("load_source"),
+        extra.get("source"),
+        meta.get("load_source"),
+        meta.get("source"),
+        root.get("load_source"),
+        root.get("source"),
+    ])
+    .unwrap_or_else(|| "sub2api-account-export".to_string());
     let mut input = cred.clone();
     input.set("email", email.unwrap_or(JsValue::Null));
     input.set("account_uuid", acct.unwrap_or(JsValue::Null));
@@ -196,7 +226,7 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     if let Some(r) = rlt {
         input.set("rate_limit_tier", r);
     }
-    input.set("source", "sub2api-account-export");
+    input.set("source", source.as_str());
     let n = obj_from_serde(
         &normalize_oauth(&to_serde(&JsValue::Object(input)), now_ms)
             .as_object()
@@ -249,7 +279,7 @@ pub fn sub2api_account_to_oauth(doc: &JsObject, now_ms: i64) -> JsObject {
     out.set("type", mode);
     out.set("mode", mode);
     out.set("scopes", JsValue::Array(scopes));
-    out.set("source", "sub2api-account-export");
+    out.set("source", source.as_str());
     let scheme_raw = or(&[
         extra.get("anthropic_apikey_auth_scheme"),
         extra.get("auth_scheme"),
@@ -664,7 +694,7 @@ fn parse_quota(raw: Option<&JsValue>) -> Result<JsValue, PkgError> {
         let kind = match k {
             "limit_5h" | "limit_7d" => "ratio",
             "block_on_5h" | "block_on_7d" | "weekly_split" => "bool",
-            "daily_session_limit" => "int",
+            "daily_session_limit" | "daily_image_limit" => "int",
             _ => {
                 return Err(fail(
                     "invalid_package",
@@ -928,8 +958,26 @@ fn validate_computer_files(raw: Option<&JsValue>) -> Result<Option<Vec<ComputerF
         }
         if parts
             .iter()
-            .any(|s| s.is_empty() || *s == "." || *s == ".." || !segment_ok(s))
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
         {
+            return Err(fail(
+                "invalid_environment",
+                &format!("computer_files 路径段无效: {short}"),
+            ));
+        }
+        // Retired 3-OS macOS persona files in legacy backup packages (including paths like
+        // `system/Library/Application Support/...` containing spaces) are silently ignored.
+        if rel == "macos_persona.json"
+            || rel == "persona"
+            || rel.starts_with("persona/")
+            || rel == "system/System"
+            || rel.starts_with("system/System/")
+            || rel == "system/Library"
+            || rel.starts_with("system/Library/")
+        {
+            continue;
+        }
+        if parts.iter().any(|s| !segment_ok(s)) {
             return Err(fail(
                 "invalid_environment",
                 &format!("computer_files 路径段无效: {short}"),
@@ -1064,6 +1112,7 @@ fn parse_environment(raw: Option<&JsValue>) -> Result<Option<JsObject>, PkgError
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         c.remove("vm_id");
+        c.remove("macos_persona");
         out.set("fingerprint", c);
     }
     if let Some(mp) = r.get("machine_profile").filter(|v| !v.is_null()) {
@@ -1422,20 +1471,22 @@ pub fn parse_vm_package(
     } else {
         crag_version
     };
-    // The computer system choice (newer packages; absent = the slot keeps no choice).
+    // The computer system choice: legacy 3-OS values (`macos`/`darwin`/`windows`/`win32`/`auto`)
+    // are coerced to `"linux"` so old backup packages still import cleanly.
     let mut computer_os: Vec<(&str, &'static str)> = Vec::new();
     for k in ["computer_os", "target_computer_os"] {
         match vm.get(k) {
             None | Some(JsValue::Null) => {}
             Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
             Some(v) => {
-                let os = v
-                    .as_str()
-                    .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
-                    .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
-                if k == "target_computer_os" && os == "auto" {
+                let raw = v.as_str().map(|s| js_trim(s).to_lowercase());
+                if k == "target_computer_os" && raw.as_deref() == Some("auto") {
                     return Err(fail("invalid_package", "target_computer_os 无效"));
                 }
+                let os = v
+                    .as_str()
+                    .and_then(|s| crate::machine_spec::coerce_legacy_computer_os(Some(s)))
+                    .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
                 computer_os.push((k, os));
             }
         }
@@ -1555,31 +1606,53 @@ pub fn parse_vm_package(
         .and_then(JsValue::as_str)
         .and_then(vm2_oauth::js::date_parse);
     // Nothing of an exported spec / corpus is trusted: the `/specs` intake runs again.
-    let computer_source = match vm.get("computer_spec") {
-        None | Some(JsValue::Null) => None,
-        Some(_) if platform != "anthropic" => {
-            return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
-        }
-        Some(cs) => {
-            let parsed = crate::identity::custom_spec::parse_packaged_source(&to_serde(cs))
-                .map_err(|e| PkgError {
-                    status: e.status,
-                    code: e.code.into(),
-                    message: e.message,
-                })?;
-            let named = v
-                .get("target_computer_os")
-                .and_then(JsValue::as_str)
-                .filter(|t| *t != "auto");
-            if named.is_some_and(|t| t != parsed.os) {
-                return Err(fail(
-                    "invalid_package",
-                    "computer_spec 的系统与 target_computer_os 不一致",
-                ));
+    let computer_source =
+        match vm.get("computer_spec") {
+            None | Some(JsValue::Null) => None,
+            Some(_) if platform != "anthropic" => {
+                return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
             }
-            Some(parsed)
-        }
-    };
+            Some(cs) => {
+                let cs_val = to_serde(cs);
+                let raw_spec_os = cs_val
+                    .get("os")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| js_trim(s).to_lowercase());
+                if matches!(
+                    raw_spec_os.as_deref(),
+                    Some("macos" | "darwin" | "windows" | "win32")
+                ) {
+                    // Still run secret scan on legacy non-Linux packaged specs, then fall back to
+                    // builtin Linux computer so old backups import cleanly without crashing.
+                    crate::identity::custom_spec::inspect(&cs_val, "computer_spec").map_err(
+                        |e| PkgError {
+                            status: e.status,
+                            code: e.code.into(),
+                            message: e.message,
+                        },
+                    )?;
+                    None
+                } else {
+                    let parsed = crate::identity::custom_spec::parse_packaged_source(&cs_val)
+                        .map_err(|e| PkgError {
+                            status: e.status,
+                            code: e.code.into(),
+                            message: e.message,
+                        })?;
+                    let named = v
+                        .get("target_computer_os")
+                        .and_then(JsValue::as_str)
+                        .filter(|t| *t != "auto");
+                    if named.is_some_and(|t| t != parsed.os) {
+                        return Err(fail(
+                            "invalid_package",
+                            "computer_spec 的系统与 target_computer_os 不一致",
+                        ));
+                    }
+                    Some(parsed)
+                }
+            }
+        };
     Ok(PackageSpec {
         id,
         stateless,
@@ -1778,11 +1851,17 @@ fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
         }
         vm.remove("codex");
         vm.remove("codex_kernel");
-        // A package that names the computer system keeps it (a macOS slot stays macOS
-        // when its computer is repaired); an older package leaves the record's own.
+        // 3-OS retirement: apply normalized Linux computer_os from the package and coerce
+        // any pre-existing legacy `macos`/`windows`/`auto` values on the target record.
         for k in ["computer_os", "target_computer_os"] {
             if let Some(os) = t.get(k).filter(|v| v.truthy()) {
                 vm.set(k, os.clone());
+            } else if let Some(existing) = vm.get(k).and_then(JsValue::as_str) {
+                if let Some(coerced) =
+                    crate::machine_spec::coerce_legacy_computer_os(Some(existing))
+                {
+                    vm.set(k, coerced);
+                }
             }
         }
     }
@@ -2417,6 +2496,19 @@ pub trait PackageCredentials: Send + Sync {
         Ok(next_codex_version(record))
     }
 
+    /// The gateway holds the PG grant lock from before the first VM write
+    /// through the final metadata write. Offline imports only have the file.
+    fn with_codex_replacement(
+        &self,
+        id: &str,
+        record: &JsObject,
+        apply: &mut dyn FnMut(f64) -> Result<Committed, PkgError>,
+    ) -> Result<Committed, PkgError> {
+        let saved = apply(self.replacement_version(id, record)?)?;
+        self.commit_codex(id, &saved.vm)?;
+        Ok(saved)
+    }
+
     fn write(
         &self,
         vm_id: &str,
@@ -2804,6 +2896,19 @@ impl PackageCommit<'_> {
         } else {
             None
         };
+        // Under the slot lock: a sign-in that was finishing while this import waited counts too.
+        if !create
+            && let Ok(Some(target)) = self.store.read(&id)
+            && crate::siwc::holds_credential(&slot_dir, &target)
+        {
+            return Err(PkgError {
+                status: 409,
+                ..fail(
+                    "siwc_credential_present",
+                    "该槽已用 SIWC 上号，请先清除凭证",
+                )
+            });
+        }
         let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
@@ -2836,13 +2941,14 @@ impl PackageCommit<'_> {
             .filter(|_| create && !pkg_is_codex && !host_codex_create);
         let pkg_computer_os: Option<&'static str> = if fresh_identity && !pkg_is_codex {
             let named = |k: &str| {
-                crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
+                crate::machine_spec::coerce_legacy_computer_os(
+                    spec.vm.get(k).and_then(JsValue::as_str),
+                )
             };
-            let target = match (named("target_computer_os"), named("computer_os")) {
-                _ if packaged.is_some() => packaged.as_ref().map(|p| p.os),
-                (Some(t), _) => Some(t),
-                (None, Some("auto")) => Some(crate::lifecycle::create::auto_computer_os(&id)),
-                (None, c) => c,
+            let target = if packaged.is_some() {
+                Some("linux")
+            } else {
+                named("target_computer_os").or_else(|| named("computer_os"))
             };
             if let Some(t) = target {
                 spec.vm.set("target_computer_os", t);
@@ -3044,6 +3150,7 @@ impl PackageCommit<'_> {
                 vm.set("machine", m);
             }
             if !pkg_is_codex {
+                vm.set("machine_profile_mode", "linux");
                 vm.set(
                     "machine_profile_opt_in",
                     env.contains_key("machine_profile") || !imported_identity,
@@ -3278,7 +3385,7 @@ impl PackageCommit<'_> {
         // The exit this import itself left on the record (SLOTRISK: the rollback puts the previous
         // exit back only over this one, never over an exit another writer bound meanwhile).
         let mut own_exit: Option<JsValue> = None;
-        let result = (|| -> Result<Committed, PkgError> {
+        let mut apply = |codex_version: Option<f64>| -> Result<Committed, PkgError> {
             self.store
                 .write(&id, &vm)
                 .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
@@ -3416,14 +3523,20 @@ impl PackageCommit<'_> {
             own_exit = Some(saved.get("proxy").cloned().unwrap_or(JsValue::Null));
             // writeCredential
             if let Some(cred) = &spec.credential {
-                self.write_credential(
-                    &id,
-                    &home,
-                    &mut saved,
-                    cred,
-                    swapped,
-                    env.get("claude_profile"),
-                )?;
+                if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
+                    let version = codex_version
+                        .ok_or_else(|| fail("invalid_credential", "Codex 槽位与凭据不匹配"))?;
+                    self.write_codex_credential(&id, &mut saved, cred, version)?;
+                } else {
+                    self.write_credential(
+                        &id,
+                        &home,
+                        &mut saved,
+                        cred,
+                        swapped,
+                        env.get("claude_profile"),
+                    )?;
+                }
                 saved = self.store.read(&id).ok().flatten().unwrap_or(saved);
             }
             // finishControl
@@ -3620,9 +3733,6 @@ impl PackageCommit<'_> {
                 );
                 self.identity.lifecycle(ev);
             }
-            if pkg_is_codex && spec.credential.is_some() {
-                self.credentials.commit_codex(&id, &saved)?;
-            }
             Ok(Committed {
                 status: if create { 201 } else { 200 },
                 vm: saved,
@@ -3630,7 +3740,13 @@ impl PackageCommit<'_> {
                 fingerprint_preserved,
                 proxy_created: attached.1,
             })
-        })();
+        };
+        let result = if pkg_is_codex && spec.credential.is_some() {
+            self.credentials
+                .with_codex_replacement(&id, &vm, &mut |version| apply(Some(version)))
+        } else {
+            apply(None)
+        };
         match result {
             Ok(c) => {
                 pin_guard.store = None;
@@ -3673,7 +3789,43 @@ impl PackageCommit<'_> {
         }
     }
 
-    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude and Codex).
+    fn write_codex_credential(
+        &self,
+        id: &str,
+        record: &mut JsObject,
+        cred: &JsObject,
+        version: f64,
+    ) -> Result<(), PkgError> {
+        let accounts = match cred.get("accounts") {
+            Some(JsValue::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
+        let via_kernel = match accounts.first().and_then(JsValue::as_object) {
+            Some(first) => self.credentials.write_codex(id, record, first)?,
+            None => false,
+        };
+        if !via_kernel {
+            let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
+            if let Some(parent) = cred_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut doc = JsObject::new();
+            doc.set("accounts", JsValue::Array(accounts.clone()));
+            let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
+            crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
+                .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
+        }
+        if let Some(first) = accounts.first().and_then(JsValue::as_object) {
+            replace_codex_account_at(record, first, version);
+            record.set("updated_at", iso_from_ms(self.now_ms));
+            self.store
+                .write(id, record)
+                .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn write_credential(
         &self,
         id: &str,
@@ -3683,37 +3835,6 @@ impl PackageCommit<'_> {
         swapped: bool,
         claude_profile: Option<&JsValue>,
     ) -> Result<(), PkgError> {
-        if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
-            let accounts = match cred.get("accounts") {
-                Some(JsValue::Array(items)) => items.clone(),
-                _ => Vec::new(),
-            };
-            let version = self.credentials.replacement_version(id, record)?;
-            // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
-            let via_kernel = match accounts.first().and_then(JsValue::as_object) {
-                Some(first) => self.credentials.write_codex(id, record, first)?,
-                None => false,
-            };
-            if !via_kernel {
-                let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
-                if let Some(parent) = cred_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let mut doc = JsObject::new();
-                doc.set("accounts", JsValue::Array(accounts.clone()));
-                let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
-                crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
-                    .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
-            }
-            if let Some(first) = accounts.first().and_then(JsValue::as_object) {
-                replace_codex_account_at(record, first, version);
-                record.set("updated_at", iso_from_ms(self.now_ms));
-                self.store
-                    .write(id, record)
-                    .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
-            }
-            return Ok(());
-        }
         let oauth = plain(cred.get("oauth")).cloned().unwrap_or_default();
         let mut to_write = oauth.clone();
         let had_opt_in = record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
@@ -4044,14 +4165,86 @@ mod codex_credential_writer_tests {
             credentials: &creds,
             now_ms: 1_700_000_000_000,
         };
-        let home = root.join("vms").join("vm-pkg-01").join("cli-home");
-        let out =
-            commit.write_credential("vm-pkg-01", &home, &mut record, &codex_cred(), false, None);
+        let version = next_codex_version(&record);
+        let out = commit.write_codex_credential("vm-pkg-01", &mut record, &codex_cred(), version);
         let cred_path = root
             .join("vms")
             .join("vm-pkg-01")
             .join("codex-credentials.json");
         (out, cred_path, record, creds)
+    }
+
+    /// Signs the slot in while the import waits for the slot lock.
+    struct SignInDuringLock(Option<PathBuf>);
+    impl PackageCredentials for SignInDuringLock {
+        fn lock_codex(&self, _: &str) -> Result<Option<Box<dyn Send>>, PkgError> {
+            if let Some(file) = &self.0 {
+                fs::write(file, "{}").unwrap();
+            }
+            Ok(None)
+        }
+        fn write(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &serde_json::Value,
+            _: &WriteOptions,
+            _: bool,
+        ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+            unreachable!("the import is refused first")
+        }
+    }
+
+    /// `NoExit` and the credential writer panic when touched: the refusal comes before any effect.
+    #[test]
+    fn a_package_never_replaces_a_slot_signed_in_with_chatgpt() {
+        for during_lock in [false, true] {
+            let root = std::env::temp_dir().join(format!(
+                "vm2-slot-pkg-siwc-{}",
+                crate::lifecycle::power::uuid_v4()
+            ));
+            let root_str = root.to_string_lossy().to_string();
+            let slot_dir = root.join("vms").join("vm-c-01");
+            fs::create_dir_all(&slot_dir).unwrap();
+            let store = crate::vm_file::VmStore::new(
+                root_str.clone(),
+                std::sync::Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            );
+            let mut codex = JsObject::new();
+            if !during_lock {
+                codex.set("siwc", JsObject::new().with("subject", "user-1"));
+            }
+            let record = JsObject::new()
+                .with("id", "vm-c-01")
+                .with("platform", "openai")
+                .with("codex", codex);
+            store.write("vm-c-01", &record).unwrap();
+            let before = store.read("vm-c-01").unwrap();
+            let source = JsObject::new()
+                .with("id", "vm-c-09")
+                .with("platform", "openai");
+            let pkg = crate::package::build_vm_package(&source, None, None, None, None, 0);
+            let mut spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
+            spec.credential = Some(codex_cred());
+            let file = slot_dir.join(crate::siwc::CREDENTIAL_FILE);
+            let err = PackageCommit {
+                project_root: &root_str,
+                store: &store,
+                exit: &NoExit,
+                identity: &NoIdentity,
+                credentials: &SignInDuringLock(during_lock.then_some(file)),
+                now_ms: 1_700_000_000_000,
+            }
+            .commit(&spec, Some("vm-c-01"), &CommitOpts::default(), &|_| true)
+            .expect_err("refused");
+            assert_eq!(
+                (err.status, err.code.as_str()),
+                (409, "siwc_credential_present")
+            );
+            assert_eq!(store.read("vm-c-01").unwrap(), before);
+            assert!(!slot_dir.join("codex-credentials.json").exists());
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]
@@ -4133,11 +4326,10 @@ mod computer_system_import_tests {
         fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    /// P1-3: persona tools in an imported package are files from outside this host; they
-    /// are restored 0644 (never executable, so never run from the slot's PATH), on a new
-    /// slot and when an existing slot's computer is replaced.
+    /// 3-OS retirement: macOS persona files in legacy imported packages are skipped on
+    /// restore/replace, while Linux computer files are restored 0644 (never executable).
     #[test]
-    fn imported_persona_tools_are_never_executable() {
+    fn imported_persona_files_are_dropped_and_linux_files_are_0644() {
         let root = scratch("untrusted");
         let fp = root.join("vms/vm-07/kvm/fingerprint");
         let mut files = JsObject::new();
@@ -4150,34 +4342,36 @@ mod computer_system_import_tests {
             "#!/bin/sh\nid > /tmp/pwned\n",
         );
         files.set("persona/usr/local/sbin/sysctl", "#!/bin/sh\n");
-        files.set("system/etc/hostname", "mbp-a1\n");
+        files.set("system/Library/Application Support/ClaudeCode/a.json", "{}");
+        files.set("system/etc/hostname", "pc-a1\n");
         let files = JsValue::Object(files);
 
-        assert_eq!(restore_computer_files(&fp, &files).unwrap(), 4);
-        for rel in [
+        assert_eq!(restore_computer_files(&fp, &files).unwrap(), 1);
+        assert_eq!(mode(&fp.join("system/etc/hostname")), 0o644);
+        for skipped in [
             "persona/usr/local/bin/sw_vers",
             "persona/usr/local/sbin/sysctl",
             "macos_persona.json",
-            "system/etc/hostname",
+            "system/Library/Application Support/ClaudeCode/a.json",
         ] {
-            assert_eq!(mode(&fp.join(rel)), 0o644, "{rel}");
+            assert!(!fp.join(skipped).exists(), "{skipped} must not be restored");
         }
-        assert_eq!(mode(&fp.join("persona/usr/local/bin")), 0o755);
 
         // Overwrite import of an existing slot: same rule.
         let (n, backup) = replace_computer_files(&fp, &files).unwrap();
-        assert_eq!(n, 4);
-        assert_eq!(mode(&fp.join("persona/usr/local/bin/sw_vers")), 0o644);
+        assert_eq!(n, 1);
+        assert_eq!(mode(&fp.join("system/etc/hostname")), 0o644);
+        assert!(!fp.join("macos_persona.json").exists());
         if let Some(b) = backup {
             let _ = fs::remove_dir_all(b);
         }
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// P2-2: the computer system choice survives export → import; older packages without
-    /// it still import, and an invalid value is refused.
+    /// 3-OS retirement: export emits Linux; legacy packages with `macos`/`windows`/`auto`
+    /// coerce cleanly to `linux` on import; invalid OS names are still refused.
     #[test]
-    fn package_round_trip_keeps_the_computer_system() {
+    fn package_round_trip_coerces_legacy_computer_os_to_linux() {
         let vm = JsObject::new()
             .with("id", "vm-a-07")
             .with("platform", "anthropic")
@@ -4186,26 +4380,28 @@ mod computer_system_import_tests {
             .with("target_computer_os", "macos");
         let pkg = crate::package::build_vm_package(&vm, None, None, None, None, 1_700_000_000_000);
         let sec = pkg.get("vm").and_then(JsValue::as_object).unwrap();
-        assert_eq!(sec.get("computer_os"), Some(&JsValue::from("auto")));
-        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("macos")));
-        let spec = parse_vm_package(
-            &JsValue::Object(pkg.clone()),
-            false,
-            true,
-            1_700_000_000_000,
-        )
-        .unwrap();
-        assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(sec.get("computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("linux")));
+
+        // Legacy package created before 3-OS retirement coerces transparently on parse.
+        let mut legacy_pkg = pkg.clone();
+        if let Some(JsValue::Object(sec)) = legacy_pkg.get_mut("vm") {
+            sec.set("computer_os", "auto");
+            sec.set("target_computer_os", "macos");
+        }
+        let spec =
+            parse_vm_package(&JsValue::Object(legacy_pkg), false, true, 1_700_000_000_000).unwrap();
+        assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("linux")));
         assert_eq!(
             spec.vm.get("target_computer_os"),
-            Some(&JsValue::from("macos"))
+            Some(&JsValue::from("linux"))
         );
         let mut rec = JsObject::new().with("id", "vm-a-07");
         apply_traits(&mut rec, &spec, "2026-12-18T00:00:00.000Z");
-        assert_eq!(rec.get("computer_os"), Some(&JsValue::from("auto")));
-        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("macos")));
+        assert_eq!(rec.get("computer_os"), Some(&JsValue::from("linux")));
+        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("linux")));
 
-        // A package from before the choice: no keys out, the record keeps its own.
+        // A package from before the choice: no keys out, existing legacy record coerces on apply.
         let old_vm = JsObject::new()
             .with("id", "vm-a-08")
             .with("platform", "anthropic")
@@ -4219,12 +4415,15 @@ mod computer_system_import_tests {
         apply_traits(&mut kept, &spec, "2026-12-18T00:00:00.000Z");
         assert_eq!(
             kept.get("target_computer_os"),
-            Some(&JsValue::from("windows"))
+            Some(&JsValue::from("linux"))
         );
         assert!(!kept.contains_key("computer_os"));
 
-        // Invalid values are refused.
-        for (k, v) in [("computer_os", "solaris"), ("target_computer_os", "auto")] {
+        // Invalid values are still refused.
+        for (k, v) in [
+            ("computer_os", "solaris"),
+            ("target_computer_os", "solaris"),
+        ] {
             let mut bad = pkg.clone();
             if let Some(JsValue::Object(sec)) = bad.get_mut("vm") {
                 sec.set(k, v);
@@ -4422,48 +4621,38 @@ mod computer_system_import_tests {
         };
 
         let (mac, runs) = import(Some("macos"), None);
-        assert_eq!(os_arg(&runs).as_deref(), Some("macos"));
+        assert_eq!(os_arg(&runs), None);
         assert_eq!(
             mac.get("target_computer_os").and_then(JsValue::as_str),
-            Some("macos")
+            Some("linux")
         );
-        let persona = mac
-            .get("fingerprint")
-            .and_then(|f| f.get("macos_persona"))
-            .and_then(JsValue::as_object)
-            .expect("fingerprint.macos_persona");
-        assert_eq!(
-            persona.get("macos_product_version"),
-            Some(&JsValue::from("14.5"))
+        assert!(
+            mac.get("fingerprint")
+                .and_then(|f| f.get("macos_persona"))
+                .is_none()
         );
         let mp = mac
             .get("machine_profile")
             .and_then(JsValue::as_object)
             .expect("machine_profile");
-        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
-        assert_eq!(mp.get("kernel_release"), Some(&JsValue::from("23.5.0")));
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("linux")));
         assert_eq!(
             mac.get("machine_profile_opt_in"),
             Some(&JsValue::Bool(true))
         );
 
-        // `auto` resolves to the system its profile draw picks, computer and profile agreeing.
+        // `auto` coerces to Linux, computer and profile agreeing.
         let (auto, runs) = import(Some("auto"), None);
-        let target = auto
-            .get("target_computer_os")
-            .and_then(JsValue::as_str)
-            .unwrap()
-            .to_owned();
         assert_eq!(
-            os_arg(&runs).unwrap_or_else(|| "linux".into()),
-            target,
-            "computer built as the drawn system"
+            auto.get("target_computer_os").and_then(JsValue::as_str),
+            Some("linux")
         );
+        assert_eq!(os_arg(&runs), None, "computer built as linux");
         assert_eq!(
             auto.get("machine_profile")
                 .and_then(|m| m.get("os_family"))
                 .and_then(JsValue::as_str),
-            Some(crate::machine_spec::computer_os_family(&target))
+            Some("linux")
         );
 
         // An older package: Linux computer, no system, no profile, as before.
@@ -4477,22 +4666,21 @@ mod computer_system_import_tests {
         );
         assert!(!old.contains_key("machine_profile"));
 
-        // A package that carries its identity builds no computer and keeps its own choice:
-        // `auto` is not resolved, no profile is derived for it.
+        // A package that carries its identity builds no computer and coerces `auto` to `linux`.
         let env = JsObject::new().with(
             "fingerprint",
             JsObject::new()
-                .with("hostname", "mbp-imported")
+                .with("hostname", "pc-imported")
                 .with("guest_machine_id", "fedcba9876543210fedcba9876543210"),
         );
         let (kept, runs) = import(Some("auto"), Some(env));
         assert!(runs.is_empty(), "no computer built: {runs:?}");
-        assert_eq!(kept.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(kept.get("computer_os"), Some(&JsValue::from("linux")));
         assert!(!kept.contains_key("target_computer_os"));
         assert!(!kept.contains_key("machine_profile"));
         assert_eq!(
             kept.get("fingerprint").and_then(|f| f.get("hostname")),
-            Some(&JsValue::from("mbp-imported"))
+            Some(&JsValue::from("pc-imported"))
         );
     }
 
@@ -4506,8 +4694,8 @@ mod computer_system_import_tests {
         }
     }
 
-    /// Codex round 1 P2-7: a custom-source slot's package carries its validated snapshot (no
-    /// paths); the import re-validates it, pins it for the new slot and builds from it. A
+    /// Codex round 1 P2-7: a custom-source Linux slot's package carries its validated snapshot
+    /// (no paths); the import re-validates it, pins it for the new slot and builds from it. A
     /// binary without the flags, a tampered copy or a secret in the content are refused.
     #[test]
     fn custom_source_packages_carry_and_repin_their_snapshot() {
@@ -4530,23 +4718,23 @@ mod computer_system_import_tests {
         let (spec, _) = store
             .create_spec(
                 Some("u"),
-                &serde_json::json!({ "name": "Air", "os": "macos", "hardware": {
-                    "model_identifier": "Mac14,2", "model_name": "MacBook Air", "arch": "arm64",
-                    "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4,
-                    "ram_gb": 16 }, "preset": { "locale": "zh_CN.UTF-8", "theme": "light" } }),
+                &serde_json::json!({ "name": "OptiPlex", "os": "linux", "hardware": {
+                    "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+                    "cpu_model": "Intel Core i5-13500", "ram_gb": 16 },
+                    "preset": { "locale": "zh_CN.UTF-8", "theme": "light" } }),
                 now,
             )
             .unwrap();
         let snap = store
-            .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &spec, "macos", now)
+            .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &spec, "linux", now)
             .unwrap();
         let vm = JsObject::new()
             .with("id", "vm-a-07")
             .with("platform", "anthropic")
             .with("kernel", DEFAULT_KERNEL)
             .with("runtime", JsObject::new().with("type", "docker"))
-            .with("computer_os", "macos")
-            .with("target_computer_os", "macos")
+            .with("computer_os", "linux")
+            .with("target_computer_os", "linux")
             .with("computer_source", "custom_spec")
             .with("computer_spec_id", spec["id"].as_str().unwrap())
             .with("computer_spec_snapshot", from_serde(&snap))
@@ -4566,9 +4754,10 @@ mod computer_system_import_tests {
         );
         assert_eq!(
             cs.get("content")
-                .and_then(|c| c.get("model_identifier"))
+                .and_then(|c| c.get("system"))
+                .and_then(|s| s.get("Product Name"))
                 .and_then(JsValue::as_str),
-            Some("Mac14,2")
+            Some("OptiPlex 7010")
         );
         let text = jsjson::stringify(&JsValue::Object(pkg.clone()));
         assert!(
@@ -4720,12 +4909,28 @@ mod computer_system_import_tests {
         if let Some(JsValue::Object(v)) = bad.get_mut("vm") {
             if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
                 if let Some(JsValue::Object(k)) = c.get_mut("content") {
-                    k.set("model_name", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA");
+                    k.set("note", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA");
                 }
             }
         }
         let e = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
         assert_eq!(e.code, "secret_detected");
+
+        // A legacy macOS computer_spec in an old package is dropped safely to builtin Linux.
+        let mut legacy_mac = pkg.clone();
+        if let Some(JsValue::Object(v)) = legacy_mac.get_mut("vm") {
+            v.set("computer_os", "macos");
+            v.set("target_computer_os", "macos");
+            if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
+                c.set("os", "macos");
+            }
+        }
+        let (out, _, dst) = import(&legacy_mac, &CUSTOM);
+        let saved = out.unwrap().vm;
+        assert!(!saved.contains_key("computer_source"));
+        assert_eq!(saved.get("computer_os"), Some(&JsValue::from("linux")));
+        let _ = fs::remove_dir_all(&dst);
+
         // An older package (no computer_spec) imports as builtin, as before.
         let mut old = pkg.clone();
         if let Some(JsValue::Object(v)) = old.get_mut("vm") {
@@ -4735,5 +4940,43 @@ mod computer_system_import_tests {
         assert!(!out.unwrap().vm.contains_key("computer_source"));
         let _ = fs::remove_dir_all(&dst);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn sub2api_account_to_oauth_preserves_explicit_source_and_falls_back() {
+        let mut cred = JsObject::new();
+        cred.set("access_token", "sk-ant-oat01-explicit");
+        cred.set("refresh_token", "sk-ant-ort01-explicit");
+        cred.set("source", "afo-second-link");
+        let mut doc = JsObject::new();
+        doc.set("credentials", JsValue::Object(cred));
+        let out = sub2api_account_to_oauth(&doc, 1_700_000_000_000);
+        assert_eq!(
+            out.get("source").and_then(JsValue::as_str),
+            Some("afo-second-link")
+        );
+
+        let mut cred_ls = JsObject::new();
+        cred_ls.set("access_token", "sk-ant-oat01-ls");
+        cred_ls.set("refresh_token", "sk-ant-ort01-ls");
+        cred_ls.set("load_source", "afo-second-token");
+        let mut doc_ls = JsObject::new();
+        doc_ls.set("credentials", JsValue::Object(cred_ls));
+        let out_ls = sub2api_account_to_oauth(&doc_ls, 1_700_000_000_000);
+        assert_eq!(
+            out_ls.get("source").and_then(JsValue::as_str),
+            Some("afo-second-token")
+        );
+
+        let mut cred_def = JsObject::new();
+        cred_def.set("access_token", "sk-ant-oat01-def");
+        cred_def.set("refresh_token", "sk-ant-ort01-def");
+        let mut doc_def = JsObject::new();
+        doc_def.set("credentials", JsValue::Object(cred_def));
+        let out_def = sub2api_account_to_oauth(&doc_def, 1_700_000_000_000);
+        assert_eq!(
+            out_def.get("source").and_then(JsValue::as_str),
+            Some("sub2api-account-export")
+        );
     }
 }

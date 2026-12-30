@@ -21,7 +21,6 @@ use crate::mode::{
     is_setup_token_mode,
 };
 use crate::revocation;
-use crate::worker::{WorkerExecutor, WorkerTarget};
 
 const SENSITIVE_CREDENTIAL_KEYS: [&str; 10] = [
     "access_token",
@@ -174,13 +173,25 @@ pub fn clear_claude_auth_cooldown(vm: &mut Value, now_ms: i64) {
     clear_vm_temp_park(vm, true);
 }
 
-/// `restoreScheduleAfterLiveCredential(vm, { operatorImport })`.
-pub fn restore_schedule_after_live_credential(vm: &mut Value, operator_import: bool, now_ms: i64) {
+/// A verified grant can also undo a legacy usage-401 park. Presence alone cannot.
+pub fn restore_schedule_after_live_credential(
+    vm: &mut Value,
+    operator_import: bool,
+    live_grant: bool,
+    now_ms: i64,
+) {
     if !crate::monitor::has_credential_presence(vm.get("claude")) {
         return;
     }
     revocation::migrate_schedule_record(vm);
     if !truthy(vm.get("unschedulable")) {
+        return;
+    }
+    if !operator_import
+        && live_grant
+        && js::get(vm.get("unschedulable"), "reason") == Some(&json!("oauth_revoked"))
+    {
+        revocation::apply_clear_unschedulable(vm, "recover_ok", now_ms);
         return;
     }
     revocation::apply_clear_unschedulable(
@@ -263,9 +274,12 @@ pub fn persist_oauth_to_vm(
         c.shift_remove("rate_limit_tier");
         c.shift_remove("subscription_profile");
     }
-    for k in ["subscription_type", "rate_limit_tier"] {
-        if truthy(n.get(k)) {
-            c.insert(k.into(), n[k].clone());
+    // Rotated credential files can still carry the plan from the original login.
+    if !truthy(c.get("subscription_type")) && !truthy(c.get("subscription_profile")) {
+        for k in ["subscription_type", "rate_limit_tier"] {
+            if truthy(n.get(k)) {
+                c.insert(k.into(), n[k].clone());
+            }
         }
     }
     if truthy(or(&[
@@ -350,7 +364,10 @@ pub fn persist_oauth_to_vm(
         hook(vm);
     }
     let iso_now = js::iso_from_ms(now_ms);
-    if prev_revoked && !rotated && !opts.accept_live_grant {
+    let rejected = truthy(vm.pointer("/unschedulable/detail/grant_rejected"));
+    let live_grant = truthy(n.get("access_token"))
+        && (opts.accept_live_grant || (rotated && next_exp > now_ms as f64 && !rejected));
+    if prev_revoked && !live_grant && !opts.operator_import {
         let keep = or(&[prev.get("refresh_error"), Some(&json!("oauth_revoked"))])
             .cloned()
             .unwrap_or(json!("oauth_revoked"));
@@ -373,11 +390,14 @@ pub fn persist_oauth_to_vm(
     }
     let prev_auto_stop = revocation::sanitize_auto_stop(vm.get("auto_stop"));
     clear_claude_auth_cooldown(vm, now_ms);
-    restore_schedule_after_live_credential(vm, opts.operator_import, now_ms);
+    restore_schedule_after_live_credential(vm, opts.operator_import, live_grant, now_ms);
     {
         let m = vm.as_object_mut().expect("object");
         // operatorImport: clearAutoStop; otherwise clearPendingAutoStop.
-        if opts.operator_import || js::get(m.get("auto_stop"), "state") == Some(&json!("pending")) {
+        if opts.operator_import
+            || (!truthy(m.get("unschedulable"))
+                && js::get(m.get("auto_stop"), "state") == Some(&json!("pending")))
+        {
             m.shift_remove("auto_stop");
         }
         m.insert("updated_at".into(), json!(iso_now));
@@ -736,43 +756,4 @@ pub fn should_enrich_identity(
     truthy(oauth.get("access_token"))
         && !wants_api_key
         && (!exchanged_in_slot || (!truthy(oauth.get("email")) && !proxy_url.is_empty()))
-}
-
-/// `enrichOauthIdentity(cred)` with the identity read by `kin-worker oauth profile` (through the slot's exit)
-/// instead of Node's own bootstrap fetch: flatten first, ask upstream only when email / account / org is still
-/// missing, and keep the credential unchanged on any failure. A Console key is never sent to the profile probe.
-pub async fn enrich_oauth_identity(
-    executor: &WorkerExecutor,
-    target: &WorkerTarget,
-    cred: &Value,
-) -> Value {
-    let from_cred = flatten_oauth_identity(cred);
-    let next = apply_oauth_identity(cred, &from_cred);
-    if oauth_identity_complete(&from_cred) {
-        return next;
-    }
-    let access = js::str_or_empty(or(&[next.get("access_token"), next.get("accessToken")]));
-    if access.is_empty() {
-        return next;
-    }
-    let mode = credential_mode_from_oauth(&next);
-    if mode == "apikey" {
-        return next;
-    }
-    let doc = json!({
-        "type": mode,
-        "authScheme": mode::resolve_auth_scheme(mode, or(&[next.get("auth_scheme"), next.get("authScheme")])),
-        "claudeAiOauth": { "accessToken": access },
-    });
-    let res = executor
-        .run_profile_for_credential(target, &doc, None)
-        .await;
-    if res.get("ok") != Some(&json!(true)) {
-        return next;
-    }
-    let fetched = flatten_oauth_identity(res.get("body").unwrap_or(&Value::Null));
-    if fetched.email.is_none() && fetched.account_uuid.is_none() && fetched.org_uuid.is_none() {
-        return next;
-    }
-    apply_oauth_identity(&next, &fetched)
 }

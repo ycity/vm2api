@@ -15,7 +15,10 @@ import {
 } from '@/features/vm/create-options'
 import { kvmAvailabilityFromLocal } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
-import { readPackageFacts } from '@/features/vm/vm-package-view'
+import {
+  readPackageFacts,
+  type PackageRead,
+} from '@/features/vm/vm-package-view'
 import { GEMINI_INVENTORY_KEY } from './gemini-operations'
 
 type ImportResult = {
@@ -112,6 +115,19 @@ export function applyPackageRuntimeOverride(
   return applyRuntimeToDoc(root, runtimeType)
 }
 
+/** 实际提交的包：GPT 包应用运行形态覆盖；其余包原样提交（旧包 3-OS 字段由后端自动归一到 Linux）。 */
+export function packageImportBody(input: {
+  parsed: unknown
+  facts: PackageRead | null
+  codexRuntime: RuntimeType
+}): unknown {
+  const { parsed, facts } = input
+  if (facts && facts.ok && facts.isCodex) {
+    return applyPackageRuntimeOverride(parsed, input.codexRuntime)
+  }
+  return parsed
+}
+
 export function VmPackageImportCard() {
   const qc = useQueryClient()
   const createOptions = useQuery(vmCreateOptionsQueryOptions())
@@ -124,6 +140,9 @@ export function VmPackageImportCard() {
   const [tick, setTick] = useState(0)
   const [codexRuntimeOverride, setCodexRuntimeOverride] =
     useState<RuntimeType | null>(null)
+  const resetOverrides = () => {
+    setCodexRuntimeOverride(null)
+  }
   const importPackage = useMutation({
     mutationFn: (body: unknown) =>
       api<ImportResult>('/api/panel/vms/package', {
@@ -195,7 +214,11 @@ export function VmPackageImportCard() {
     setTick(0)
     setResult(null)
     importPackage.mutate(
-      codexPackage ? applyPackageRuntimeOverride(parsed, codexRuntime) : parsed
+      packageImportBody({
+        parsed,
+        facts,
+        codexRuntime,
+      })
     )
   }
 
@@ -241,7 +264,7 @@ export function VmPackageImportCard() {
           placeholder='把 vm2api-vm-package 贴在这里'
           onChange={(e) => {
             setText(e.target.value)
-            setCodexRuntimeOverride(null)
+            resetOverrides()
             if (parseError) setParseError('')
           }}
         />
@@ -333,7 +356,7 @@ export function VmPackageImportCard() {
             if (!file) return
             file.text().then((raw) => {
               setText(raw)
-              setCodexRuntimeOverride(null)
+              resetOverrides()
               setParseError('')
               setResult(null)
             })

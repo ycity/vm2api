@@ -1,4 +1,10 @@
 import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
+import {
   InfiniteQueryObserver,
   QueryClient,
   keepPreviousData,
@@ -262,7 +268,7 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
     lastStatus: 200,
     lastDurationMs: 1500,
     totalTokens: 4500,
-    totalCost: 0.05,
+    totalActualCost: 0.05,
     ...overrides,
   }
 }
@@ -353,7 +359,7 @@ describe('in-flight log row rendering and stable key transitions', () => {
       id: 'live_req_backend_dur',
       requestId: 'req_backend_dur',
       statusCode: null,
-      // 后端 usage-logs-view.mjs:765 对 in-flight 行始终返回当前计算后的 durationMs。
+      // 后端对 in-flight 行始终返回当前计算后的 durationMs。
       durationMs: 1200,
       ttftMs: 420,
       costUsd: null,
@@ -859,6 +865,161 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     )
     expect(pendingHtml).toContain('99+ 条新日志')
     expect(pendingHtml).toContain('data-logs-row-inner=""')
+
+    const classTokens = (el: ReactElement<Record<string, unknown>>) =>
+      String(el.props.className ?? '')
+        .split(/\s+/)
+        .filter(Boolean)
+    const findElement = (
+      node: ReactNode,
+      predicate: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>> | undefined => {
+      if (!isValidElement<Record<string, unknown>>(node)) return undefined
+      if (predicate(node)) return node
+      for (const child of Children.toArray(node.props.children as ReactNode)) {
+        const hit = findElement(child, predicate)
+        if (hit) return hit
+      }
+      return undefined
+    }
+    const captureTableTree = (
+      props: React.ComponentProps<typeof VirtualizedLogsTable>
+    ): ReactElement<Record<string, unknown>> => {
+      let tree: ReactElement<Record<string, unknown>> | null = null
+      function Probe() {
+        tree = VirtualizedLogsTable(props) as ReactElement<
+          Record<string, unknown>
+        >
+        return null
+      }
+      renderToStaticMarkup(<Probe />)
+      return tree!
+    }
+
+    const onLiveFlush = vi.fn()
+    const defaultTree = captureTableTree({
+      filters: {},
+      autoRefreshEnabled: true,
+      liveStatus: 'paused',
+      liveActive: true,
+      livePendingCount: 14,
+      liveScrolledPastHalfRow: false,
+      columnWidths: { model: 3200 },
+      onLiveFlush,
+      onOpenDetail: () => {},
+    })
+    const frameEl = findElement(
+      defaultTree,
+      (el) => el.props['data-slot'] === 'logs-table-frame'
+    )
+    expect(frameEl).toBeDefined()
+    expect(classTokens(frameEl!)).toContain('flex')
+    expect(classTokens(frameEl!)).toContain('flex-col')
+    expect(classTokens(frameEl!)).toContain('h-[calc(min(65dvh,600px)+2rem)]')
+    expect(classTokens(frameEl!)).toContain('sm:h-[632px]')
+
+    const frameChildren = Children.toArray(
+      frameEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(frameChildren).toHaveLength(2)
+    const [bannerEl, focusAnchorEl] = frameChildren
+    expect(bannerEl.props['data-slot']).toBe('live-pending-banner')
+    expect(classTokens(bannerEl)).toEqual(
+      expect.arrayContaining(['flex', 'shrink-0', 'justify-center'])
+    )
+    expect(classTokens(bannerEl)).not.toContain('absolute')
+    expect(classTokens(bannerEl)).not.toContain('sticky')
+    expect(
+      (bannerEl.props.style as Record<string, unknown> | undefined)?.minWidth
+    ).toBeUndefined()
+    const flushBtn = findElement(
+      bannerEl,
+      (el) => typeof el.props.onClick === 'function'
+    )
+    expect(flushBtn).toBeDefined()
+    ;(flushBtn!.props.onClick as () => void)()
+    expect(onLiveFlush).toHaveBeenCalledTimes(1)
+
+    expect(focusAnchorEl.props['data-logs-focus-anchor']).toBe('')
+    expect(focusAnchorEl.props.role).toBe('region')
+    expect(focusAnchorEl.props.tabIndex).toBe(0)
+    expect(classTokens(focusAnchorEl)).toEqual(
+      expect.arrayContaining([
+        'min-h-0',
+        'flex-1',
+        'overflow-x-auto',
+        'overflow-y-hidden',
+      ])
+    )
+    expect(
+      findElement(
+        focusAnchorEl,
+        (el) => el.props['data-slot'] === 'live-pending-banner'
+      )
+    ).toBeUndefined()
+
+    const tableEl = findElement(
+      focusAnchorEl,
+      (el) => el.props.role === 'table'
+    )
+    expect(tableEl).toBeDefined()
+    expect(classTokens(tableEl!)).toEqual(
+      expect.arrayContaining(['flex', 'h-full', 'flex-col'])
+    )
+    const tableChildren = Children.toArray(
+      tableEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(tableChildren).toHaveLength(2)
+    const [headerEl, scrollEl] = tableChildren
+    expect(headerEl.props['data-logs-header']).toBe('')
+    expect(classTokens(headerEl)).toContain('shrink-0')
+    expect(classTokens(scrollEl)).toEqual(
+      expect.arrayContaining(['min-h-0', 'flex-1', 'overflow-auto'])
+    )
+    expect(
+      findElement(scrollEl, (el) => el.props['data-logs-row'] === '')
+    ).toBeDefined()
+    expect(
+      findElement(
+        scrollEl,
+        (el) => el.props['data-slot'] === 'live-pending-banner'
+      )
+    ).toBeUndefined()
+
+    const fsHeight =
+      'h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
+    const fsSmHeight =
+      'sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
+    const fullscreenTree = captureTableTree({
+      filters: {},
+      autoRefreshEnabled: true,
+      liveStatus: 'paused',
+      liveActive: true,
+      livePendingCount: 14,
+      liveScrolledPastHalfRow: false,
+      bodyClassName: `${fsHeight} ${fsSmHeight}`,
+      onLiveFlush: () => {},
+      onOpenDetail: () => {},
+    })
+    const fsFrameEl = findElement(
+      fullscreenTree,
+      (el) => el.props['data-slot'] === 'logs-table-frame'
+    )
+    expect(fsFrameEl).toBeDefined()
+    expect(classTokens(fsFrameEl!)).toEqual(
+      expect.arrayContaining(['flex', 'flex-col', fsHeight, fsSmHeight])
+    )
+    const fsFrameChildren = Children.toArray(
+      fsFrameEl!.props.children as ReactNode
+    ).filter((c): c is ReactElement<Record<string, unknown>> =>
+      isValidElement<Record<string, unknown>>(c)
+    )
+    expect(fsFrameChildren[0]?.props['data-slot']).toBe('live-pending-banner')
+    expect(fsFrameChildren[1]?.props['data-logs-focus-anchor']).toBe('')
   })
 
   it('merges refreshed page 0 into multi-page cache without dropping bridged rows or retaining vanished in-flight rows', () => {
@@ -1651,6 +1812,110 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
     expect(mockState.capturedRowHeight).toBe(44)
     expect(geminiHtml).toContain('data-logs-font-size="xs"')
     expect(geminiHtml).toContain('logs-theme-gemini')
+  })
+
+  it('always renders the 「端点」 column header and cells, even when every hideable column is hidden', () => {
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [
+              makeLogRow({ id: 'log_ep_1', requestId: 'req_ep_1' }),
+              makeLogRow({
+                id: 'log_ep_2',
+                requestId: 'req_ep_2',
+                endpoint: null,
+                method: null,
+                via: null,
+              }),
+            ],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={[
+          'user',
+          'key',
+          'sessionId',
+          'ip',
+          'provider',
+          'reasoningEffort',
+          'tokens',
+          'cache',
+          'performance',
+          'cost',
+        ]}
+        columnWidths={{ endpoint: 320 }}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    expect(html).toContain('aria-label="调整端点列宽"')
+    expect(html).toContain('title="端点就是这条请求发到号池的地址')
+    // Header + 2 rows share the custom width.
+    expect(
+      html.match(
+        /data-col="endpoint" style="width:320px;min-width:320px;flex:0 0 320px"/g
+      )
+    ).toHaveLength(3)
+    expect(html).toContain('>POST</span>')
+    expect(html).toContain('>/v1/messages</span>')
+    expect(html).toContain(
+      '内部通道 <span class="font-mono">go-worker-pool</span>'
+    )
+    expect(html).toContain(
+      '<span class="logs-text-mono font-mono text-muted-foreground">-</span>'
+    )
+    // Header order: 计费模型 → 端点 → 状态.
+    const model = html.indexOf('aria-label="调整计费模型列宽"')
+    const endpoint = html.indexOf('aria-label="调整端点列宽"')
+    const status = html.indexOf('aria-label="调整状态列宽"')
+    expect(model).toBeLessThan(endpoint)
+    expect(endpoint).toBeLessThan(status)
+  })
+
+  it('clips the 性能 cell so long TTFT / rate text cannot spill into 状态', () => {
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [makeLogRow({ id: 'log_perf_1', requestId: 'req_perf_1' })],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain(
+      'class="logs-text-mono min-w-0 overflow-hidden px-1.5 text-right font-mono"'
+    )
+    expect(html).toMatch(
+      /class="logs-text-meta truncate text-muted-foreground" style="max-width:100%">TTFT /
+    )
   })
 
   it('renders progressive data-cache-read-tier attributes and Tailwind color classes on desktop and mobile cache-read spans', () => {

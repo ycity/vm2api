@@ -1,7 +1,5 @@
 //! `#4190` Codex quota cooldown out-of-band revalidation monitor.
 //!
-//! 1:1 port of `src/lib/scheduler/quota-cooldown-revalidation.mjs`.
-//!
 //! Periodically revalidates active `codex_vm` `quota_exhausted` node cooldowns on the Leader
 //! using the read-only `query_openai_quota_for_slot` probe and clears a cooldown ONLY when
 //! all five guards hold:
@@ -9,12 +7,14 @@
 //! 2. Respects `min_remaining_secs`, `min_penalty_age_secs`, per-slot `recheck_backoff_secs`
 //!    after conclusive negative answers (`window_full` / `window_limited`), serial execution
 //!    (`concurrency = 1`), `max_per_tick`, and 60s probe timeout.
-//! 3. Sample validity: `ok == true`, snapshot has finite `primary_used_percent < 100` &
-//!    `secondary_used_percent < 100`, parseable `updated_at` strictly `> penalty_since_ms`,
-//!    and neither `quota.status_5h` nor `quota.status_7d` is `"limited"`.
+//! 3. Require a complete, fresh sample (two readings or an explicit weekly-only primary).
+//!    Unless fresh spendable credits apply, no window may be full or limited.
 //! 4. Re-read active penalty immediately before `unrest`: clears only while `reason == "quota_exhausted"`
 //!    and `until` still matches the penalty that was verified.
 //! 5. Hot-configurable via `routing.quota_cooldown_revalidation` and strictly Leader-only.
+//!
+//! An expired positive balance behind a plan gate has no penalty to clear. Selection and
+//! the periodic scan share a read-only refresh for these slots and never call `unrest`.
 
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::vm_codex::query_quota_for_grant;
@@ -22,17 +22,20 @@ use compact_str::CompactString;
 use gateway_upstream::quota_headers::CodexCreditsHeaders;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
-use scheduler_proto::codex_quota::{QuotaField, Stamped};
+use scheduler_proto::codex_quota::{QuotaField, Stamped, WINDOW_7D_MINUTES};
 use scheduler_proto::{
-    NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
+    CodexGrant, NodeKey, NodeTelemetryUpdate, NodeType, TelemetryBatchRequest, TelemetrySource,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{info, warn};
 use vm2_schedcfg::codex::codex_sample_time_ms as to_ms;
-use vm2_schedcfg::codex_quota_record::FieldValue;
+use vm2_schedcfg::codex_quota_record::{CLEARED_5H, FieldValue};
 
 const CODEX_NODE_TYPE: &str = "codex_vm";
 const QUOTA_REASON: &str = "quota_exhausted";
@@ -304,27 +307,35 @@ fn codex_credits_from_sample(sample: &QuotaSample) -> Option<CodexCreditsHeaders
 }
 
 /// Build the `DataPlane` telemetry update that installs a probe sample on a node. A window the
-/// sample does not carry stays untouched instead of being zeroed. The batch is flagged as an
+/// sample does not carry stays untouched unless explicitly retired by WHAM. The batch is flagged as an
 /// official probe reading: it is an admission fact, not a traffic observation, and must stay out
 /// of the passive `quota_samples` cache.
 fn quota_telemetry_from_sample(
     node_key: NodeKey,
     sample: &QuotaSample,
+    [clear_used, clear_reset]: [bool; 2],
 ) -> Option<NodeTelemetryUpdate> {
     let (w5, w7) = sample_windows(sample);
     let credits = codex_credits_from_sample(sample);
-    if w5 == SampleWindow::default() && w7 == SampleWindow::default() && credits.is_none() {
+    if !clear_used
+        && !clear_reset
+        && w5 == SampleWindow::default()
+        && w7 == SampleWindow::default()
+        && credits.is_none()
+    {
         return None;
     }
     let sampled_at = sample
         .updated_at_ms
         .filter(|ms| *ms > 0)
         .map(|ms| ms as u64);
+    let reset_5h = w5.reset_at_ms.map(Some).or(clear_reset.then_some(None));
     Some(NodeTelemetryUpdate {
         node_key,
-        quota_util_5h_pct: w5.used_pct,
+        quota_util_5h_pct: w5.used_pct.or(clear_used.then_some(0.0)),
+        codex_5h_absent: clear_used,
         quota_util_7d_pct: w7.used_pct,
-        quota_reset_5h_at_ms: w5.reset_at_ms.map(Some),
+        quota_reset_5h_at_ms: reset_5h,
         quota_reset_7d_at_ms: w7.reset_at_ms.map(Some),
         has_spendable_credits: credits.as_ref().map(CodexCreditsHeaders::is_spendable),
         codex_credits_expires_at_ms: credits.as_ref().map(CodexCreditsHeaders::expires_at_ms),
@@ -335,10 +346,7 @@ fn quota_telemetry_from_sample(
         codex_credits_sampled_at_ms: credits.as_ref().map(|c| c.fetched_at_ms),
         quota_official_probe: Some(true),
         quota_sampled_at_ms: sampled_at,
-        codex_reset_sampled_at_ms: Some([
-            w5.reset_at_ms.and(sampled_at),
-            w7.reset_at_ms.and(sampled_at),
-        ]),
+        codex_reset_sampled_at_ms: Some([reset_5h.and(sampled_at), w7.reset_at_ms.and(sampled_at)]),
         ..Default::default()
     })
 }
@@ -355,13 +363,22 @@ fn push_fresh_quota_sample(
     let Some(grant) = engine.config_snapshot().codex_grant(&node_key) else {
         return false;
     };
-    push_quota_sample(engine, node_key, sample, Default::default(), None, &grant)
+    push_quota_sample(
+        engine,
+        node_key,
+        sample,
+        [false; 2],
+        Default::default(),
+        None,
+        &grant,
+    )
 }
 
 fn push_quota_sample(
     engine: &SchedulerEngine,
     node_key: NodeKey,
     sample: &QuotaSample,
+    clear_5h: [bool; 2],
     future: [Option<scheduler_proto::codex_quota::FutureClamp>; 5],
     seed_origin: Option<scheduler_proto::codex_quota::QuotaOrigin>,
     grant: &scheduler_proto::CodexGrant,
@@ -371,7 +388,7 @@ fn push_quota_sample(
     if !engine.is_dataplane_owned(NodeType::CodexVm) || !engine.node_configured(node_key.as_str()) {
         return false;
     }
-    let Some(mut update) = quota_telemetry_from_sample(node_key, sample) else {
+    let Some(mut update) = quota_telemetry_from_sample(node_key, sample, clear_5h) else {
         return false;
     };
     update.codex_quota_future = future;
@@ -403,6 +420,7 @@ pub(crate) fn push_grant_quota_reading(
     credits: Option<&Value>,
     fetched_at_ms: i64,
     grant: &scheduler_proto::CodexGrant,
+    extra: &serde_json::Map<String, Value>,
 ) -> bool {
     let sample = QuotaSample {
         snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
@@ -414,6 +432,7 @@ pub(crate) fn push_grant_quota_reading(
         engine,
         NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
         &sample,
+        CLEARED_5H.map(|(_, key)| extra.contains_key(key)),
         Default::default(),
         None,
         grant,
@@ -434,7 +453,15 @@ fn push_persisted_quota_reading(
     else {
         return false;
     };
-    push_grant_quota_reading(engine, vm_id, usage, credits, fetched_at_ms, &grant)
+    push_grant_quota_reading(
+        engine,
+        vm_id,
+        usage,
+        credits,
+        fetched_at_ms,
+        &grant,
+        &Default::default(),
+    )
 }
 
 /// A probe sample carrying only the given standard windows, filed under their canonical roles
@@ -544,25 +571,29 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
             (_, RuntimeRows::Failed) => QuotaOrigin::DiskFallback,
         };
         // Keep equal-time utilization and reset fields of one origin in the same update.
-        let mut by_time = std::collections::BTreeMap::<(u64, u8), (QuotaOrigin, Vec<_>)>::new();
+        let mut by_time = std::collections::BTreeMap::new();
         for f in QuotaField::WINDOWS.into_iter().chain(QuotaField::RESETS) {
             if let Some(Stamped {
-                value: FieldValue::Window(w),
+                value,
                 at: Some(at),
             }) = picked.get(f)
             {
                 let origin = origin(f);
                 let group = u8::from(matches!(origin, QuotaOrigin::Row(_)));
-                by_time
-                    .entry((*at, group))
-                    .or_insert((origin, Vec::new()))
-                    .1
-                    .push((f.id(), w));
+                let (_, windows, clear) =
+                    by_time
+                        .entry((*at, group))
+                        .or_insert((origin, Vec::new(), [false; 2]));
+                match value {
+                    FieldValue::Window(w) => windows.push((f.id(), w)),
+                    FieldValue::Cleared5h => clear[usize::from(f == QuotaField::Reset5h)] = true,
+                    FieldValue::Credits(_) => unreachable!("window field"),
+                }
             }
         }
         let mut samples: Vec<_> = by_time
             .into_iter()
-            .map(|((at, _), (origin, windows))| (window_sample(&windows, at), origin))
+            .map(|((at, _), (origin, windows, clear))| (window_sample(&windows, at), origin, clear))
             .collect();
         if let Some(Stamped {
             value: FieldValue::Credits(credits),
@@ -577,6 +608,7 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
                     updated_at_ms: Some(*at as i64),
                 },
                 origin(QuotaField::Credits),
+                [false; 2],
             ));
         }
         let node_key = NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}"));
@@ -585,11 +617,12 @@ pub(crate) fn seed_scheduler_from_codex_slots_read(
         }
         let grant = vm2_schedcfg::codex::quota_grant(&vm);
         let mut accepted = false;
-        for (sample, origin) in &samples {
+        for (sample, origin, clear) in &samples {
             accepted |= push_quota_sample(
                 engine,
                 node_key.clone(),
                 sample,
+                *clear,
                 picked.future.clone(),
                 Some(*origin),
                 &grant,
@@ -624,15 +657,6 @@ fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
 }
 
-/// 1:1 port of `evaluateQuotaCooldownSample`, plus fresh spendable Codex credits early-clear.
-pub fn evaluate_quota_cooldown_sample(
-    sample: &QuotaSample,
-    penalty_since_ms: Option<i64>,
-) -> QuotaCooldownDecision {
-    let now_ms = sample.updated_at_ms.unwrap_or_else(CpRoutesState::now_ms);
-    evaluate_quota_cooldown_sample_at(sample, penalty_since_ms, now_ms)
-}
-
 /// Clock-injectable variant of [`evaluate_quota_cooldown_sample`] for TTL-aware credits checks.
 pub fn evaluate_quota_cooldown_sample_at(
     sample: &QuotaSample,
@@ -647,7 +671,19 @@ pub fn evaluate_quota_cooldown_sample_at(
     };
     let primary = num_val(snapshot.get("primary_used_percent"));
     let secondary = num_val(snapshot.get("secondary_used_percent"));
-    let (Some(primary), Some(secondary)) = (primary, secondary) else {
+    // WHAM can return just a weekly primary. A partial second window is not
+    // evidence of a single-window account; never infer a missing window from zero.
+    let weekly_only = primary.is_some_and(|p| p >= 0.0)
+        && num_val(snapshot.get("primary_window_minutes")) == Some(WINDOW_7D_MINUTES as f64)
+        && [
+            "secondary_used_percent",
+            "secondary_window_minutes",
+            "secondary_reset_at",
+            "secondary_reset_after_seconds",
+        ]
+        .iter()
+        .all(|key| snapshot.get(*key).is_none_or(Value::is_null));
+    if primary.is_none() || (secondary.is_none() && !weekly_only) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_missing".to_owned(),
@@ -673,7 +709,7 @@ pub fn evaluate_quota_cooldown_sample_at(
             reason: "credits_spendable".to_owned(),
         };
     }
-    if primary >= 100.0 || secondary >= 100.0 {
+    if primary.is_some_and(|p| p >= 100.0) || secondary.is_some_and(|p| p >= 100.0) {
         return QuotaCooldownDecision {
             clear: false,
             reason: "window_full".to_owned(),
@@ -730,9 +766,17 @@ struct Candidate {
     first_seen_ms: i64,
 }
 
+struct CreditCheck {
+    grant: CodexGrant,
+    result: watch::Receiver<bool>,
+    retry_at: Option<Instant>,
+}
+
 pub struct CodexCooldownRevalidator {
     config: Mutex<QuotaCooldownRevalidationConfig>,
     tracked: Mutex<HashMap<String, TrackedPenalty>>,
+    credits: Mutex<HashMap<String, CreditCheck>>,
+    credit_limit: Arc<tokio::sync::Semaphore>,
     last_run: Mutex<Option<Value>>,
     last_scheduled_at_ms: AtomicI64,
     inflight: tokio::sync::Mutex<()>,
@@ -746,6 +790,8 @@ impl CodexCooldownRevalidator {
         Self {
             config: Mutex::new(cfg),
             tracked: Mutex::new(HashMap::new()),
+            credits: Mutex::default(),
+            credit_limit: Arc::new(tokio::sync::Semaphore::new(3)),
             last_run: Mutex::new(None),
             last_scheduled_at_ms: AtomicI64::new(0),
             inflight: tokio::sync::Mutex::new(()),
@@ -764,6 +810,128 @@ impl CodexCooldownRevalidator {
 
     pub fn snapshot(&self) -> Option<Value> {
         self.last_run.lock().clone()
+    }
+
+    pub(crate) fn attach(cp: &Arc<CpRoutesState>) {
+        // Reimports have no cooldown to revalidate. Probe independently of the
+        // periodic job's enable switch and backoff, with one pending grant per slot.
+        let weak = Arc::downgrade(cp);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let limit = Arc::new(tokio::sync::Semaphore::new(3));
+        let refresh: Box<scheduler_core::engine::CodexReimportRefresh> = Box::new(
+            move |id, grant| {
+                if pending.lock().insert(id.clone(), grant).is_some() {
+                    return;
+                }
+                let pending = pending.clone();
+                let weak = weak.clone();
+                let limit = limit.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = limit.acquire().await else {
+                        return;
+                    };
+                    loop {
+                        let Some(grant) = pending.lock().get(&id).cloned() else {
+                            return;
+                        };
+                        let Some(cp) = weak.upgrade() else { return };
+                        if cp.handover.role() == crate::handover::GatewayRole::Leader {
+                            let result = tokio::time::timeout(
+                                Duration::from_secs(PROBE_TIMEOUT_SECS),
+                                query_quota_for_grant(&cp, &id, &grant),
+                            )
+                            .await;
+                            if !result.is_ok_and(|v| v["ok"] == true) {
+                                warn!(vm_id = %id, "Codex weekly quota probe after reimport failed");
+                            }
+                        }
+                        let mut slots = pending.lock();
+                        if slots.get(&id) == Some(&grant) {
+                            slots.remove(&id);
+                            break;
+                        }
+                    }
+                });
+            },
+        );
+        cp.engine.codex_reimport_refresh.get_or_init(|| refresh);
+        let weak = Arc::downgrade(cp);
+        let hook: Box<scheduler_core::engine::CodexCreditRecheck> = Box::new(move |id, grant| {
+            let cp = weak.upgrade()?;
+            if cp.handover.role() != crate::handover::GatewayRole::Leader
+                || !cp.engine.is_dataplane_owned(NodeType::CodexVm)
+            {
+                return None;
+            }
+            let key = format!("codex_vm:{id}");
+            if !cp.engine.codex_credit_check_pending(&key, &grant) {
+                return None;
+            }
+            let monitor = Arc::clone(&cp.cooldown_revalidator);
+            let vm_id = id.to_owned();
+            monitor.check_credits(id, grant.clone(), async move {
+                query_quota_for_grant(&cp, &vm_id, &grant).await
+            })
+        });
+        cp.engine.codex_credit_recheck.get_or_init(|| hook);
+    }
+
+    fn check_credits(
+        self: &Arc<Self>,
+        id: &str,
+        grant: CodexGrant,
+        query: impl Future<Output = Value> + Send + 'static,
+    ) -> Option<watch::Receiver<bool>> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return None;
+        }
+        let mut checks = self.credits.lock();
+        if let Some(check) = checks.get(id) {
+            match check.retry_at {
+                None if check.result.has_changed().is_ok() => {
+                    return (check.grant == grant).then(|| check.result.clone());
+                }
+                Some(at) if check.grant == grant && at > Instant::now() => return None,
+                _ => {}
+            }
+        }
+        // Bound fan-out even across disjoint pools. No task queues behind a slow read.
+        let permit = self.credit_limit.clone().try_acquire_owned().ok()?;
+        let (tx, rx) = watch::channel(false);
+        checks.insert(
+            id.to_owned(),
+            CreditCheck {
+                grant,
+                result: rx.clone(),
+                retry_at: None,
+            },
+        );
+        let id = id.to_owned();
+        let monitor = Arc::clone(self);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let recovered = tokio::time::timeout(Duration::from_secs(PROBE_TIMEOUT_SECS), query)
+                .await
+                .ok()
+                .and_then(|v| extract_quota_sample(&v).ok())
+                .as_ref()
+                .and_then(codex_credits_from_sample)
+                .is_some_and(|c| c.expires_at_ms().is_some());
+            // A successful query already pushed telemetry. Only a new admission pass can
+            // authorize the slot, including any 429 that arrived while the read was pending.
+            let mut checks = monitor.credits.lock();
+            if let Some(check) = checks.get_mut(&id) {
+                let delay = if recovered {
+                    60
+                } else {
+                    cfg.recheck_backoff_secs.max(60)
+                };
+                check.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+            }
+            let _ = tx.send(recovered);
+        });
+        Some(rx)
     }
 
     /// Invoked by the Leader `JobRunner` heartbeat tick; respects `config.interval_secs` dynamically.
@@ -785,6 +953,7 @@ impl CodexCooldownRevalidator {
     async fn list_active_codex_penalties(
         cp: &CpRoutesState,
         now_ms: i64,
+        stale: Option<&mut Vec<(CompactString, CodexGrant)>>,
     ) -> HashMap<String, ActivePenaltyView> {
         let db_rows = cp
             .vm2_store
@@ -810,7 +979,7 @@ impl CodexCooldownRevalidator {
             }
         }
 
-        let live = cp.engine.live_snapshot();
+        let live = cp.engine.live_snapshot_with_credit_checks(stale);
         let mut live_codex_ids = HashSet::new();
         let mut out: HashMap<String, ActivePenaltyView> = HashMap::new();
         for node in &live.nodes {
@@ -903,7 +1072,8 @@ impl CodexCooldownRevalidator {
             return summary;
         }
 
-        let active_map = Self::list_active_codex_penalties(cp, started_ms).await;
+        let mut stale = Vec::new();
+        let active_map = Self::list_active_codex_penalties(cp, started_ms, Some(&mut stale)).await;
         let penalties_count = active_map.len();
         let min_age_ms = (cfg.min_penalty_age_secs as i64).saturating_mul(1000);
         let min_remaining_ms = (cfg.min_remaining_secs as i64).saturating_mul(1000);
@@ -1019,7 +1189,7 @@ impl CodexCooldownRevalidator {
             });
         }
 
-        let candidates_count = candidates.len();
+        let candidates_count = candidates.len() + stale.len();
 
         // Guard 2d: serial (`concurrency = 1`), capped by `max_per_tick`, 60s probe timeout.
         for cand in candidates.into_iter().take(cfg.max_per_tick) {
@@ -1064,7 +1234,7 @@ impl CodexCooldownRevalidator {
                 // Guard 4: re-read active penalty before unrest; proceed ONLY if exact same
                 // `quota_exhausted` penalty with identical `until` is still active.
                 let now_check = CpRoutesState::now_ms();
-                let fresh_penalties = Self::list_active_codex_penalties(cp, now_check).await;
+                let fresh_penalties = Self::list_active_codex_penalties(cp, now_check, None).await;
                 let still_same = fresh_penalties.get(&cand.vm_id).is_some_and(|cur| {
                     cp.engine
                         .config_snapshot()
@@ -1157,6 +1327,35 @@ impl CodexCooldownRevalidator {
                 "action": action,
                 "reason": reason,
             }));
+        }
+
+        {
+            // A tick can run less often than the credit TTL. Rotate through the fleet
+            // instead of spending every tick on the same first few expired balances.
+            let mut checks = self.credits.lock();
+            stale.sort_by_key(|(id, _)| checks.get(id.as_str()).and_then(|c| c.retry_at));
+            let pending: HashSet<_> = stale.iter().map(|(id, _)| id.as_str()).collect();
+            let now = Instant::now();
+            checks.retain(|id, check| {
+                pending.contains(id.as_str()) || check.retry_at.is_none_or(|at| at > now)
+            });
+        }
+        if let Some(check) = cp.engine.codex_credit_recheck.get() {
+            for (id, grant) in stale {
+                if probed_count >= cfg.max_per_tick {
+                    break;
+                }
+                let Some(mut result) = check(&id, grant) else {
+                    continue;
+                };
+                probed_count += 1;
+                let recovered = result.changed().await.is_ok() && *result.borrow();
+                items.push(json!({
+                    "vm_id": id,
+                    "action": "recheck_credits",
+                    "recovered": recovered,
+                }));
+            }
         }
 
         if quota_penalties_count > 0 {
@@ -1546,6 +1745,84 @@ mod tests {
         (usage, credits)
     }
 
+    #[test]
+    fn reimport_probes_only_a_known_spent_week_and_accepts_a_fresh_grant_reading() {
+        let (engine, clock) = boot_codex_engine_from_records(&codex_vm_with_account("a"), None);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .codex_reimport_refresh
+            .get_or_init(|| Box::new(move |id, grant| tx.try_send((id, grant)).unwrap()));
+        let replace = |account: &str, member: u8| {
+            let mut snap = engine.config_snapshot().raw.clone();
+            let version = snap.config_version + 1;
+            snap.nodes[0].account_session_key = Some(account.into());
+            snap.codex_grant_versions.insert(NODE_KEY.into(), version);
+            snap.codex_member_hashes
+                .insert(NODE_KEY.into(), [member; 32]);
+            engine.sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: version,
+                config_snapshot: snap,
+            });
+            engine.config_snapshot().codex_grant(NODE_KEY).unwrap()
+        };
+        let reset = CLOCK_T0 + 60_000;
+        let owner = engine
+            .config_snapshot()
+            .codex_grant(NODE_KEY)
+            .unwrap()
+            .account_key;
+        let old = replace(&owner, 1);
+        assert!(rx.try_recv().is_err());
+        push_passive_reading(&engine, 82.0, 100.0, Some(reset), Some(reset));
+        clock.advance_ms(1_000);
+        let new = replace(&owner, 1);
+        assert_eq!(rx.try_recv().unwrap(), ("vm-test".into(), new.clone()));
+        assert_eq!(live_node(&engine).quota_util_5h_pct, 0.0);
+        assert!(
+            engine
+                .node_quota_samples(NODE_KEY, &owner)
+                .iter()
+                .all(Option::is_none)
+        );
+
+        let probe = |grant, at| {
+            let (usage, _) = refreshed_usage(at, 12.0, 21.0);
+            push_grant_quota_reading(
+                &engine,
+                "vm-test",
+                &usage,
+                None,
+                at as i64,
+                grant,
+                &Default::default(),
+            )
+        };
+        assert!(!probe(&old, engine.now_ms()));
+        push_passive_reading(&engine, 12.0, 100.0, None, None);
+        probe(&new, CLOCK_T0 + 500);
+        assert_eq!(live_node(&engine).quota_util_7d_pct, 100.0);
+        assert_eq!(live_node(&engine).quota_reset_7d_at_ms, Some(reset));
+        clock.advance_ms(1_000);
+        assert!(probe(&new, engine.now_ms()));
+        assert_eq!(live_node(&engine).quota_util_7d_pct, 21.0);
+        assert!(!live_node(&engine).restricted);
+
+        for (account, member, pct, until) in [
+            (owner.as_str(), 1, 99.0, Some(reset)),
+            (owner.as_str(), 1, 100.0, Some(CLOCK_T0)),
+            (owner.as_str(), 1, 100.0, None),
+            (owner.as_str(), 2, 100.0, Some(reset)),
+            ("openai:b", 2, 100.0, Some(reset)),
+            (NODE_KEY, 2, 100.0, Some(reset)),
+            (NODE_KEY, 2, 100.0, Some(reset)),
+        ] {
+            push_passive_reading(&engine, 100.0, pct, Some(reset), until);
+            replace(account, member);
+            assert_eq!(live_node(&engine).quota_util_7d_pct, 0.0);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     /// Codex owned by the Rust dataplane: a refreshed GPT quota reading must reach the
     /// scheduler node (the control-plane resync omits dynamic Codex quota), with both reset
     /// boundaries, and stay out of the passive sample cache.
@@ -1618,6 +1895,243 @@ mod tests {
         live_node(engine)
             .restrict_reasons
             .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+    }
+
+    fn weekly_reading(engine: &SchedulerEngine, spendable: bool) -> Value {
+        let now = engine.now_ms();
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({"primary_window": {
+                "used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 86400
+            }}),
+            now as i64,
+        );
+        let credits = json!({
+            "has_credits": spendable, "unlimited": false, "fetched_at": iso(now)
+        });
+        assert!(push_persisted_quota_reading(
+            engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+        json!({"ok": true, "usage": usage, "credits": credits})
+    }
+
+    fn credit_request(id: &str) -> scheduler_proto::AcquireRequest {
+        scheduler_proto::AcquireRequest {
+            request_id: id.into(),
+            origin_pool_id: "__virtual_codex__".into(),
+            api_key_scope: scheduler_proto::ApiKeyScope {
+                default_pool_id: Some("__virtual_codex__".into()),
+                ..Default::default()
+            },
+            model: "gpt-5.4".into(),
+            model_family: scheduler_proto::ModelFamily::Openai,
+            protocol: "openai_responses".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_weekly_credits_share_one_read_and_reselect() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let engine = Arc::new(engine);
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS);
+        assert!(!gate_reached(&engine));
+        clock.advance_ms(1);
+        let mut stale = Vec::new();
+        let live = engine.live_snapshot_with_credit_checks(Some(&mut stale));
+        assert_eq!(live.nodes[0].node_cooldown_until_ms, 0);
+        assert_eq!(stale.len(), 1);
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let calls = Arc::new(AtomicI64::new(0));
+        let count = calls.clone();
+        let weak = Arc::downgrade(&engine);
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, grant| {
+                let engine = weak.upgrade()?;
+                assert!(engine.codex_credit_check_pending(NODE_KEY, &grant));
+                let count = count.clone();
+                monitor.check_credits(id, grant, async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    weekly_reading(&engine, true)
+                })
+            })
+        });
+        assert!(!engine.explain(credit_request("dry")).await.unwrap().ok);
+        let (id, grant) = stale.pop().unwrap();
+        let mut scheduled = engine.codex_credit_recheck.get().unwrap()(&id, grant).unwrap();
+        let (a, b) = tokio::join!(
+            engine.acquire(credit_request("a")),
+            engine.acquire(credit_request("b"))
+        );
+        scheduled.changed().await.unwrap();
+        assert!(*scheduled.borrow());
+        assert_eq!(a.unwrap().selected_node.node_key, NODE_KEY);
+        assert_eq!(b.unwrap().selected_node.node_key, NODE_KEY);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(!gate_reached(&engine));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_credit_failure_backs_off_and_independent_cooldowns_stay_closed() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let failed =
+            || monitor.check_credits("vm-test", grant.clone(), async { json!({"ok":false}) });
+        let mut result = failed().unwrap();
+        result.changed().await.unwrap();
+        assert!(!*result.borrow());
+        assert!(failed().is_none());
+        assert!(gate_reached(&engine));
+        for reason in ["rate_limit_429", "quota_exhausted", "auth_error"] {
+            let until = engine.now_ms() + 60_000;
+            let penalty = scheduler_proto::NodePenaltyDto {
+                codex_grant: grant.clone(),
+                node_key: NODE_KEY.into(),
+                node_type: NodeType::CodexVm,
+                node_id: "vm-test".into(),
+                model_scope: "*".into(),
+                reason: reason.into(),
+                cooldown_until_ms: until,
+                ladder_step: 1,
+                permanent: false,
+                updated_at_ms: engine.now_ms(),
+            };
+            engine.hydrate_persisted_state(&[], &[penalty], &[]);
+            let mut stale = Vec::new();
+            let live = engine.live_snapshot_with_credit_checks(Some(&mut stale));
+            assert!(stale.is_empty());
+            assert_eq!(live.nodes[0].node_cooldown_until_ms, until);
+            clock.advance_ms(60_001);
+        }
+        tokio::time::advance(Duration::from_secs(1801)).await;
+        let empty = weekly_reading(&engine, false);
+        let mut result = monitor
+            .check_credits("vm-test", grant.clone(), async move { empty })
+            .unwrap();
+        result.changed().await.unwrap();
+        assert!(!*result.borrow());
+        assert!(failed().is_none());
+        let mut stale = Vec::new();
+        engine.live_snapshot_with_credit_checks(Some(&mut stale));
+        assert!(stale.is_empty() && gate_reached(&engine));
+    }
+
+    fn stale_credit_pool_with_peer() -> (SchedulerEngine, Arc<scheduler_core::ManualClock>) {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let mut boot = codex_bootstrap_request();
+        let mut peer = boot.config_snapshot.nodes[0].clone();
+        peer.node_id = "peer".into();
+        peer.node_key = "codex_vm:peer".into();
+        peer.account_session_key = Some(peer.node_key.clone());
+        let pool = &mut boot.config_snapshot.pools[0];
+        let mut member = pool.members[0].clone();
+        member.node_key = peer.node_key.clone();
+        member.node_id = peer.node_id.clone();
+        pool.members.push(member);
+        boot.config_snapshot.nodes.push(peer);
+        boot.config_snapshot.config_version = 2;
+        boot.config_version = Some(2);
+        engine.bootstrap(boot);
+        weekly_reading(&engine, true);
+        clock.advance_ms(scheduler_proto::CODEX_CREDITS_TTL_MS + 1);
+        (engine, clock)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_credit_check_never_delays_a_peer_and_obeys_the_request_deadline() {
+        let (engine, _) = stale_credit_pool_with_peer();
+        let monitor = Arc::new(CodexCooldownRevalidator::new(None));
+        let checks = monitor.clone();
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, grant| checks.check_credits(id, grant, std::future::pending()))
+        });
+        let start = Instant::now();
+        let lease = engine.acquire(credit_request("peer")).await.unwrap();
+        assert_eq!(lease.selected_node.node_id, "peer");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(monitor.credits.lock().contains_key("vm-test"));
+        let mut req = credit_request("alone");
+        req.exclude_nodes.push("codex_vm:peer".into());
+        req.max_wait_ms = Some(50);
+        assert!(engine.acquire(req).await.is_err());
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    async fn assert_credit_check_recovery(timeout: bool) {
+        use scheduler_proto::QueueKind;
+
+        let (engine, clock) = stale_credit_pool_with_peer();
+        let key = "codex_vm:peer";
+        let penalty = scheduler_proto::NodePenaltyDto {
+            codex_grant: engine.config_snapshot().codex_grant(key).unwrap(),
+            node_key: key.into(),
+            node_type: NodeType::CodexVm,
+            node_id: "peer".into(),
+            model_scope: "*".into(),
+            reason: "rate_limit_429".into(),
+            cooldown_until_ms: engine.now_ms() + 5_000,
+            ladder_step: 1,
+            permanent: false,
+            updated_at_ms: engine.now_ms(),
+        };
+        engine.hydrate_persisted_state(&[], std::slice::from_ref(&penalty), &[]);
+        let (tx, rx) = watch::channel(false);
+        let calls = Arc::new(AtomicI64::new(0));
+        let count = calls.clone();
+        engine.codex_credit_recheck.get_or_init(|| {
+            Box::new(move |id, _| {
+                assert_eq!(id, "vm-test");
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(rx.clone())
+            })
+        });
+        if !timeout {
+            let mut fast = credit_request("no-queue");
+            fast.no_queue = true;
+            fast.exclude_nodes.push(key.into());
+            let start = Instant::now();
+            assert!(engine.acquire(fast).await.is_err());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+            tx.send(false).unwrap();
+        }
+
+        let mut req = credit_request("recover");
+        req.max_wait_ms = Some(8_000);
+        let acquire = engine.acquire(req);
+        tokio::pin!(acquire);
+        if timeout {
+            let before = tokio::time::timeout(Duration::from_millis(2_900), &mut acquire).await;
+            assert!(before.is_err());
+            assert_eq!(engine.live_snapshot().global_queue_depth, 0);
+            clock.advance_ms(3_000);
+        }
+        let queued = tokio::time::timeout(Duration::from_millis(200), &mut acquire).await;
+        assert!(queued.is_err());
+        assert_eq!(engine.live_snapshot().global_queue_depth, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        clock.set(penalty.cooldown_until_ms + 1);
+        engine.process_due_cooldown_wakeups();
+        let lease = acquire.await.unwrap();
+        assert_eq!(lease.selected_node.node_key, key);
+        assert_eq!(lease.explain.queue_kind, Some(QueueKind::Recovery));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_credit_check_preserves_peer_recovery_and_no_queue() {
+        assert_credit_check_recovery(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_credit_check_preserves_peer_recovery() {
+        assert_credit_check_recovery(true).await;
     }
 
     /// vm.json knows the ChatGPT account but the runtime row does not (the data plane's
@@ -2181,14 +2695,9 @@ mod tests {
         let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
         let dir = vms_dir_with("promotion-reseed", &newer);
         let store = unreachable_scheduler_store();
-        let dataplane = crate::config::DataplanePlatforms {
-            codex: true,
-            ..crate::config::DataplanePlatforms::off()
-        };
 
         crate::control_plane::reseed_scheduler_quota_on_promotion(
             &engine,
-            dataplane,
             &crate::cp_wire::p6r::AccountQuotaBook::new(None),
             &store,
             dir.to_str().unwrap(),
@@ -2691,6 +3200,94 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weekly_only_plan_retires_exhausted_5h_until_a_newer_window_arrives() {
+        use crate::cp_routes::vm_codex::persist_probe_answer_for_test;
+
+        let (root, store) = temp_vm_store("weekly-only-plan");
+        write_vm(
+            &root,
+            &json!({"id":"vm-test", "platform":"openai", "status":"running", "codex":{}}),
+        );
+        let engine = boot_codex_engine();
+        let first = CLOCK_T0 - 120_000;
+        let plus = wham_payload(first, Some(100.0), Some(40.0), Some((false, false)));
+        let probe = |payload: &Value, at: u64, row: Option<&_>| {
+            let at = at as i64;
+            let (vm, row, usage) =
+                persist_probe_answer_for_test(&store, "vm-test", payload, at, CLOCK_T0 as i64, row);
+            let (extra, _) = crate::cp_routes::vm_codex::probe_reading(payload, 200, at);
+            let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+            push_grant_quota_reading(&engine, "vm-test", &usage, None, at, &grant, &extra);
+            (vm, row)
+        };
+        let (old_vm, old_row) = probe(&plus, first, None);
+        assert!(gate_reached(&engine));
+
+        let second = CLOCK_T0 - 60_000;
+        let weekly = json!({"plan_type":"prolite", "rate_limit":{
+            "allowed":true, "limit_reached":false,
+            "primary_window":{"used_percent":0, "limit_window_seconds":604800,
+                "reset_after_seconds":86400, "reset_at":second / 1000 + 86400},
+            "secondary_window":null
+        }});
+        let (_, row) = probe(&weekly, second, Some(&old_row));
+        let vm = read_vm(&root, "vm-test");
+        let assert_retired = |engine: &SchedulerEngine| {
+            let grant = engine.config_snapshot().codex_grant(NODE_KEY).unwrap();
+            let five = engine.codex_panel_samples(NODE_KEY, &grant)[0];
+            assert!(!gate_reached(engine));
+            assert_eq!(five.used, None);
+            assert_eq!(five.reset, None);
+        };
+        assert_retired(&engine);
+        assert!(vm["codex"]["extra"]["codex_5h_used_percent"].is_null());
+        assert!(vm["codex"]["usage"]["limits"]["reset_5h_at"].is_null());
+        assert_eq!(row.used_5h_pct, None);
+        assert_eq!(row.reset_5h_at, None);
+        assert_eq!(row.used_7d_pct, Some(0.0));
+        assert_eq!(row.credits, old_row.credits);
+
+        let saved = serde_json::to_value(&row).unwrap();
+        for (disk, runtime) in [
+            (vm.clone(), saved.clone()),
+            (old_vm.unwrap(), saved),
+            (vm, serde_json::to_value(&old_row).unwrap()),
+        ] {
+            let restarted = boot_codex_engine();
+            seed_scheduler_from_codex_slots(&restarted, [(disk, Some(runtime))], CLOCK_T0 as i64);
+            assert_retired(&restarted);
+            push_persisted_quota_reading(
+                &restarted,
+                "vm-test",
+                &refreshed_usage(first, 100.0, 40.0).0,
+                None,
+                first as i64,
+            );
+            assert_retired(&restarted);
+        }
+
+        let late_frame = passive_frame_into_row(
+            Some(row.clone()),
+            &codex_rate_limit_headers("100", "40"),
+            first,
+        );
+        assert_eq!(late_frame.used_5h_pct, None);
+        assert_eq!(late_frame.reset_5h_at, None);
+        let (_, restored) = probe(&plus, CLOCK_T0, Some(&row));
+        assert!(gate_reached(&engine));
+        let (_, late) = probe(&weekly, second, Some(&restored));
+        assert!(gate_reached(&engine));
+        assert_eq!(late.used_5h_pct, Some(100.0));
+        assert_eq!(late.reset_5h_at, old_row.reset_5h_at);
+        let after = read_vm(&root, "vm-test");
+        assert_eq!(
+            after["codex"]["extra"]["codex_5h_used_percent"].as_f64(),
+            Some(100.0)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// P1-2 (#4635 review), on the real topology: the control-plane tick reads a newer
     /// `credits=false` from vm.json first; the official `credits=true` sampled before it arrives
     /// late and must not reopen the 100% gate; the next tick sending the same false keeps it shut.
@@ -2817,6 +3414,73 @@ mod tests {
     }
 
     #[test]
+    fn weekly_only_refresh_reopens_the_gate_and_allows_cooldown_recovery() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let before = engine.now_ms();
+        push_passive_reading(&engine, 0.0, 100.0, None, Some(before + 41 * 3_600_000));
+        assert!(
+            live_node(&engine)
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+        );
+        clock.advance_ms(1_000);
+        let now = engine.now_ms() as i64;
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({"primary_window": {
+                "used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604800
+            }}),
+            now,
+        );
+        let sample = extract_quota_sample(&json!({"ok": true, "usage": usage})).unwrap();
+        assert!(push_persisted_quota_reading(
+            &engine, "vm-test", &usage, None, now
+        ));
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_7d_pct, 0.0);
+        assert_eq!(node.quota_reset_7d_at_ms, Some(now as u64 + 604_800_000));
+        assert!(!node.restricted);
+        let decision = evaluate_quota_cooldown_sample_at(&sample, Some(before as i64), now);
+        assert!(decision.clear, "{}", decision.reason);
+    }
+
+    #[test]
+    fn weekly_revalidation_keeps_incomplete_stale_and_limited_samples_closed() {
+        let now = 1_700_000_000_000;
+        let check = |patch: Value, status: &str, at| {
+            let mut snapshot = json!({"primary_window_minutes": 10080, "primary_used_percent": 0});
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let sample = QuotaSample {
+                snapshot: Some(snapshot),
+                quota: Some(json!({"status_7d": status})),
+                credits: None,
+                updated_at_ms: Some(at),
+            };
+            let decision = evaluate_quota_cooldown_sample_at(&sample, Some(now - 1), now);
+            assert!(!decision.clear);
+            decision.reason
+        };
+        for partial in [
+            json!({"primary_window_minutes": 300}),
+            json!({"primary_window_minutes": null}),
+            json!({"primary_used_percent": null}),
+            json!({"secondary_window_minutes": 300}),
+            json!({"secondary_reset_after_seconds": 600}),
+            json!({"secondary_used_percent": "unknown"}),
+        ] {
+            assert_eq!(check(partial, "ok", now), "window_missing");
+        }
+        assert_eq!(check(json!({}), "ok", now - 1), "sample_stale");
+        assert_eq!(check(json!({}), "limited", now), "window_limited");
+        assert_eq!(
+            check(json!({"primary_used_percent": 100}), "ok", now),
+            "window_full"
+        );
+    }
+
+    #[test]
     fn revalidated_sample_installs_fresh_reading_and_reopens_quota_gate() {
         let (engine, clock) = boot_codex_engine_with_clock();
         let reset_5h_at_ms = clock.current_ms() + 3_600_000;
@@ -2918,7 +3582,7 @@ mod tests {
             credits: None,
             updated_at_ms: Some(now as i64),
         };
-        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial)
+        let update = quota_telemetry_from_sample(NodeKey::from(NODE_KEY), &partial, [false; 2])
             .expect("partial sample still yields an update");
         assert_eq!(update.quota_util_5h_pct, Some(30.0));
         assert_eq!(update.quota_util_7d_pct, None);

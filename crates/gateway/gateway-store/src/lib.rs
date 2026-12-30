@@ -4,11 +4,13 @@ pub mod codex_grant;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod endpoint_proxy;
 pub mod error;
 pub mod log_sink;
 pub mod migrations;
 pub mod models;
 pub mod observability;
+pub mod resource_scope;
 pub mod risk_store;
 pub mod runtime_view;
 pub mod scheduler_persistence;
@@ -21,6 +23,7 @@ pub use cache::*;
 pub use config::*;
 pub use crypto::*;
 pub use db::*;
+pub use endpoint_proxy::*;
 pub use error::*;
 pub use log_sink::*;
 pub use migrations::*;
@@ -58,6 +61,13 @@ pub struct StoreHealthStats {
     pub log_queue_depth: usize,
     pub log_inflight: usize,
     pub billing_pending: usize,
+    /// Finished requests which are not charged yet. Counts only requests with a hold.
+    #[serde(default)]
+    pub billing_uncharged_requests: usize,
+    /// All bills in memory, also those which are charged and only wait for
+    /// their cache refresh.
+    #[serde(default)]
+    pub billing_staged_bills: usize,
 }
 
 /// Unified bundle wiring all concrete `gateway-store` implementations together
@@ -125,6 +135,7 @@ impl GatewayStore {
             Some(Arc::clone(&cache)),
             config.data_dir.clone(),
         );
+        observability.attach_routing(runtime_view.clone());
         let scheduler_store = Arc::new(SchedulerPersistenceStore::new(db.clone()));
         let vm2_risk = vm2_risk_repo::Vm2RiskStore::new(db.clone(), Arc::clone(&cache));
 
@@ -147,7 +158,7 @@ impl GatewayStore {
         })
     }
 
-    /// Return a lock-free/O(1) health & queue depth snapshot for ops observability.
+    /// Return a cheap in-memory health & queue depth snapshot for ops observability.
     pub fn health_stats(&self) -> StoreHealthStats {
         let (pg_pool_size, pg_pool_available) = self.db.pg_pool_status().unwrap_or((0, 0));
         let log_stats = self.logs.stats();
@@ -169,6 +180,8 @@ impl GatewayStore {
             log_queue_depth,
             log_inflight: log_stats.inflight,
             billing_pending: self.auth.pending_billing_count(),
+            billing_uncharged_requests: self.auth.uncharged_request_count(),
+            billing_staged_bills: self.auth.staged_bill_count(),
         }
     }
 

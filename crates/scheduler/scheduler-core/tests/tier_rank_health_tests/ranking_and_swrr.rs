@@ -1334,15 +1334,14 @@ pub(super) async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fres
     );
 }
 
-pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot()
- {
+pub(super) async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
     use scheduler_core::ManualClock;
 
     let clock = Arc::new(ManualClock::new(1_790_000_000_000));
     let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
 
     let pool = PoolConfig {
-        id: CompactString::const_new("p_held_seats"),
+        id: CompactString::const_new("p_idle"),
         intra_tier_strategy: IntraTierStrategy::Balanced,
         session_sticky_enabled: true,
         session_ttl_seconds: 3_600,
@@ -1358,7 +1357,7 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         ..Default::default()
     };
     eng.bootstrap(BootstrapRequest {
-        controller_epoch: CompactString::const_new("ep_held"),
+        controller_epoch: CompactString::const_new("ep_idle"),
         role: Role::Leader,
         config_version: Some(1),
         config_snapshot: ConfigSnapshot {
@@ -1380,17 +1379,12 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         ..Default::default()
     });
 
-    // 1. 3 serial committed sessions fill a1, a2, a3 (1/1 seat each) at distinct timestamps.
+    // 1. Three serial sessions finish on a1, a2 and a3.
     let mut assigned = Vec::new();
     for (idx, sid) in ["s1", "s2", "s3"].iter().enumerate() {
         clock.advance_ms(1_000);
         let acq = eng
-            .acquire(req(
-                &format!("r_{idx}"),
-                "p_held_seats",
-                "claude-sonnet-4-6",
-                sid,
-            ))
+            .acquire(req(&format!("r_{idx}"), "p_idle", "claude-sonnet-4-6", sid))
             .await
             .unwrap();
         assigned.push((sid.to_string(), acq.selected_node.node_key.clone()));
@@ -1399,32 +1393,18 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
         });
         release_ok(&eng, &acq.lease_id);
     }
-    let unique_nodes: std::collections::HashSet<_> =
-        assigned.iter().map(|(_, nk)| nk.clone()).collect();
-    assert_eq!(
-        unique_nodes.len(),
-        3,
-        "each session must take a distinct free seat"
-    );
-    assert!(!unique_nodes.contains("claude_vm:t7"));
-
-    // live_snapshot MUST report all 3 held seats (active_sessions=1, inflight=0, held_until_ms=Some).
-    let snap = eng.live_snapshot();
-    for (_, nk) in &assigned {
-        let node_live = snap.nodes.iter().find(|n| n.node_key == *nk).unwrap();
-        assert_eq!(
-            node_live.active_sessions, 1,
-            "held seat must count as occupied"
-        );
-        assert_eq!(node_live.sessions.len(), 1);
-        assert_eq!(node_live.sessions[0].inflight, 0);
-        assert!(node_live.sessions[0].held_until_ms.is_some());
+    let homes: std::collections::HashSet<_> = assigned.iter().map(|(_, nk)| nk.clone()).collect();
+    assert_eq!(homes.len(), 3);
+    assert!(!homes.contains("claude_vm:t7"));
+    for node in &eng.live_snapshot().nodes {
+        assert_eq!(node.active_sessions, 0, "an idle session takes no seat");
+        assert!(node.sessions.is_empty());
     }
 
-    // 2. Refresh s1 so s2 becomes the oldest idle held seat (LRU).
+    // 2. s1 returns to its home.
     clock.advance_ms(1_000);
     let s1_turn2 = eng
-        .acquire(req("r_s1_t2", "p_held_seats", "claude-sonnet-4-6", "s1"))
+        .acquire(req("r_s1_t2", "p_idle", "claude-sonnet-4-6", "s1"))
         .await
         .unwrap();
     assert_eq!(s1_turn2.selected_node.node_key, assigned[0].1);
@@ -1434,64 +1414,47 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
     });
     release_ok(&eng, &s1_turn2.lease_id);
 
-    // 3. 4th fresh session arrives while all Tier-10 seats are idle-held:
-    //    MUST evict s2's seat (oldest idle held seat in Tier 10), NEVER spilling to Tier 7!
-    clock.advance_ms(1_000);
-    let s4 = eng
-        .acquire(req("r_s4", "p_held_seats", "claude-sonnet-4-6", "s4"))
-        .await
-        .unwrap();
-    assert_eq!(
-        s4.selected_node.node_key, assigned[1].1,
-        "4th session must evict global LRU idle held seat (s2's node) inside Tier 10"
+    // 3. New sessions use the free seats of tier 10, never tier 7.
+    let mut held = Vec::new();
+    for sid in ["s4", "s5"] {
+        clock.advance_ms(1_000);
+        let lease = eng
+            .acquire(req(&format!("r_{sid}"), "p_idle", "claude-sonnet-4-6", sid))
+            .await
+            .unwrap();
+        assert!(homes.contains(&lease.selected_node.node_key));
+        held.push(lease);
+    }
+    assert_ne!(
+        held[0].selected_node.node_key,
+        held[1].selected_node.node_key
     );
-    eng.commit(CommitRequest {
-        lease_id: s4.lease_id.clone(),
-    });
-    // Keep s4 IN-FLIGHT! Now s4's seat is actively in-flight and MUST NOT be evicted.
 
-    // 4. 5th fresh session arrives while s4 is in-flight: must evict s3's idle held seat (oldest remaining).
+    // 4. An old session whose home is busy borrows another account and keeps its pin.
+    let (sid, home) = assigned
+        .iter()
+        .find(|(_, nk)| *nk == held[0].selected_node.node_key)
+        .unwrap();
     clock.advance_ms(1_000);
-    let s5 = eng
-        .acquire(req("r_s5", "p_held_seats", "claude-sonnet-4-6", "s5"))
+    let spill = eng
+        .acquire(req("r_spill", "p_idle", "claude-sonnet-4-6", sid))
         .await
         .unwrap();
-    assert_eq!(
-        s5.selected_node.node_key, assigned[2].1,
-        "active in-flight seat must never be evicted; must evict next oldest idle seat (s3's node)"
-    );
+    assert_ne!(spill.selected_node.node_key, *home);
+    assert!(spill.keep_session_pin);
     eng.commit(CommitRequest {
-        lease_id: s5.lease_id.clone(),
+        lease_id: spill.lease_id.clone(),
     });
-    release_ok(&eng, &s5.lease_id);
-
-    // 5. While s4 still occupies s2's original home node in-flight, s2 returns:
-    //    transient busy spill MUST borrow a stand-in WITHOUT overwriting s2's home pin (`keep_session_pin=true`).
+    release_ok(&eng, &spill.lease_id);
+    release_ok(&eng, &held[0].lease_id);
     clock.advance_ms(1_000);
-    let s2_busy_spill = eng
-        .acquire(req("r_s2_spill", "p_held_seats", "claude-sonnet-4-6", "s2"))
+    let back = eng
+        .acquire(req("r_home", "p_idle", "claude-sonnet-4-6", sid))
         .await
         .unwrap();
-    assert_ne!(s2_busy_spill.selected_node.node_key, assigned[1].1);
-    assert!(
-        s2_busy_spill.keep_session_pin,
-        "transient busy spill must keep home pin as temporary stand-in"
-    );
-    eng.commit(CommitRequest {
-        lease_id: s2_busy_spill.lease_id.clone(),
-    });
-    release_ok(&eng, &s2_busy_spill.lease_id);
-
-    // Once s4 finishes, s2's next turn returns to its home node (evicting s4's idle hold)!
-    release_ok(&eng, &s4.lease_id);
-    clock.advance_ms(1_000);
-    let s2_home = eng
-        .acquire(req("r_s2_home", "p_held_seats", "claude-sonnet-4-6", "s2"))
-        .await
-        .unwrap();
-    assert_eq!(s2_home.selected_node.node_key, assigned[1].1);
-    assert_eq!(s2_home.explain.affinity.why, Some(AffinityWhy::SessionHit));
-    release_ok(&eng, &s2_home.lease_id);
+    assert_eq!(back.selected_node.node_key, *home);
+    assert_eq!(back.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &back.lease_id);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2039,7 +2002,7 @@ pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
 /// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses
 /// (`max_subagents_per_session = 0` is only checked when reserving), plus one Tier-5 node that
 /// takes the subagent request.
-fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
+async fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
     let mut nodes = Vec::new();
     let mut members = Vec::new();
     for i in 0..deny {
@@ -2058,7 +2021,11 @@ fn probe_budget_engine(deny: usize) -> Arc<SchedulerEngine> {
         members,
         ..Default::default()
     };
-    boot_pool(EngineOptions::default(), pool, nodes, vec![])
+    let eng = boot_pool(EngineOptions::default(), pool, nodes, vec![]);
+    eng.acquire(req("root-x", "p_budget", "claude-sonnet-4-6", "parent-x"))
+        .await
+        .unwrap();
+    eng
 }
 
 fn subagent_req(rid: &str) -> AcquireRequest {
@@ -2078,14 +2045,14 @@ pub(super) async fn selection_probe_budget_caps_at_64() {
 
     // 63 refusing nodes + the Tier-5 node = 64 distinct probes: still inside the budget, even
     // though the LRU-evict pass re-probes all 63 (re-probes do not consume budget).
-    let eng = probe_budget_engine(63);
+    let eng = probe_budget_engine(63).await;
     let ok = eng.acquire(subagent_req("b63")).await.unwrap();
     assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
     release_ok(&eng, &ok.lease_id);
 
     // 64 refusing nodes spend the whole budget: the 65th candidate is "no candidate this
     // round", so the request exhausts instead of probing further.
-    let eng = probe_budget_engine(64);
+    let eng = probe_budget_engine(64).await;
     match eng.acquire(subagent_req("b64")).await {
         Err(ScheduleError::PoolExhausted { .. }) => {}
         other => panic!("expected PoolExhausted after 64 probes, got {other:?}"),
@@ -2101,7 +2068,7 @@ pub(super) async fn selection_probe_budget_caps_at_64() {
 /// R9: `probe_budget_used` counts the distinct nodes probed by the decision (R8), on success and
 /// on exhaustion alike, and in the read-only dry-run.
 pub(super) async fn explain_reports_probe_budget_used() {
-    let eng = probe_budget_engine(63);
+    let eng = probe_budget_engine(63).await;
     let ok = eng.acquire(subagent_req("u63")).await.unwrap();
     assert_eq!(ok.selected_node.node_key, "claude_vm:ok");
     assert_eq!(ok.explain.probe_budget_used, 64);
@@ -2109,7 +2076,7 @@ pub(super) async fn explain_reports_probe_budget_used() {
     let dry = eng.explain(subagent_req("u63-dry")).await.unwrap();
     assert_eq!(dry.explain.probe_budget_used, 64);
 
-    let eng = probe_budget_engine(64);
+    let eng = probe_budget_engine(64).await;
     match eng.acquire(subagent_req("u64")).await {
         Err(ScheduleError::PoolExhausted { explain, .. }) => {
             assert_eq!(explain.probe_budget_used, 64)
@@ -2121,4 +2088,142 @@ pub(super) async fn explain_reports_probe_budget_used() {
     let ok = eng.acquire(direct).await.unwrap();
     assert_eq!(ok.explain.probe_budget_used, 1);
     release_ok(&eng, &ok.lease_id);
+}
+
+/// Regression: hot-adding a fresh Claude account into a Balanced pool where existing accounts
+/// already hold idle sticky seats and negative sticky-compensated SWRR credits must not funnel
+/// consecutive fresh sessions onto the newcomer.
+pub(super) async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats()
+ {
+    let clock = Arc::new(scheduler_core::clock::ManualClock::new(10_000_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock);
+    let make_pool = |ids: &[&str]| PoolConfig {
+        id: CompactString::const_new("p_hot_add"),
+        intra_tier_strategy: IntraTierStrategy::Balanced,
+        session_sticky_enabled: true,
+        queue_wait_ms: 0,
+        members: ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                member(
+                    &format!("claude_vm:{id}"),
+                    id,
+                    MemberRole::Active,
+                    (i + 1) as i32,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![make_pool(&["a1", "a2"])],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 5, 10, 4, 8),
+                node_cfg("claude_vm:a2", "a2", 5, 10, 4, 8),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    // Establish sticky sessions on both existing accounts and run several sticky turns so both
+    // accumulate idle occupied_seats (> 0) and negative SWRR credits via sticky compensation.
+    let s1 = eng
+        .acquire(req("init-1", "p_hot_add", "claude-sonnet-4", "sess-old-1"))
+        .await
+        .unwrap();
+    release_ok(&eng, &s1.lease_id);
+    let s2 = eng
+        .acquire(req("init-2", "p_hot_add", "claude-sonnet-4", "sess-old-2"))
+        .await
+        .unwrap();
+    release_ok(&eng, &s2.lease_id);
+    assert_ne!(s1.selected_node.node_key, s2.selected_node.node_key);
+
+    for turn in 0..6 {
+        let r1 = eng
+            .acquire(req(
+                &format!("stick-1-{turn}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                "sess-old-1",
+            ))
+            .await
+            .unwrap();
+        release_ok(&eng, &r1.lease_id);
+        let r2 = eng
+            .acquire(req(
+                &format!("stick-2-{turn}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                "sess-old-2",
+            ))
+            .await
+            .unwrap();
+        release_ok(&eng, &r2.lease_id);
+    }
+
+    // Hot-add fresh account `a3` (0 occupied_seats, no SWRR history).
+    let sync = eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![make_pool(&["a1", "a2", "a3"])],
+            nodes: vec![
+                node_cfg("claude_vm:a1", "a1", 5, 10, 4, 8),
+                node_cfg("claude_vm:a2", "a2", 5, 10, 4, 8),
+                node_cfg("claude_vm:a3", "a3", 5, 10, 4, 8),
+            ],
+            ..Default::default()
+        },
+    });
+    assert!(sync.applied);
+
+    // Dispatch 9 brand-new sessions sequentially (in_flight == 0 between requests).
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut picks = Vec::new();
+    for i in 0..9 {
+        let r = eng
+            .acquire(req(
+                &format!("fresh-{i}"),
+                "p_hot_add",
+                "claude-sonnet-4",
+                &format!("sess-fresh-{i}"),
+            ))
+            .await
+            .unwrap();
+        let nk = r.selected_node.node_key.to_string();
+        picks.push(nk.clone());
+        *counts.entry(nk).or_insert(0) += 1;
+        release_ok(&eng, &r.lease_id);
+    }
+
+    // Newcomer `a3` must NOT monopolize the opening burst, and all 3 equal-weight peers must
+    // receive an even 3/3/3 share of fresh sessions.
+    assert!(
+        !(picks[0] == "claude_vm:a3" && picks[1] == "claude_vm:a3"),
+        "fresh account should not receive back-to-back opening picks: {picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a1").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a2").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
+    assert_eq!(
+        counts.get("claude_vm:a3").copied().unwrap_or(0),
+        3,
+        "picks={picks:?}"
+    );
 }

@@ -1,7 +1,7 @@
 import type { StatsRange, StatsResolution } from '@/types/panel-statistics'
 
 /** 与 hub bento 图表同一套 10 色，序号 = 序列在 `series` 中的位置（与筛选无关，颜色稳定）。 */
-export const SERIES_PALETTE = [
+const SERIES_PALETTE = [
   'var(--chart-1)',
   'var(--chart-2)',
   'var(--chart-3)',
@@ -25,15 +25,6 @@ export const STATS_RANGES: { id: StatsRange; label: string }[] = [
   { id: '30days', label: '近 30 天（含今天）' },
   { id: 'thisMonth', label: '本月' },
 ]
-
-/** 浏览器 IANA 时区；取不到时退回 UTC，与后端默认一致。 */
-export function browserTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-  } catch {
-    return 'UTC'
-  }
-}
 
 const formatters = new Map<string, Intl.DateTimeFormat>()
 
@@ -119,7 +110,7 @@ export function percentChange(
   return Math.round(((current - previous) / previous) * 100)
 }
 
-export type SessionDisplay = {
+type SessionDisplay = {
   label: 'FAIL' | 'LIVE' | 'IDLE'
   tooltip: string
   color: string
@@ -190,6 +181,16 @@ export function cacheHitClass(pct: number) {
   if (pct >= 85) return 'text-green-600 dark:text-green-400'
   if (pct >= 60) return 'text-yellow-600 dark:text-yellow-400'
   return 'text-orange-600 dark:text-orange-400'
+}
+
+/** `detailSince` 的提示文案；窗口完整时返回 null。 */
+export function detailSinceNote(
+  detailSince: string | null | undefined,
+  timeZone: string
+): string | null {
+  if (!detailSince || Number.isNaN(Date.parse(detailSince))) return null
+  const p = zonedParts(detailSince, timeZone)
+  return `逐条日志已清理到 ${p.month}/${p.day} ${p.time}，此前的请求未计入`
 }
 
 export function formatTtft(ms: number | null) {

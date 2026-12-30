@@ -10,7 +10,7 @@
 
 use crate::acl::{PanelIdentity, PanelRole, normalize_panel_role};
 use crate::config::PanelAdmin;
-use crate::jscompat_local::{iso_from_ms, js_string, random_uuid, truthy};
+use crate::jscompat_local::{iso_from_ms, random_uuid};
 use crate::password::{hash_password, verify_password};
 use crate::security::{extract_api_key, extract_panel_token, timing_safe_equal_str};
 use crate::services::ManagedKeyOutcome;
@@ -36,6 +36,7 @@ pub enum AuthKind {
 /// Request extension carrying the authenticated caller.
 #[derive(Clone, Debug)]
 pub struct AuthContext {
+    pub scope: Option<std::sync::Arc<crate::ext::RequestScope>>,
     pub kind: AuthKind,
     /// `req.panelUser`.
     pub user: Option<String>,
@@ -54,6 +55,7 @@ pub struct AuthContext {
 impl AuthContext {
     pub fn master() -> Self {
         Self {
+            scope: None,
             kind: AuthKind::Master,
             user: Some("master".to_owned()),
             role: Some("admin".to_owned()),
@@ -94,12 +96,12 @@ impl AuthContext {
         }
         PanelIdentity {
             user: self.user.clone(),
-            role: normalize_panel_role(Some(
-                self.role
-                    .as_deref()
-                    .filter(|r| !r.is_empty())
-                    .unwrap_or("user"),
-            )),
+            role: self
+                .scope
+                .as_ref()
+                .and_then(|s| s.role)
+                .map(PanelRole::Extension)
+                .unwrap_or_else(|| normalize_panel_role(self.role.as_deref())),
             source: "session",
         }
     }
@@ -154,20 +156,6 @@ pub struct Subject {
     pub is_env_admin: bool,
 }
 
-/// `session.user_id ?? session.buyer?.id`, kept only when `String(boundId) !== ''`.
-pub fn bound_id_of(user_id: Option<&Value>, buyer: Option<&Value>) -> Option<String> {
-    let bound = match user_id {
-        Some(v) if !v.is_null() => Some(v),
-        _ => match buyer {
-            Some(Value::Object(b)) => b.get("id"),
-            _ => None,
-        },
-    };
-    let bound = bound.filter(|v| !v.is_null())?;
-    let s = js_string(Some(bound));
-    (!s.is_empty()).then_some(s)
-}
-
 /// `resolveActivePanelSessionSubject(session, rec, configuredAdmin)`.
 pub fn resolve_active_subject(
     session_user: &str,
@@ -189,11 +177,7 @@ pub fn resolve_active_subject(
                 return None;
             }
         }
-        let role = if !rec.role.is_empty() {
-            rec.role.clone()
-        } else {
-            session_role.unwrap_or("user").to_owned()
-        };
+        let role = rec.role.clone();
         return Some(Subject {
             user: session_user.to_owned(),
             role,
@@ -443,7 +427,16 @@ pub async fn authenticate(
             } else {
                 None
             };
+            let scope = match state.resolve_role(&subject.role) {
+                PanelRole::Unknown => return AuthOutcome::Rejected(invalid_credentials()),
+                PanelRole::Extension(role) => Some(std::sync::Arc::new(crate::ext::RequestScope {
+                    role: Some(role),
+                    ..Default::default()
+                })),
+                _ => None,
+            };
             return AuthOutcome::Authenticated(AuthContext {
+                scope,
                 kind: AuthKind::Session,
                 user: Some(subject.user),
                 role: Some(subject.role),
@@ -493,6 +486,7 @@ pub async fn authenticate(
             AuthOutcome::Rejected(res)
         }
         ManagedKeyOutcome::Valid => AuthOutcome::Authenticated(AuthContext {
+            scope: None,
             kind: AuthKind::Managed,
             user: None,
             role: None,
@@ -558,11 +552,7 @@ pub async fn verify_panel_login(
             {
                 if touched.enabled {
                     return Ok(Some(LoginIdentity {
-                        role: if touched.role.is_empty() {
-                            "user".to_owned()
-                        } else {
-                            touched.role.clone()
-                        },
+                        role: touched.role.clone(),
                         username: touched.username,
                         id: Some(touched.id),
                         from_env: false,
@@ -571,9 +561,7 @@ pub async fn verify_panel_login(
             }
         }
         // An existing DB user (even disabled) never falls through to the env password.
-        if !rec.role.is_empty() {
-            return Ok(None);
-        }
+        return Ok(None);
     }
     let admin = &state.config.admin;
     if admin.password.is_empty() {
@@ -738,11 +726,6 @@ pub fn reject(res: Response) -> Response {
     res.into_response()
 }
 
-/// JS truthiness helper re-exported for handlers reading claims.
-pub fn claim_truthy(v: Option<&Value>) -> bool {
-    truthy(v)
-}
-
 #[cfg(test)]
 mod p0_auth_tests {
     use super::*;
@@ -758,13 +741,7 @@ mod p0_auth_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    }
+    use gateway_store::test_pg_url;
 
     fn url_with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };

@@ -11,9 +11,13 @@ import type { SchedulerPool } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   listSchedulerPools,
   POOLS_BACKEND_NOT_READY,
+  replacePoolMembers,
   updateSchedulerPool,
 } from './api'
 import { PoolDetailPage } from './detail-page'
@@ -434,6 +438,61 @@ describe('listSchedulerPools', () => {
     expect(updated.unbound_idle_first_window_seconds).toBe(180)
   })
 
+  it('asks before moving old accounts into zero inject and resends only once confirmed', async () => {
+    const confirm = vi.fn<(message?: string) => boolean>()
+    vi.stubGlobal('window', { confirm })
+    const sent: Array<Record<string, unknown>> = []
+    next = (_path?: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body))
+      sent.push(body)
+      if (body.confirm_legacy_persona_switch !== true)
+        throw new ApiError('blocked', 409, 'legacy_persona_switch_blocked')
+      return { pool: { id: 'p-zero', provider_scope: 'anthropic' } }
+    }
+    try {
+      confirm.mockReturnValueOnce(false)
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('已取消')
+      expect(sent).toEqual([{ members: [] }])
+
+      sent.length = 0
+      confirm.mockReturnValue(true)
+      const patch = { system_prompt_mode: 'zero_inject' }
+      await replacePoolMembers('p-zero', [])
+      await updateSchedulerPool('p-zero', patch)
+      expect(sent).toEqual([
+        { members: [] },
+        { members: [], confirm_legacy_persona_switch: true },
+        patch,
+        { ...patch, confirm_legacy_persona_switch: true },
+      ])
+
+      confirm.mockClear()
+      next = () => {
+        throw new ApiError('conflict', 409, 'pool_member_conflict')
+      }
+      await expect(replacePoolMembers('p-zero', [])).rejects.toThrow('conflict')
+      expect(confirm).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('preserves foreign-session overrides and restores inheritance with null', async () => {
+    for (const mode of ['off', 'observe', 'enforce', null]) {
+      next = (_path?: string, init?: RequestInit) => {
+        const patch = JSON.parse(String(init?.body))
+        expect(patch).toEqual({ reject_foreign_session: mode })
+        return {
+          pool: { id: 'p-claude', provider_scope: 'anthropic', ...patch },
+        }
+      }
+      const saved = await updateSchedulerPool('p-claude', {
+        reject_foreign_session: mode,
+      })
+      expect(saved.reject_foreign_session).toBe(mode)
+    }
+  })
+
   it('renders 跟随全局 on PoolsListPage for inherit pools while keeping explicit labels', () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: 0 } },
@@ -674,6 +733,122 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
     expect(html).toContain('7D 7%')
     expect(html).not.toContain('5H 0.42%')
     expect(html).not.toContain('不可用（已隔离，不接流量）')
+  })
+
+  it.each([
+    { weekly: 1, utilization: 0.35 },
+    { weekly: null, utilization: 0.01 },
+  ])(
+    'renders 1% weekly usage when the pool reports $weekly and VM utilization is $utilization',
+    ({ weekly, utilization }) => {
+      const qc = new QueryClient()
+      qc.setQueryData(vmsListQueryOptions().queryKey, {
+        pool_queue: undefined,
+        main_pools: undefined,
+        viewer_usage: null,
+        items: [
+          {
+            id: 'vm-1',
+            platform: 'openai',
+            utilization_5h: 1,
+            utilization_7d: utilization,
+          },
+        ],
+      })
+      const pool = {
+        id: 'pool-codex',
+        members: [
+          {
+            node_type: 'codex_vm',
+            node_id: 'vm-1',
+            enabled: true,
+            quota_util_7d_pct: weekly,
+          },
+        ],
+      } as unknown as SchedulerPool
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolMembersTab, { pool, allPools: [pool] })
+        )
+      )
+      expect(html).toContain('5H 100%')
+      expect(html).toContain('7D 1%')
+    }
+  )
+
+  it('shows Google members with the machine-page account status while other members keep scheduler reasons', () => {
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Number.POSITIVE_INFINITY },
+      },
+    })
+    // 与后端 envview 一致：unschedulable_reason 取 account_health 的原因或运行故障。
+    const env = (
+      id: string,
+      reason: string,
+      health: Record<string, unknown>
+    ) => ({
+      id,
+      name: id,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models: ['gemini-2.5-pro'],
+      models_discovered: true,
+      availability_state: 'unavailable',
+      schedule_state: 'unschedulable',
+      unschedulable_reason: reason,
+      account_health: health,
+    })
+    qc.setQueryData(geminiInventoryOptions().queryKey, {
+      environments: [
+        env('g-quota', 'QUOTA_EXHAUSTED', {
+          status: 'restricted',
+          reason: 'QUOTA_EXHAUSTED',
+        }),
+        env('g-proxy', 'gemini_proxy_unavailable', {
+          status: 'initializing',
+          runtime_fault: 'gemini_proxy_unavailable',
+        }),
+      ],
+    } as unknown as GeminiInventory)
+    const member = (node_type: string, node_id: string) => ({
+      node_type,
+      node_id,
+      node_key: `${node_type}:${node_id}`,
+      member_role: 'active',
+      enabled: true,
+      healthy: false,
+      availability_state: 'unavailable',
+      unavailable_reasons: ['offline'],
+      unschedulable_reason: 'offline',
+    })
+    const pool = {
+      id: 'pool-mixed',
+      slug: 'mixed',
+      name: 'Mixed',
+      enabled: true,
+      members: [
+        member('gemini_env', 'g-quota'),
+        member('gemini_env', 'g-proxy'),
+        member('claude_vm', 'vm-off'),
+      ],
+    } as unknown as SchedulerPool
+
+    const html = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolMembersTab, { pool, allPools: [pool] })
+      )
+    )
+
+    expect(html).toContain('受限 · 模型额度已用完')
+    expect(html).toContain('运行故障 · 绑定代理不可用')
+    // 只有 Claude 成员还显示调度器的粗粒度原因。
+    expect(html.match(/不可用 · offline/g)).toHaveLength(1)
+    expect(html.match(/已离线/g)).toHaveLength(1)
   })
 
   it('preserves unsaved member edits across same-pool live refetches while resetting on pool switch', () => {
@@ -1475,7 +1650,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       expect(inheritIdx).toBeGreaterThan(-1)
       expect(inheritIdx).toBeLessThan(balancedIdx)
       expect(firstOpenHtml).toContain('id="pool-form-idle-first-window"')
-      expect(firstOpenHtml).toContain('Claude / Google / 混合池默认 300')
+      expect(firstOpenHtml).toContain('留空跟随全局（默认 300 秒）')
 
       // 2. 改名称和队列深度 -> 同池 ID 轮询返回新对象仅改 description -> 不得冲掉编辑及 dirty 状态
       const nameInput = detailMock.inputs.find(

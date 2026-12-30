@@ -48,6 +48,7 @@ pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<
 
 /// Late-bound dependencies attached once the control plane finishes assembly.
 pub struct HotDeps {
+    pub failover: std::sync::Weak<gateway_upstream::FailoverRunner>,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub p6r: Arc<P6Runtime>,
@@ -66,6 +67,17 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
+    pub client_releases: OnceLock<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
+    last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
+}
+
+/// `reset_priority` of each vendor; only an explicit `false` turns it off.
+fn reset_priority_flags(routing: &Value) -> [bool; 3] {
+    use vm2_core::routing::vendors;
+    vendors::NAMES.map(|name| {
+        vendors::scheduler(routing, name).and_then(|s| s.get("reset_priority"))
+            != Some(&Value::Bool(false))
+    })
 }
 
 impl ProcessRoutingHooks {
@@ -85,6 +97,8 @@ impl ProcessRoutingHooks {
             deps: OnceLock::new(),
             monitors: OnceLock::new(),
             usage_plane: OnceLock::new(),
+            client_releases: OnceLock::new(),
+            last_reset_priority: parking_lot::Mutex::new(None),
         }
     }
 
@@ -92,7 +106,11 @@ impl ProcessRoutingHooks {
     /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
     pub fn publish(&self, doc: &Value) {
         if let Some(d) = self.deps.get() {
-            *d.host.kernel_routing.cur.write() = doc.clone();
+            if let Some(runner) = d.failover.upgrade() {
+                runner.configure_tool_history(doc);
+            }
+            *d.host.kernel_routing.cur.write() =
+                vm2_core::routing::vendors::project(doc, "anthropic");
         }
         self.gateway_store.runtime_view.refresh_files_now();
     }
@@ -100,6 +118,159 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({"status":"failed"});
+        };
+        d.host
+            .codex_supervisor
+            .reload_shared_warm_settings(routing)
+            .await
+    }
+
+    fn routing_version(&self) -> Option<u64> {
+        Some(self.gateway_store.runtime_view.routing().version)
+    }
+
+    async fn loaded_routing(&self, wait: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
+        let runtime = &self.gateway_store.runtime_view;
+        let version = runtime.routing().version;
+        if wait {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runtime
+                .scheduler_routing()
+                .is_none_or(|s| s.version < version)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        runtime.scheduler_routing()
+    }
+    async fn capacity_slots(&self, routing: &Value, vendor: &str, apply: bool) -> Value {
+        use vm2_core::routing::capacity::{Capacity, table};
+        use vm2_slot::vm_file::{Patch, scan_vm_records};
+        let Some(d) = self.deps.get() else {
+            return json!({"updated":0,"skipped":0,"failed":1});
+        };
+        let (records, unreadable) = if vendor == "google" {
+            Default::default()
+        } else {
+            scan_vm_records(&d.slots.vm_store.vms_dir())
+        };
+        let kernel = vm2_hostports::execution::HostInstallOps {
+            deps: d.host.exec_deps.clone(),
+            bind: false,
+        };
+        let (mut updated, mut skipped, mut failed) = (0usize, 0usize, unreadable.len());
+        for (id, raw) in records {
+            let is_target = |vm: &JsValue| vm2_slot::kind::is_codex_vm(vm) == (vendor == "openai");
+            if !is_target(&JsValue::Object(raw.clone())) {
+                continue;
+            }
+            // Check the latest policy inside the record lock, including changes since preview.
+            let mut custom = false;
+            let mut refresh = |record: &mut JsObject| {
+                let vm = JsValue::Object(record.clone());
+                if !is_target(&vm) {
+                    return Patch::Skip;
+                }
+                let codex = vm2_slot::kind::is_codex_vm(&vm);
+                let raw = to_serde(&vm);
+                let account = vm2_schedcfg::claude::resolve_account_session_key(&raw);
+                let acc = if codex {
+                    None
+                } else {
+                    vm2_sched_helpers::claude::lookup(&account, &id, |k| {
+                        d.p6r.accounts.get(k).map(Value::Object)
+                    })
+                };
+                let limits = Capacity::resolve(routing, &raw, acc.as_ref(), codex);
+                custom = limits.concurrency.is_some()
+                    || (!codex && (limits.sessions.is_some() || limits.subagents.is_some()));
+                if custom || !apply {
+                    return Patch::Skip;
+                }
+                let mut policy = record
+                    .get("policy")
+                    .and_then(JsValue::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                policy.set("maxConcurrency", from_serde(limits.max_concurrency()));
+                policy.set("concurrencyOverride", false);
+                if !codex {
+                    policy.set(
+                        "sessionSlots",
+                        from_serde(&limits.defaults["session_slots"]),
+                    );
+                    policy.set("sessionSlotsOverride", false);
+                    policy.set(
+                        "maxSubagentsPerSession",
+                        from_serde(&limits.defaults["max_subagents_per_session"]),
+                    );
+                    policy.set("maxSubagentsPerSessionOverride", false);
+                }
+                record.set("policy", policy);
+                Patch::Mutated
+            };
+            if apply {
+                let Ok(Some(record)) = d.slots.lifecycle.patch_record(&id, refresh).await else {
+                    failed += 1;
+                    continue;
+                };
+                let vm = JsValue::Object(record);
+                if !is_target(&vm) {
+                    continue;
+                }
+                if !custom
+                    && !vm2_slot::kind::is_codex_vm(&vm)
+                    && vm2_kernelops::install::InstallOps::write_kernel_config(
+                        &kernel,
+                        &to_serde(&vm),
+                    )
+                    .is_err()
+                {
+                    failed += 1;
+                    continue;
+                }
+            } else {
+                let mut preview = raw;
+                refresh(&mut preview);
+            }
+            if custom {
+                skipped += 1;
+            } else {
+                updated += 1;
+            }
+        }
+        if vendor == "openai" {
+            let supervisor = &d.host.codex_supervisor;
+            let warm = supervisor.reload_shared_warm_settings(routing).await;
+            let status = if failed != 0 {
+                json!("failed")
+            } else {
+                warm["status"].clone()
+            };
+            return json!({"updated":updated,"skipped":skipped,"failed":failed,"ws_warm_status":status});
+        }
+        if vendor != "google" {
+            return json!({"updated":updated,"skipped":skipped,"failed":failed});
+        }
+        let payload =
+            json!({"policy":{"capacity_defaults":table(routing)}, "apply_capacity": apply});
+        let host = d.gemini_host.call("apply-policy", payload).await;
+        let gemini_synced = match host {
+            Ok(res) if res["capacity_updated"].is_number() => {
+                updated += res["capacity_updated"].as_u64().unwrap_or_default() as usize;
+                skipped += res["capacity_skipped"].as_u64().unwrap_or_default() as usize;
+                failed += res["capacity_failed"].as_u64().unwrap_or_default() as usize;
+                true
+            }
+            _ => false,
+        };
+        json!({"updated":updated,"skipped":skipped,"failed":failed,"gemini_synced":gemini_synced})
+    }
+
     fn health_probe(&self, cfg: &Value) {
         if let Some(m) = self.monitors.get() {
             RoutingHooks::health_probe(m.as_ref(), cfg);
@@ -122,18 +293,34 @@ impl RoutingHooks for ProcessRoutingHooks {
         }
     }
 
-    fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
-        self.publish(routing);
-        (self.on_resync)("panel_routing_save");
+    fn client_version_gate(&self, cfg: &Value) {
+        if let Some(tracker) = self.client_releases.get() {
+            tracker.on_config_saved(cfg);
+        }
     }
 
-    fn session_slots(&self, n: f64) -> Value {
-        match self.deps.get() {
-            Some(d) => {
-                let routing = (*d.routing.current()).clone();
-                tiers::apply_routing_session_slots(&ProcessTierWorld(d.p6r.clone(), routing), n)
-            }
-            None => json!({ "updated": 0, "skipped": 0 }),
+    fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
+        let next_rp = reset_priority_flags(routing);
+        let rp_changed = {
+            let mut prev = self.last_reset_priority.lock();
+            let changed = prev.is_some_and(|old| old != next_rp);
+            *prev = Some(next_rp);
+            changed
+        };
+        self.publish(routing);
+        if &self.gateway_store.runtime_view.routing().raw != routing {
+            self.gateway_store.runtime_view.reload_routing_now();
+        }
+        (self.on_resync)("panel_routing_save");
+        if rp_changed {
+            let armed = self
+                .engine
+                .arm_cold_node_canaries(self.engine.now_ms(), 0, 0);
+            tracing::info!(
+                reset_priority = ?next_rp,
+                canary_armed = armed,
+                "reset_priority changed; armed cold-node canary wakeups"
+            );
         }
     }
 
@@ -145,10 +332,19 @@ impl RoutingHooks for ProcessRoutingHooks {
     }
 
     async fn kernel_reload(&self, routing: &Value, idle_only: bool) -> f64 {
-        match self.deps.get() {
-            Some(d) => reload_claude_kernels_when_idle(&d.slots, &d.host, routing, idle_only).await,
-            None => 0.0,
+        let Some(d) = self.deps.get() else {
+            return 0.0;
+        };
+        // RoutingRuntime passes idle_only=true for a stream timeout change alone.
+        // Preserve the Claude reload count and don't wait for Claude jobs to drain
+        // before publishing a changed byte limit to the shared Codex daemon.
+        if !idle_only {
+            d.host
+                .codex_supervisor
+                .reload_shared_request_limit(routing)
+                .await;
         }
+        reload_claude_kernels_when_idle(&d.slots, &d.host, routing, idle_only).await
     }
 
     async fn sticky_stats(&self, routing: &Value) -> Value {
@@ -214,20 +410,6 @@ impl RoutingHooks for ProcessRoutingHooks {
         });
     }
 
-    fn tier_concurrency(&self, tiers_v: &Value) -> Value {
-        let Some(d) = self.deps.get() else {
-            return json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 });
-        };
-        let routing = (*d.routing.current()).clone();
-        let out = tiers::apply_routing_tier_concurrency(
-            &ProcessTierWorld(d.p6r.clone(), routing.clone()),
-            tiers_v,
-            &routing,
-        );
-        flush_accounts_then_resync(&d.p6r, &self.on_resync);
-        out
-    }
-
     fn tier_rpm(&self, tiers_v: &Value) -> Value {
         let Some(d) = self.deps.get() else {
             return json!({ "default": 0, "pro": 0, "max": 0, "skipped": 0 });
@@ -264,27 +446,20 @@ fn kernel_ctx_models(host: &HostPlane) -> Option<JsObject> {
         })
 }
 
+/// `slotHost(vm)`: a cluster slot runs the CLIs baked at `/opt/kin-live`, not the slot home's.
+fn slot_host_shape(vm: &JsValue) -> vm2_slot::kernel_config::HostShape {
+    if vm2_hostports::host::node_id(&to_serde(vm)).is_some() {
+        vm2_cluster::node_boot::node_host_shape()
+    } else {
+        vm2_slot::kernel_config::HostShape::default()
+    }
+}
+
 /// `syncClaudeKernelConfigs(projectRoot, routing)`: rewrites `kernel.json` for every Claude slot.
 pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: &Value) -> Value {
     let root = slots.project_root.to_string_lossy().into_owned();
     let models = kernel_ctx_models(host);
     let env = &host.env;
-    let ctx = vm2_slot::kernel_config::KernelCtx {
-        project_root: &root,
-        env,
-        routing_file: None,
-        model_policy_models: models.as_ref(),
-        process_arch: if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "x64"
-        },
-        dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
-        vhost_vsock_usable: false,
-        crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
-        host: vm2_slot::kernel_config::HostShape::default(),
-        privilege: vm2_slot::runfiles::Privilege::current(),
-    };
     let routing_js = from_serde(routing);
     let (mut updated, mut skipped) = (0u32, 0u32);
     for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
@@ -302,12 +477,33 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
             continue;
         }
         let owner = vm2_slot::owner::runtime_file_owner(&vm, env);
+        let ctx = vm2_slot::kernel_config::KernelCtx {
+            project_root: &root,
+            env,
+            routing_file: None,
+            model_policy_models: models.as_ref(),
+            process_arch: if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x64"
+            },
+            dev_kvm: std::path::Path::new(concat!("/dev", "/kvm")).exists(),
+            // Node slots are reached through their agent, not this host's vsock.
+            vhost_vsock_usable: vm.get("node_id").is_none_or(|v| !v.truthy())
+                && vm2_slot::kernel_config::host_vhost_vsock_usable(),
+            crag_claude_version: vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+            host: vm2_slot::kernel_config::HostShape::default(),
+            privilege: vm2_slot::runfiles::Privilege::current(),
+        };
         let tz = vm
             .get("timezone")
             .and_then(JsValue::as_str)
             .map(str::to_owned);
         match vm2_slot::kernel_config::write_kernel_config(
-            &ctx,
+            &vm2_slot::kernel_config::KernelCtx {
+                host: slot_host_shape(&vm),
+                ..ctx.clone()
+            },
             &vm,
             None,
             &vm2_slot::kernel_config::KernelOpts {
@@ -402,8 +598,7 @@ pub trait TierWorld {
     fn account(&self, id: &str) -> Option<Map<String, Value>>;
     fn accounts(&self) -> Vec<Map<String, Value>>;
     fn save_account(&self, acc: Map<String, Value>);
-    fn set_max_concurrency(&self, id: &str, n: f64, override_: bool);
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool);
 }
 
 pub mod tiers {
@@ -483,15 +678,9 @@ pub mod tiers {
     }
 
     pub fn vm_tier_key(w: &dyn TierWorld, vm: &Value) -> &'static str {
-        let id = [
-            path(vm, &["claude", "account_uuid"]),
-            vm.get("account_uuid"),
-            vm.get("id"),
-        ]
-        .into_iter()
-        .find(|v| truthy(*v))
-        .flatten();
-        let acc = w.account(&str_of(id)).map(Value::Object);
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        let id = str_of(vm.get("id"));
+        let acc = vm2_sched_helpers::claude::lookup(&key, &id, |k| w.account(k).map(Value::Object));
         let stored = [
             vm.get("account_tier"),
             path(vm, &["claude", "account_tier"]),
@@ -516,27 +705,6 @@ pub mod tiers {
             .and_then(Value::as_object)
     }
 
-    pub fn apply_vm_concurrency(
-        w: &dyn TierWorld,
-        id: &str,
-        n: f64,
-        override_: bool,
-    ) -> Option<Value> {
-        let value = if n.is_nan() { 0.0 } else { n }.clamp(0.0, 256.0);
-        let vm = w.patch_policy(id, &|p| {
-            p.insert("maxConcurrency".into(), json_num(value));
-            p.insert("concurrencyOverride".into(), Value::Bool(override_));
-        })?;
-        if !is_codex(&vm) {
-            let acc = path(&vm, &["claude", "account_uuid"])
-                .filter(|v| truthy(Some(v)))
-                .map(|v| str_of(Some(v)))
-                .unwrap_or_else(|| str_of(vm.get("id")));
-            w.set_max_concurrency(&acc, value, override_);
-        }
-        Some(vm)
-    }
-
     pub fn apply_vm_rpm(w: &dyn TierWorld, id: &str, n: f64, override_: bool) -> Option<Value> {
         let value = if n.is_nan() { 0.0 } else { n }.clamp(0.0, 1e6);
         let vm = w.patch_policy(id, &|p| {
@@ -544,11 +712,8 @@ pub mod tiers {
             p.insert("rpmOverride".into(), Value::Bool(override_));
         })?;
         if !is_codex(&vm) && truthy(vm.get("claude")) {
-            let acc = path(&vm, &["claude", "account_uuid"])
-                .filter(|v| truthy(Some(v)))
-                .map(|v| str_of(Some(v)))
-                .unwrap_or_else(|| str_of(vm.get("id")));
-            w.set_max_rpm(&acc, value, override_);
+            let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
+            w.set_max_rpm(&acc, id, value, override_);
         }
         Some(vm)
     }
@@ -559,58 +724,8 @@ pub mod tiers {
             skip.push(str_of(vm.get("account_uuid")));
         }
         if with_claude && truthy(path(vm, &["claude", "account_uuid"])) {
-            skip.push(str_of(path(vm, &["claude", "account_uuid"])));
+            skip.push(vm2_schedcfg::claude::resolve_account_session_key(vm));
         }
-    }
-
-    pub fn apply_routing_tier_concurrency(
-        w: &dyn TierWorld,
-        tiers: &Value,
-        routing: &Value,
-    ) -> Value {
-        let _ = routing;
-        let policies = vm2_panel::routing::config::normalize_tiers(Some(tiers));
-        let mut skip = Vec::new();
-        let mut applied: Map<String, Value> = Map::new();
-        let mut counts = [0u64; 4];
-        for vm in w.summaries() {
-            if is_codex(&vm) {
-                push_skip(&mut skip, &vm, false);
-                continue;
-            }
-            let id = str_of(vm.get("id"));
-            let stored = w.raw(&id);
-            let pol = policy_of(&stored);
-            if truthy(pol.and_then(|p| p.get("concurrencyOverride"))) {
-                push_skip(&mut skip, &vm, true);
-                counts[3] += 1;
-                continue;
-            }
-            let key = vm_tier_key(w, &vm);
-            let mc = path(&policies, &[key, "max_concurrency"]).filter(|v| !v.is_null());
-            let next = mc.map_or(2.0, |v| num(Some(v)));
-            let cur = if pol.is_some_and(|p| p.contains_key("maxConcurrency")) {
-                num(pol.and_then(|p| p.get("maxConcurrency")))
-            } else {
-                f64::NAN
-            };
-            if cur == next
-                && pol.and_then(|p| p.get("concurrencyOverride")) == Some(&Value::Bool(false))
-            {
-                continue;
-            }
-            if apply_vm_concurrency(w, &id, next, false).is_some() {
-                counts[idx(key)] += 1;
-            } else {
-                counts[3] += 1;
-                push_skip(&mut skip, &vm, true);
-            }
-        }
-        apply_tier_concurrency(w, &policies, &skip);
-        for (i, k) in ["default", "pro", "max", "skipped"].iter().enumerate() {
-            applied.insert((*k).into(), json!(counts[i]));
-        }
-        Value::Object(applied)
     }
 
     fn idx(key: &str) -> usize {
@@ -664,29 +779,6 @@ pub mod tiers {
         Value::Object(applied)
     }
 
-    pub fn apply_tier_concurrency(w: &dyn TierWorld, policies: &Value, skip: &[String]) {
-        let skip: HashSet<&str> = skip.iter().map(String::as_str).collect();
-        for mut a in w.accounts() {
-            let aid = str_of(a.get("account_id"));
-            let vid = str_of(a.get("vm_id"));
-            if skip.contains(aid.as_str())
-                || (a.get("vm_id").is_some_and(|v| !v.is_null()) && skip.contains(vid.as_str()))
-                || truthy(a.get("concurrency_override"))
-            {
-                continue;
-            }
-            let key = account_tier_key(Some(&Value::Object(a.clone())));
-            let raw = num(path(policies, &[key, "max_concurrency"]));
-            let v = if raw.is_nan() || raw == 0.0 { 2.0 } else { raw }.clamp(0.0, 256.0);
-            if num(a.get("max_concurrency")) == v {
-                continue;
-            }
-            a.insert("max_concurrency".into(), json_num(v));
-            a.insert("concurrency_override".into(), json!(0));
-            w.save_account(a);
-        }
-    }
-
     pub fn apply_tier_rpm(w: &dyn TierWorld, policies: &Value, skip: &[String]) {
         let skip: HashSet<&str> = skip.iter().map(String::as_str).collect();
         for mut a in w.accounts() {
@@ -707,33 +799,6 @@ pub mod tiers {
             a.insert("max_rpm".into(), json_num(v));
             w.save_account(a);
         }
-    }
-
-    pub fn apply_routing_session_slots(w: &dyn TierWorld, n: f64) -> Value {
-        let value = vm2_panel::routing::config::normalize_session_slots(Some(&json_num(n)));
-        let (mut updated, mut skipped) = (0u64, 0u64);
-        for vm in w.summaries() {
-            if truthy(vm.get("codex_kernel"))
-                || vm.get("platform").and_then(Value::as_str) == Some("openai")
-                || vm.get("family").and_then(Value::as_str) == Some("codex")
-            {
-                continue;
-            }
-            if vm.get("session_slots_override") == Some(&Value::Bool(true)) {
-                skipped += 1;
-                continue;
-            }
-            if num(vm.get("session_slots")) == value {
-                continue;
-            }
-            let id = str_of(vm.get("id"));
-            w.patch_policy(&id, &|p| {
-                p.insert("sessionSlots".into(), json_num(value));
-                p.insert("sessionSlotsOverride".into(), Value::Bool(false));
-            });
-            updated += 1;
-        }
-        json!({ "updated": updated, "skipped": skipped })
     }
 }
 
@@ -800,12 +865,8 @@ impl TierWorld for ProcessTierWorld {
         self.0.accounts.save(acc);
     }
 
-    fn set_max_concurrency(&self, id: &str, n: f64, override_: bool) {
-        self.0.accounts.set_max_concurrency(id, n, override_);
-    }
-
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
-        self.0.accounts.set_max_rpm(id, n, override_);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool) {
+        self.0.accounts.set_max_rpm(id, Some(vm_id), n, override_);
     }
 }
 
@@ -930,10 +991,18 @@ pub struct RestoreHot {
 
 impl RestoreHot {
     pub async fn restored(&self) {
-        match vm2_core::routing::load_routing_config(&self.routing.path) {
+        match vm2_panel::routing::config::load_vendor_routing(&self.routing.path) {
             Ok(doc) => {
+                let store = vm2_store::Store::from_gateway(&self.gateway_store);
+                if let Err(err) = store
+                    .scheduler_pools()
+                    .freeze_mixed_defaults(&doc["mixed_pool_defaults"])
+                    .await
+                {
+                    tracing::warn!(error=%err,"failed to materialize restored mixed pool defaults");
+                }
                 self.routing.replace_for_test(doc.clone());
-                self.hooks.publish(&doc);
+                self.hooks.scheduler_reload(&doc, &Value::Null);
                 if let (Some(u), Some(l)) = (&self.routing.usage, doc.get("logging")) {
                     if let Some(m) = l.get("mode").and_then(Value::as_str) {
                         u.set_mode(m);
@@ -1018,14 +1087,7 @@ mod phase3_risk_pg_tests {
     use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    use gateway_store::test_pg_url;
 
     async fn call_panel(
         app: &axum::Router,
@@ -1282,6 +1344,22 @@ mod phase3_risk_pg_tests {
 }
 
 #[cfg(test)]
+mod kernel_sync_host_tests {
+    use super::*;
+
+    #[test]
+    fn routing_rewrite_keeps_the_baked_cli_of_node_slots() {
+        let bins = |vm: Value| slot_host_shape(&from_serde(&vm)).bins.map(|(cli, _)| cli);
+        assert_eq!(
+            bins(json!({ "runtime_type": "kvm", "node_id": "node-1" })).as_deref(),
+            Some("/opt/kin-live/cli-node")
+        );
+        assert_eq!(bins(json!({ "runtime_type": "kvm" })), None);
+        assert_eq!(bins(json!({ "runtime_type": "kvm", "node_id": "" })), None);
+    }
+}
+
+#[cfg(test)]
 mod tier_skip_tests {
     use super::*;
     use std::sync::Mutex;
@@ -1334,24 +1412,12 @@ mod tier_skip_tests {
             self.saved.lock().unwrap().push(acc);
         }
 
-        fn set_max_concurrency(&self, _id: &str, _n: f64, _override: bool) {}
-
-        fn set_max_rpm(&self, _id: &str, _n: f64, _override: bool) {}
+        fn set_max_rpm(&self, _id: &str, _vm_id: &str, _n: f64, _override: bool) {}
     }
 
     #[test]
     fn tier_bulk_apply_counts_unpatched_vm_as_skipped_and_protects_account() {
         let world = UnpatchedVmTierWorld::new();
-        let concurrency_applied = tiers::apply_routing_tier_concurrency(
-            &world,
-            &json!({ "default": { "max_concurrency": 5 } }),
-            &json!({}),
-        );
-        assert_eq!(
-            concurrency_applied,
-            json!({ "default": 0, "pro": 0, "max": 0, "skipped": 1 })
-        );
-
         let rpm_applied =
             tiers::apply_routing_tier_rpm(&world, &json!({ "default": { "max_rpm": 60 } }));
         assert_eq!(
@@ -1362,6 +1428,32 @@ mod tier_skip_tests {
         assert!(
             world.saved.lock().unwrap().is_empty(),
             "accounts linked to an unpatched VM must stay skipped without tier overwrite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_priority_tests {
+    use super::*;
+
+    #[test]
+    fn any_vendor_switch_changes_the_flags() {
+        let with = |vendor: &str| {
+            let mut doc = json!({ "vendors": {
+                "anthropic": { "scheduler": {} },
+                "openai": { "scheduler": {} },
+                "google": { "scheduler": {} },
+            }});
+            doc["vendors"][vendor]["scheduler"]["reset_priority"] = json!(false);
+            reset_priority_flags(&doc)
+        };
+        assert_eq!(reset_priority_flags(&json!({ "vendors": {} })), [true; 3]);
+        assert_eq!(with("anthropic"), [false, true, true]);
+        assert_eq!(with("openai"), [true, false, true]);
+        assert_eq!(with("google"), [true, true, false]);
+        assert_eq!(
+            reset_priority_flags(&json!({ "pool": { "reset_priority": false } })),
+            [false; 3]
         );
     }
 }

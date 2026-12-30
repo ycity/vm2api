@@ -8,6 +8,7 @@
 //! - wire real `GatewayCatalogSyncs` so Claude and Gemini sync buttons never report
 //!   `catalog_sync_unwired`.
 
+use crate::cp_routes::api_endpoints::{channel_http_client, channel_proxy_url};
 use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::cp_wire::refresh_record::oauth_slot_ref;
 use crate::cp_wire::slots::SlotPlane;
@@ -139,14 +140,6 @@ pub fn attach(models: &Arc<PolicyStore>, host: &Arc<crate::cp_wire::host::HostPl
     });
 }
 
-/// The live `getModelPolicy().models` for every kernel.json write (`vm2_hostports::ExecDeps`).
-pub fn kernel_models(models: &Arc<PolicyStore>) -> vm2_hostports::execution::ModelPolicyModels {
-    let m = Arc::downgrade(models);
-    vm2_hostports::execution::ModelPolicyModels(Some(Arc::new(move || {
-        m.upgrade()?.claude_doc().get("models").cloned()
-    })))
-}
-
 /// `syncClaudeKernelConfigs(projectRoot, routing)`.
 pub type KernelSync = Arc<dyn Fn() + Send + Sync>;
 
@@ -224,7 +217,6 @@ pub struct GatewayCatalogSyncs {
     pub gemini_host: Arc<OnceLock<Arc<dyn HostApi>>>,
     pub kernel_sync: KernelSync,
     pub on_change: Arc<dyn Fn(&str) + Send + Sync>,
-    pub http_client: reqwest::Client,
 }
 
 #[derive(Clone, Default)]
@@ -424,21 +416,10 @@ impl GatewayCatalogSyncs {
         } else {
             format!("{base}/v1beta/models")
         };
-        let client = if !active_key.proxy_url.trim().is_empty() {
-            let px = active_key.proxy_url.trim();
-            let normalized = if let Some(rest) = px.strip_prefix("socks5://") {
-                format!("socks5h://{rest}")
-            } else {
-                px.to_owned()
-            };
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .proxy(reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?)
-                .build()
-                .map_err(|e| e.to_string())?
-        } else {
-            self.http_client.clone()
-        };
+        let proxy_url = channel_proxy_url(&self.store, &active_key.proxy_id, &active_key.proxy_url)
+            .await
+            .map_err(|(_, code, _)| code.to_owned())?;
+        let client = channel_http_client(&proxy_url, Duration::from_secs(15))?;
         let mut req = client
             .get(&url)
             .header("x-goog-api-key", active_key.api_key.trim());
@@ -488,7 +469,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             if !has_claude_credential(&vm) {
                 continue;
             }
-            if oauth_slot_ref(&self.slots.project_root, &vm).is_none() {
+            if oauth_slot_ref(&self.slots.project_root, &vm, &self.slots.proxies).is_none() {
                 continue;
             }
             targets.push(vm);
@@ -507,7 +488,8 @@ impl CatalogSyncs for GatewayCatalogSyncs {
             if successes >= CLAUDE_ACCOUNTS_PER_SYNC {
                 break;
             }
-            let Some(slot) = oauth_slot_ref(&self.slots.project_root, vm) else {
+            let Some(slot) = oauth_slot_ref(&self.slots.project_root, vm, &self.slots.proxies)
+            else {
                 continue;
             };
             let res = self
@@ -594,6 +576,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
                     let before = discovered.len();
                     for env in &envs {
                         if env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+                            || env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                             || env.get("oauth_imported") == Some(&Value::Bool(true))
                         {
                             continue;
@@ -897,14 +880,42 @@ pub struct PanelModelCatalog {
     pub kernel_sync: Option<KernelSync>,
     pub syncs: Option<Arc<dyn CatalogSyncs>>,
     pub on_change: Option<crate::cp_wire::slots::ResyncCallback>,
+    pub engine: Arc<scheduler_core::SchedulerEngine>,
+    pub fleet: Arc<gateway_store::GatewayStore>,
+}
+
+impl PanelModelCatalog {
+    /// The Google policy over what the accounts were probed to offer, as `GET /v1/models` lists it.
+    fn probed_gemini(&self) -> Option<vm2_catalog::gemini::ProbedCatalog> {
+        crate::p2_routes::probed_gemini_accounts(
+            &self.engine,
+            self.fleet.runtime_view.as_ref(),
+            &self.store.gemini_doc(),
+            self.engine.config_snapshot().raw.nodes.iter(),
+        )
+        .map(|probed| probed.catalog)
+    }
+}
+
+// Apply the same constraints as a save. A raw seed can contain legacy actions
+// that normalize back to passthrough, leaving a perpetual diff in the editor.
+fn editable_claude_presets() -> Value {
+    vm2_catalog::claude::normalize(&json!({}), "")["models"].take()
 }
 
 #[async_trait]
 impl ModelCatalog for PanelModelCatalog {
+    fn claude_presets(&self) -> Value {
+        editable_claude_presets()
+    }
+
     fn policy(&self, platform: Platform) -> Value {
         match platform {
             Platform::Anthropic => (*self.store.claude_doc()).clone(),
-            Platform::Google => (*self.store.gemini_doc()).clone(),
+            // Discovered models get an editable row here; saving the editor keeps it.
+            Platform::Google => self
+                .probed_gemini()
+                .map_or_else(|| (*self.store.gemini_doc()).clone(), |c| c.policy),
             Platform::OpenAi => self.gpt_policy.policy(),
         }
     }
@@ -912,7 +923,10 @@ impl ModelCatalog for PanelModelCatalog {
     fn save_policy(&self, platform: Platform, next: &Value) -> Value {
         let out = match platform {
             Platform::Anthropic => self.store.save_claude(next),
-            Platform::Google => self.store.save_gemini(next),
+            Platform::Google => {
+                self.store.save_gemini(next);
+                self.policy(platform)
+            }
             Platform::OpenAi => self.gpt_policy.save_policy(next),
         };
         if let Some(ref cb) = self.on_change {
@@ -924,7 +938,10 @@ impl ModelCatalog for PanelModelCatalog {
     fn reset_policy(&self, platform: Platform) -> Value {
         let out = match platform {
             Platform::Anthropic => self.store.reset_claude(),
-            Platform::Google => self.store.reset_gemini(),
+            Platform::Google => {
+                self.store.reset_gemini();
+                self.policy(platform)
+            }
             Platform::OpenAi => self.gpt_policy.reset_policy(),
         };
         if let Some(ref cb) = self.on_change {
@@ -936,9 +953,24 @@ impl ModelCatalog for PanelModelCatalog {
     fn policy_models(&self, platform: Platform) -> Value {
         match platform {
             Platform::Anthropic => self.store.claude_models(),
-            Platform::Google => self.store.gemini_models(),
+            Platform::Google => self
+                .probed_gemini()
+                .map_or_else(|| self.store.gemini_models(), |c| c.list_models()),
             Platform::OpenAi => self.gpt_policy.models(),
         }
+    }
+
+    fn available_models(&self, platform: Platform) -> Option<Vec<String>> {
+        if platform != Platform::Google {
+            return None;
+        }
+        let ids: std::collections::BTreeSet<String> = self
+            .probed_gemini()?
+            .accounts
+            .into_iter()
+            .flatten()
+            .collect();
+        Some(ids.into_iter().collect())
     }
 
     fn image_tools(&self) -> Value {
@@ -961,7 +993,8 @@ impl ModelCatalog for PanelModelCatalog {
 
     fn policy_catalog_ids(&self) -> Vec<String> {
         let mut ids = self.store.claude_catalog_ids();
-        for g in self.store.gemini_catalog_ids() {
+        let gemini = vm2_catalog::gemini::catalog_ids(&self.policy(Platform::Google), false);
+        for g in gemini {
             if !ids.contains(&g) {
                 ids.push(g);
             }
@@ -1016,5 +1049,18 @@ impl ModelCatalog for PanelModelCatalog {
             official.as_array().map(Vec::as_slice),
             &mapping_keys,
         )
+    }
+}
+
+#[test]
+fn claude_editor_presets_survive_policy_normalization() {
+    let models = editable_claude_presets();
+    let saved = vm2_catalog::claude::normalize(&json!({ "models": models }), "");
+    for (id, action) in [
+        ("claude-sonnet-5-5", "passthrough"),
+        ("claude-opus-5-6", "convert_to_adaptive"),
+    ] {
+        assert_eq!(models[id]["params"]["on_enabled"], action);
+        assert_eq!(models[id]["params"], saved["models"][id]["params"]);
     }
 }

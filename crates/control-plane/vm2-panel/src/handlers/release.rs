@@ -1,11 +1,9 @@
 //! Version / changelog / self-update: `GET /api/panel/version`, `GET /api/panel/changelog`,
-//! `POST /api/panel/update` (panel-routes.mjs:3408-3416, :3432-3453) and the two retired
-//! `/admin/vm/claude-code/*` endpoints (fixed 410, :12193-12204).
+//! `POST /api/panel/update` (panel-routes.mjs:3408-3416, :3432-3453).
 //!
 //! Ports release.mjs `readLocalVersion` / `parseReleaseTag` / `normalizeVersion` / `normalizeTag` /
 //! `isReleaseTag` / `compareSemver` / `parseChangelog` / `loadChangelog` / `changelogSince` /
-//! `upgradeCommand` / `migratePgUpgradeCommand` / `keepSqliteUpgradeCommand` /
-//! `resolvePgOnlyMinVersion` / `resolveSqliteLastTag` / `publicRelease` / `buildUpdateStatus` and
+//! `upgradeCommand` / `publicRelease` / `buildUpdateStatus` and
 //! the validation half of `startHostUpgrade` (:30-365, :478-560). The latest-release lookup
 //! (GitHub, 5 min cache) and the Docker helper that performs the upgrade are behind
 //! [`ReleaseSource`]; vm2d provides it. The database engine is always PostgreSQL in vm2d.
@@ -31,24 +29,12 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
         (Method::Get, "/api/panel/version", get(version)),
         (Method::Get, "/api/panel/changelog", get(changelog)),
         (Method::Post, "/api/panel/update", post(update)),
-        (
-            Method::Get,
-            "/admin/vm/claude-code/version",
-            get(cli_removed_version),
-        ),
-        (
-            Method::Post,
-            "/admin/vm/claude-code/update",
-            post(cli_removed_update),
-        ),
     ]
 }
 
 pub const GITHUB_REPO: &str = "dofastted/vm2api";
 pub const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh";
-pub const PG_ONLY_MIN_VERSION: &str = "2.0.0";
-pub const SQLITE_LAST_TAG: &str = "v1.5.160";
 
 /// `fetchLatestRelease()` result (`{ release, error }`); `release` = `publicRelease(payload)`.
 #[derive(Clone, Debug, Default)]
@@ -106,8 +92,6 @@ pub struct ReleaseDeps {
     pub module_root: PathBuf,
     /// `VM2API_HOST_ROOT` / `KIN_HOST_ROOT` (or the host path of `project_root`).
     pub host_root: String,
-    pub pg_only_min_version: String,
-    pub sqlite_last_tag: String,
     pub source: Arc<dyn ReleaseSource>,
     /// `runningVersion`: the version read once at boot.
     pub running_version: String,
@@ -116,7 +100,7 @@ pub struct ReleaseDeps {
 }
 
 impl ReleaseDeps {
-    /// `projectRoot` + env (`VM2API_PG_ONLY_MIN_VERSION`, `VM2API_SQLITE_LAST_TAG`, host root).
+    /// `projectRoot` + env (host root).
     pub fn new(
         project_root: PathBuf,
         module_root: PathBuf,
@@ -130,16 +114,6 @@ impl ReleaseDeps {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| project_root.to_string_lossy().into_owned());
         Self {
-            pg_only_min_version: Some(normalize_version(
-                &env("VM2API_PG_ONLY_MIN_VERSION").unwrap_or_default(),
-            ))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| PG_ONLY_MIN_VERSION.to_owned()),
-            sqlite_last_tag: Some(normalize_tag(
-                &env("VM2API_SQLITE_LAST_TAG").unwrap_or_default(),
-            ))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| SQLITE_LAST_TAG.to_owned()),
             project_root,
             module_root,
             host_root,
@@ -355,16 +329,6 @@ fn upgrade_command(target: &str) -> String {
     format!("curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade{flag}")
 }
 
-fn migrate_pg_command(target: &str) -> String {
-    let tag = normalize_tag(target);
-    let flag = if tag.is_empty() {
-        String::new()
-    } else {
-        format!(" --version {tag}")
-    };
-    format!("curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --migrate-pg{flag}")
-}
-
 /// `buildUpdateStatus({ projectRoot, currentVersion, upgrade, cacheMs })` with `dbEngine = 'postgres'`.
 pub async fn build_update_status(
     r: &ReleaseDeps,
@@ -457,17 +421,7 @@ pub async fn build_update_status(
     put("changelog", Value::Array(newer));
     put("needs_wrap_cli_sync", json!(needs_wrap));
     put("db_engine", json!("postgres"));
-    put("pg_migration_required", json!(false));
-    put("pg_only_min_version", json!(r.pg_only_min_version));
-    put("sqlite_last_tag", json!(r.sqlite_last_tag));
     put("upgrade_command", json!(upgrade_command(&target)));
-    put("migrate_pg_command", json!(migrate_pg_command(&target)));
-    put(
-        "keep_sqlite_command",
-        json!(format!(
-            "curl -sSL {INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --keep-sqlite"
-        )),
-    );
     put(
         "check_command",
         json!(format!("sudo bash {}/deploy/install.sh check", r.host_root)),
@@ -641,18 +595,4 @@ async fn update(State(state): State<PanelState>, body: Body) -> Response {
             }),
         ),
     }
-}
-
-async fn cli_removed_version() -> Response {
-    json(
-        StatusCode::GONE,
-        &json!({ "error": { "code": "claude_cli_removed", "message": "Claude CLI runtime was replaced by the Go slot worker" } }),
-    )
-}
-
-async fn cli_removed_update() -> Response {
-    json(
-        StatusCode::GONE,
-        &json!({ "error": { "code": "claude_cli_removed", "message": "Build and roll out the Go slot worker instead" } }),
-    )
 }

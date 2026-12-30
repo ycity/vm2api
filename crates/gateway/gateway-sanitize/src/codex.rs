@@ -99,16 +99,6 @@ impl CodexPreSanitizer {
         Self::default()
     }
 
-    pub fn with_session_mode(
-        session_mode: CodexSessionMode,
-        outbound_session_id: Option<String>,
-    ) -> Self {
-        Self {
-            session_mode,
-            outbound_session_id,
-        }
-    }
-
     pub fn rebuild(outbound_session_id: impl Into<String>) -> Self {
         Self {
             session_mode: CodexSessionMode::Rebuild,
@@ -165,13 +155,6 @@ impl CodexPreSanitizer {
                 arr.retain(|v| !is_raw_gemini_marked_reasoning_item(v));
             }
         }
-    }
-
-    /// Strips sensitive caller identity fields from `draft.passthrough` (`base_url`, `api_key`,
-    /// `authorization`, `metadata.{user_id,device_id,installation_id}`), and selectively scrubs
-    /// cross-account keys inside `client_metadata` while preserving official Codex metadata fields.
-    pub fn strip_caller_identity(&self, draft: &mut AttemptDraft) {
-        self.strip_caller_identity_for_slot(draft, false);
     }
 
     pub fn strip_caller_identity_for_slot(
@@ -234,6 +217,7 @@ impl CodexPreSanitizer {
         pt.anthropic_diagnostics = None;
     }
 
+    #[cfg(test)]
     /// Explicitly applies Codex `rebuild` session normalization using `outbound_session_id`:
     /// sets `passthrough.prompt_cache_key = Some(outbound_session_id)` and strips
     /// `conversation_id` / `session_id` from `passthrough.extra_fields`.
@@ -357,6 +341,9 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         self.strip_caller_identity_for_slot(draft, ctx.slot_switched || ctx.session_purified);
         normalize_codex_rejected_passthrough_options(draft);
         self.apply_session_normalization(draft, ctx);
+        if ctx.home_path_unify {
+            crate::home_path_unify::apply_home_path_unification(draft, ctx);
+        }
         Ok(())
     }
 }

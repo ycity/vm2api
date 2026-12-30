@@ -28,9 +28,7 @@ use crate::error::GatewayError;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use bytes::{BufMut, Bytes, BytesMut};
-use gateway_platform::codex_oauth::{
-    CodexKernelEnvelope, assemble_codex_outbound_headers, is_managed_codex_header,
-};
+use gateway_platform::codex_oauth::{CodexKernelEnvelope, assemble_codex_outbound_headers};
 use http::header::{CONNECTION, HOST, UPGRADE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use http_body_util::Empty;
@@ -62,8 +60,8 @@ pub const DEFAULT_WS_PING_INTERVAL_SECS: u64 = 25;
 pub const DEFAULT_WS_IDLE_TTL_MS: u64 = 240_000;
 /// Default max lifetime of a single pooled WebSocket (55 minutes).
 pub const DEFAULT_WS_MAX_AGE_MS: u64 = 3_300_000;
-/// Default stream read idle timeout (300 seconds).
-pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 300_000;
+/// Default stream read idle timeout (1200 seconds, same as the kernel `ws_limits.read_idle_ms`).
+pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 1_200_000;
 /// Default graceful drain timeout after sending `response.cancel` on direct WS (5 seconds).
 pub const DEFAULT_WS_CANCEL_DRAIN_MS: u64 = 5_000;
 
@@ -133,7 +131,6 @@ struct SessionTransport {
 enum TransportState {
     WebSocket { failures: u32 },
     Cooldown { since: Instant, duration: Duration },
-    Http,
 }
 
 impl SessionTransport {
@@ -206,12 +203,6 @@ impl CodexSessionTransportRecovery {
             }
             true
         })
-    }
-
-    pub fn disable_websocket(&self, key: &str) {
-        self.update_at(key, Instant::now(), |session| {
-            session.state = TransportState::Http;
-        });
     }
 
     pub fn websocket_succeeded(&self, key: &str) {
@@ -1415,64 +1406,52 @@ impl CodexDirectWsHttpTransport {
                     }
                 };
 
-                match msg {
-                    WsMessage::Text(text) => {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let ev_type = extract_ws_event_type(trimmed);
-                        let is_terminal = matches!(
-                            ev_type.as_deref(),
-                            Some(
-                                "response.completed"
-                                    | "response.done"
-                                    | "response.incomplete"
-                                    | "response.failed"
-                                    | "error"
-                            )
-                        );
-                        let sse_frame = match ev_type.as_deref() {
-                            Some(t) => format!("event: {t}\ndata: {trimmed}\n\n"),
-                            None => format!("data: {trimmed}\n\n"),
-                        };
-                        let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
-                        if is_terminal {
-                            if !cancel_sent
-                                && matches!(
-                                    ev_type.as_deref(),
-                                    Some(
-                                        "response.completed"
-                                            | "response.done"
-                                            | "response.incomplete"
-                                    )
-                                )
-                            {
-                                pool.park_idle(socket_key, socket).await;
-                            } else {
-                                socket.client.send_close().await;
-                            }
-                            return;
-                        }
-                        if sent.is_err() {
-                            break;
-                        }
-                    }
-                    WsMessage::Binary(bin) => {
-                        if let Ok(text) = std::str::from_utf8(&bin) {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                let sse = format!("data: {trimmed}\n\n");
-                                if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                let text = match &msg {
+                    WsMessage::Text(text) => text.as_str(),
+                    WsMessage::Binary(bin) => match std::str::from_utf8(bin) {
+                        Ok(text) => text,
+                        Err(_) => continue,
+                    },
                     WsMessage::Close => {
                         socket.client.send_close().await;
                         return;
                     }
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let ev_type = extract_ws_event_type(trimmed);
+                let is_terminal = matches!(
+                    ev_type.as_deref(),
+                    Some(
+                        "response.completed"
+                            | "response.done"
+                            | "response.incomplete"
+                            | "response.failed"
+                            | "error"
+                    )
+                );
+                let sse_frame = match ev_type.as_deref() {
+                    Some(t) => format!("event: {t}\ndata: {trimmed}\n\n"),
+                    None => format!("data: {trimmed}\n\n"),
+                };
+                let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
+                if is_terminal {
+                    if !cancel_sent
+                        && matches!(
+                            ev_type.as_deref(),
+                            Some("response.completed" | "response.done" | "response.incomplete")
+                        )
+                    {
+                        pool.park_idle(socket_key, socket).await;
+                    } else {
+                        socket.client.send_close().await;
+                    }
+                    return;
+                }
+                if sent.is_err() {
+                    break;
                 }
             }
 
@@ -1534,14 +1513,16 @@ impl CodexDirectWsHttpTransport {
                         return Err(GatewayError::Upstream("codex http sse cancelled".to_owned()));
                     }
                     res = timeout(first_byte_timeout, send_fut) => {
-                        res.map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                        res.map_err(|_| GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned()))?
                            .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?
                     }
                 }
             }
             None => timeout(first_byte_timeout, send_fut)
                 .await
-                .map_err(|_| GatewayError::Upstream("codex http first-byte timeout".to_owned()))?
+                .map_err(|_| {
+                    GatewayError::UpstreamTimeout("codex http first-byte timeout".to_owned())
+                })?
                 .map_err(|e| GatewayError::Upstream(format!("codex http send: {e}")))?,
         };
 
@@ -1552,92 +1533,6 @@ impl CodexDirectWsHttpTransport {
             HeaderValue::from_static("http-sse"),
         );
         let body = spawn_reqwest_channel_stream(resp, stream_idle_timeout, cancel);
-        Ok(CodexUpstreamResponse {
-            status,
-            headers,
-            body,
-        })
-    }
-
-    /// Dispatches `/v1/images/generations` or `/v1/images/edits` directly (JSON or `stream: true` SSE),
-    /// stripping managed downstream headers and preserving image quota headers verbatim.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "direct WS/HTTP transport dispatch takes explicit URL, credentials, envelope, timeouts, and cancel token"
-    )]
-    pub async fn dispatch_images_direct(
-        &self,
-        base_url: &str,
-        path: &str,
-        access_token: Option<&str>,
-        chatgpt_account_id: Option<&str>,
-        inbound_headers: &HeaderMap,
-        body_bytes: Bytes,
-        first_byte_timeout: Duration,
-        stream_idle_timeout: Duration,
-    ) -> Result<CodexUpstreamResponse, GatewayError> {
-        let base = base_url.trim_end_matches('/');
-        let rel = if path.starts_with('/') {
-            path
-        } else {
-            "/v1/images/generations"
-        };
-        let url = format!("{base}{rel}");
-        let mut req = self
-            .http
-            .post(&url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::USER_AGENT,
-                gateway_platform::codex_oauth::DEFAULT_CODEX_USER_AGENT,
-            )
-            .header(
-                "originator",
-                gateway_platform::codex_oauth::DEFAULT_CODEX_ORIGINATOR,
-            )
-            .header(
-                "version",
-                gateway_platform::codex_oauth::DEFAULT_CODEX_VERSION,
-            )
-            .body(body_bytes);
-
-        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let auth = if tok.starts_with("Bearer ") {
-                tok.to_owned()
-            } else {
-                format!("Bearer {tok}")
-            };
-            req = req.header(http::header::AUTHORIZATION, auth);
-        }
-        if let Some(acct) = chatgpt_account_id.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header("chatgpt-account-id", acct);
-        }
-        for (name, value) in inbound_headers {
-            let lower = name.as_str().to_ascii_lowercase();
-            if is_managed_codex_header(&lower)
-                || matches!(
-                    lower.as_str(),
-                    "host" | "content-length" | "content-type" | "connection" | "transfer-encoding"
-                )
-            {
-                continue;
-            }
-            if matches!(
-                lower.as_str(),
-                "x-codex-image-turn-id" | "x-codex-turn-metadata" | "accept"
-            ) {
-                req = req.header(name.clone(), value.clone());
-            }
-        }
-
-        let resp = timeout(first_byte_timeout, req.send())
-            .await
-            .map_err(|_| GatewayError::Upstream("codex images first-byte timeout".to_owned()))?
-            .map_err(|e| GatewayError::Upstream(format!("codex images send: {e}")))?;
-
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let body = spawn_reqwest_channel_stream(resp, stream_idle_timeout, None);
         Ok(CodexUpstreamResponse {
             status,
             headers,
@@ -1988,9 +1883,13 @@ mod tests {
     }
 
     async fn write_server_ws_text(stream: &mut TcpStream, text: &str) {
+        write_server_ws_data(stream, OP_TEXT, text).await;
+    }
+
+    async fn write_server_ws_data(stream: &mut TcpStream, opcode: u8, text: &str) {
         let b = text.as_bytes();
         let mut frame = Vec::with_capacity(10 + b.len());
-        frame.push(0x80 | OP_TEXT);
+        frame.push(0x80 | opcode);
         if b.len() <= 125 {
             frame.push(b.len() as u8);
         } else if b.len() <= u16::MAX as usize {
@@ -2049,8 +1948,9 @@ mod tests {
                     &format!(r#"{{"type":"response.output_text.delta","delta":"turn-{turn}"}}"#),
                 )
                 .await;
-                write_server_ws_text(
+                write_server_ws_data(
                     &mut sock,
+                    if turn == 1 { OP_BINARY } else { OP_TEXT },
                     &format!(
                         r#"{{"type":"response.completed","response":{{"id":"resp-{turn}","status":"completed"}}}}"#
                     ),
@@ -2087,6 +1987,7 @@ mod tests {
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
         assert_eq!(r1.headers["x-request-id"], "upgrade-1");
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
+        assert!(String::from_utf8_lossy(&b1).contains("event: response.completed\n"));
 
         // Yield briefly so reader task parks the socket back into idle pool.
         tokio::time::sleep(Duration::from_millis(30)).await;

@@ -1,4 +1,4 @@
-//! The per-exit helper (kin-proxy, or Go kin-egress) — pure parts of
+//! The per-exit helper (kin-proxy, shipped as `kin-egress` too) — pure parts of
 //! `vm/egress.mjs`: container spec and digest (:1459-1544), bin fingerprint
 //! (:1565), inspect format (:1586-1607), cmdline ownership (:635-660), listen
 //! port pairs (:352, :696-751) and the process-runtime reuse decision
@@ -58,9 +58,14 @@ pub fn egress_rebuild_key(body: &str) -> String {
 /// `egressBinFingerprint(bin)`: first 16 hex of sha256(file bytes), `""` when unreadable.
 pub fn egress_bin_fingerprint(bin: &Path) -> String {
     match std::fs::read(bin) {
-        Ok(bytes) => hex::encode(Sha256::digest(&bytes))[..16].to_string(),
+        Ok(bytes) => egress_fingerprint(&bytes),
         Err(_) => String::new(),
     }
+}
+
+/// The form `egress.binfp` and the `kin.egress.bin` label use: first 16 hex of sha256.
+pub fn egress_fingerprint(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))[..16].to_string()
 }
 
 /// Inputs of `egressContainerSpec`.
@@ -155,31 +160,6 @@ pub fn egress_container_spec(i: &ContainerSpecInput<'_>) -> EgressContainerSpec 
         args.push(a);
     }
     EgressContainerSpec { name, digest, args }
-}
-
-/// `parseEgressInspect(name, r)` on CLI output (`None` = no such container).
-pub fn parse_egress_inspect(
-    ok: bool,
-    stdout: &str,
-    stderr: &str,
-) -> Result<Option<EgressContainerState>, String> {
-    if !ok {
-        let e = stderr.to_lowercase();
-        if e.contains("no such object") || e.contains("no such container") {
-            return Ok(None);
-        }
-        return Err("egress_container_inspect_unavailable".into());
-    }
-    let f: Vec<&str> = stdout.trim().split('|').collect();
-    let g = |i: usize| f.get(i).copied().unwrap_or("");
-    Ok(Some(EgressContainerState {
-        running: g(0) == "true",
-        restarting: g(1) == "true",
-        pid: g(2).trim().parse().unwrap_or(0),
-        digest: g(3).trim().to_string(),
-        bin: g(4).trim().to_string(),
-        reload: g(5).trim().to_string(),
-    }))
 }
 
 /// `egressContainerHealthy(info)`: running and not in a restart loop.

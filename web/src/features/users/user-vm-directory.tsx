@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import type { PanelRole } from '@/types/panel-auth'
 import type { UserVmEntry, UserVmRow } from '@/types/panel-users'
 import type { Vm } from '@/types/panel-vm'
 import {
@@ -47,6 +46,7 @@ import {
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { userVmDirectoryQueryOptions } from '@/features/users/queries'
+import { roleLabel } from '@/features/users/role-options'
 import { USER_VM_PAGE_SIZES } from '@/features/users/user-vm-search'
 
 /** VMs shown before a row collapses the rest behind `+N`. */
@@ -54,12 +54,6 @@ export const VM_CHIP_LIMIT = 20
 
 const COARSE_HIT =
   'relative inline-flex min-h-6 cursor-pointer items-center focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
-
-const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
-  super: '运维',
-  user: '租户',
-}
 
 function vmState(vm: UserVmEntry): { dot: string; label: string } {
   if (!vm.has_token) return { dot: 'bg-muted-foreground/40', label: '无凭证' }
@@ -82,7 +76,7 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             aria-label={`Gemini ${label}，查看环境 ID`}
             className={cn(
               COARSE_HIT,
-              'gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted'
+              'gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted max-md:px-2.5'
             )}
           >
             <span className='rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground'>
@@ -120,7 +114,7 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             params={{ id: vm.id }}
             className={cn(
               COARSE_HIT,
-              'gap-1.5 rounded-l-md px-1.5 py-0.5 hover:bg-muted'
+              'gap-1.5 rounded-l-md px-1.5 py-0.5 hover:bg-muted max-md:min-h-11 max-md:px-2.5'
             )}
           >
             <span
@@ -154,7 +148,7 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             aria-label={`查看 ${label} 详情与状态`}
             className={cn(
               COARSE_HIT,
-              'min-w-6 justify-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-muted hover:text-foreground'
+              'min-w-6 justify-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-muted hover:text-foreground max-md:min-w-11'
             )}
           >
             <Info className='size-3' aria-hidden='true' />
@@ -197,7 +191,7 @@ function VmChips({ vms }: { vms: UserVmEntry[] }) {
   const shown = expanded ? vms : vms.slice(0, VM_CHIP_LIMIT)
   const hidden = vms.length - shown.length
   return (
-    <div className='flex flex-wrap items-center gap-1'>
+    <div className='flex flex-wrap items-center gap-1 max-md:gap-2'>
       {shown.map((vm) => (
         <VmChip key={`${vm.kind}:${vm.id}`} vm={vm} />
       ))}
@@ -234,7 +228,7 @@ function RoleCell({ row }: { row: UserVmRow }) {
   }
   return (
     <div className='flex items-center gap-1.5'>
-      <span>{ROLE_LABELS[row.role] ?? row.role}</span>
+      <span>{roleLabel(row.role)}</span>
       {row.enabled === false ? <Badge variant='secondary'>已停用</Badge> : null}
     </div>
   )
@@ -249,7 +243,7 @@ export function UserVmRowsTable({ rows }: { rows: UserVmRow[] }) {
       aria-label='用户与虚拟机列表'
       className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&_[data-slot=table-container]]:overflow-visible'
     >
-      <Table>
+      <Table className='m-cards'>
         <caption className='sr-only'>用户与虚拟机列表</caption>
         <TableHeader>
           <TableRow>
@@ -269,16 +263,20 @@ export function UserVmRowsTable({ rows }: { rows: UserVmRow[] }) {
           {rows.length ? (
             rows.map((row) => (
               <TableRow key={row.user_id} data-user-row={row.user_id}>
-                <TableCell className='align-top'>
+                <TableCell data-m='head' className='align-top'>
                   <UserCell row={row} />
                 </TableCell>
-                <TableCell className='align-top'>
+                <TableCell data-m='end' className='align-top'>
                   <RoleCell row={row} />
                 </TableCell>
-                <TableCell className='text-end align-top tabular-nums'>
+                <TableCell
+                  data-m='full'
+                  data-label='虚拟机数'
+                  className='text-end align-top tabular-nums'
+                >
                   {row.vm_count}
                 </TableCell>
-                <TableCell className='align-top'>
+                <TableCell data-m='full' className='align-top'>
                   <VmChips vms={row.vms} />
                 </TableCell>
               </TableRow>

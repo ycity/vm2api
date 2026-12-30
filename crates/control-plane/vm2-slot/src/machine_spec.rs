@@ -181,43 +181,42 @@ fn normalize_kernel_value(v: Option<&JsValue>) -> String {
     }
 }
 
-/// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
+/// `routing.vm.default_computer_os` when absent or legacy/invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_trim(raw?).to_lowercase().as_str() {
-        "macos" | "darwin" => Some("macos"),
         "linux" => Some("linux"),
-        "windows" | "win32" => Some("windows"),
-        "auto" => Some("auto"),
         _ => None,
     }
 }
 
-/// Concrete computer system (`auto` excluded) → `machine_profile.os_family`.
-pub fn computer_os_family(os: &str) -> &'static str {
-    match os {
-        "macos" => "darwin",
-        "windows" => "win32",
-        _ => "linux",
+/// Legacy compatibility helper for reading persisted `vms/*.json`, `routing.json`, and
+/// exported packages: maps `"linux"` and retired 3-OS values (`macos`/`darwin`/`windows`/
+/// `win32`/`auto`) to `"linux"`, returning `None` for unrecognized values.
+pub fn coerce_legacy_computer_os(raw: Option<&str>) -> Option<&'static str> {
+    match js_trim(raw?).to_lowercase().as_str() {
+        "linux" | "macos" | "darwin" | "windows" | "win32" | "auto" => Some("linux"),
+        _ => None,
     }
 }
 
-/// `machine_profile.os_family` → concrete computer system.
-pub fn computer_os_of_family(family: &str) -> &'static str {
-    match family {
-        "darwin" => "macos",
-        "win32" => "windows",
-        _ => "linux",
-    }
+/// Concrete computer system → `machine_profile.os_family` (locked to `"linux"`).
+pub fn computer_os_family(_os: &str) -> &'static str {
+    "linux"
+}
+
+/// `machine_profile.os_family` → concrete computer system (locked to `"linux"`).
+pub fn computer_os_of_family(_family: &str) -> &'static str {
+    "linux"
 }
 
 /// The fields of `normalizeVmConfig(routing.vm)` a create reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmConfig {
     pub default_runtime: String,
-    /// `macos | linux | windows | auto` (`routing.vm.default_computer_os`, default `macos`).
+    /// `routing.vm.default_computer_os` (locked to `"linux"`).
     pub default_computer_os: String,
     pub default_kernel: String,
     pub memory: String,
@@ -239,7 +238,7 @@ pub fn normalize_vm_config(raw: Option<&JsValue>) -> VmConfig {
             Some(r @ ("docker" | "kvm")) => r.to_string(),
             _ => "docker".into(),
         },
-        default_computer_os: normalize_computer_os(
+        default_computer_os: coerce_legacy_computer_os(
             src.get("default_computer_os").and_then(JsValue::as_str),
         )
         .unwrap_or(DEFAULT_COMPUTER_OS)
@@ -374,6 +373,43 @@ pub fn resolve_machine_spec(
     m.set("smbios", smbios);
     m.set("disk_serial", disk_serial_of(r));
     Ok(m)
+}
+
+/// `ensureSlotSmbios(vm)`: fill a missing manufacturer / product / family with one catalog row,
+/// keeping an existing serial and uuid. `true` when the record changed.
+pub fn ensure_slot_smbios(vm: &mut JsObject, r: &dyn MachineRandom) -> bool {
+    if !vm.get("id").is_some_and(JsValue::truthy) {
+        return false;
+    }
+    let mut machine = match vm.get("machine") {
+        Some(JsValue::Object(o)) => o.clone(),
+        _ => JsObject::new(),
+    };
+    let current = match machine.get("smbios") {
+        Some(JsValue::Object(o)) => o.clone(),
+        _ => JsObject::new(),
+    };
+    let has = |k: &str| current.get(k).is_some_and(JsValue::truthy);
+    if has("manufacturer") && has("product") && has("family") {
+        return false;
+    }
+    let brand = SMBIOS_CATALOG[r.int_below(SMBIOS_CATALOG.len())];
+    let mut smbios = JsObject::new();
+    smbios.set("manufacturer", brand[0]);
+    smbios.set("product", brand[1]);
+    smbios.set("version", brand[2]);
+    smbios.set("family", brand[3]);
+    match current.get("serial").filter(|v| v.truthy()) {
+        Some(v) => smbios.set("serial", v.clone()),
+        None => smbios.set("serial", serial_of(r)),
+    }
+    match current.get("uuid").filter(|v| v.truthy()) {
+        Some(v) => smbios.set("uuid", v.clone()),
+        None => smbios.set("uuid", r.uuid()),
+    }
+    machine.set("smbios", smbios);
+    vm.set("machine", machine);
+    true
 }
 
 /// `regenerateMachineIdentity(machine)` (machine-spec.mjs:422): sizing kept, new

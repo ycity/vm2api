@@ -12,7 +12,7 @@ use super::{
 };
 use crate::error::{CragError, CragResult};
 use crate::fsx;
-use crate::host_id::{normalize_device_uuid, uuid_to_host_id};
+use crate::host_id::uuid_to_host_id;
 use crate::js;
 use crate::license::LicenseView;
 use serde_json::{Map, Value, json};
@@ -897,11 +897,6 @@ impl HostSubscription {
             .map(|_| ())
     }
 
-    /// `resolveDeviceUuid(input)`.
-    pub fn resolve_device_uuid(input: &str) -> Option<String> {
-        normalize_device_uuid(input).and_then(|_| uuid_to_host_id(input))
-    }
-
     /// `renewalProof()`.
     pub async fn renewal_proof(&self) -> CragResult<String> {
         let host_id = self.identity()?;
@@ -1242,6 +1237,11 @@ impl HostSubscription {
 
     /// `recover({ useCurrentPackage })`: resume an interrupted redemption / roster change.
     pub async fn recover(&self, use_current_package: bool) -> CragResult<()> {
+        // Startup and leader takeover: a guest another process failed to deliver to is still
+        // fenced on the old grant, and nothing here remembers it. The next retry pass checks
+        // every running local KVM guest against its own state (#4793).
+        self.lock().kvm_reconcile_due = true;
+        self.host.forget_kvm_publications();
         let p = &self.paths;
         if !fsx::exists(&p.intent_file)
             && !fsx::exists(&p.roster_intent_file)

@@ -50,6 +50,37 @@ pub const HOLD_MAINTENANCE: &str = "maintenance";
 pub const HOLD_PROXY: &str = "proxy_cooldown";
 const HOLD_REASONS: &[(&str, &str)] = &[(HOLD_MAINTENANCE, "维护中"), (HOLD_PROXY, "代理异常")];
 
+/// Panel tags are caller-chosen and reusable, including across overlapping drains.
+pub fn panel_hold_id(hold: &JsValue) -> Option<&str> {
+    if hold.get("reason")?.as_str()? != HOLD_MAINTENANCE {
+        return None;
+    }
+    hold.get("detail")?.get("panel_hold_id")?.as_str()
+}
+
+pub fn runtime_hold_tag(hold: &JsValue) -> Option<&str> {
+    if hold.get("reason")?.as_str()? != HOLD_MAINTENANCE || panel_hold_id(hold).is_some() {
+        return None;
+    }
+    hold.get("detail")?
+        .get("tag")?
+        .as_str()
+        .filter(|tag| tag.starts_with("slot-runtime:"))
+}
+
+/// Also used when an orphaned runtime hold is reaped after a restart.
+pub(crate) fn take_suspended_panel_hold(vm: &mut JsObject) -> Option<JsValue> {
+    let runtime = runtime_hold_tag(vm.get("schedule_hold")?)?;
+    let saved = vm.get("suspended_panel_hold")?;
+    if saved.get("runtime_tag")?.as_str()? != runtime {
+        return None;
+    }
+    let hold = saved.get("hold")?.clone();
+    panel_hold_id(&hold)?;
+    vm.remove("suspended_panel_hold");
+    Some(hold)
+}
+
 /// Who may lift 不可调度.
 pub const CLEAR_BY: &[&str] = &[
     "operator",
@@ -286,6 +317,37 @@ pub fn derive_schedule_fields(vm: &mut JsObject, preserve_status: bool) {
     }
 }
 
+/// True when the slot is in `lifecycle.state == "retiring"`.
+pub fn is_retiring(vm: &JsObject) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+        == Some("retiring")
+}
+
+/// True when the slot is in `lifecycle.state == "quarantined"`.
+pub fn is_quarantined(vm: &JsObject) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+        == Some("quarantined")
+}
+
+/// A quarantined or retiring slot keeps its `unschedulable` against every path except the
+/// lifecycle judge itself (`by = "lifecycle"`) and an operator credential import
+/// (`by = "credential_import"`).
+pub fn lifecycle_locked(vm: &JsObject, by: Option<&str>) -> bool {
+    match vm
+        .get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(JsValue::as_str)
+    {
+        Some("retiring") => true,
+        Some("quarantined") => !matches!(by, Some("lifecycle" | "credential_import")),
+        _ => false,
+    }
+}
+
 /// `applyScheduleOff(vm, off, { reason, now, preserveStatus })`.
 pub fn apply_schedule_off(
     vm: &mut JsObject,
@@ -311,7 +373,7 @@ pub fn apply_schedule_off(
         // `exit_released:` marker of a slot that still has no exit (Node drops every
         // `unschedulable`); only an explicit bind / allocate clears it.
         if !keeps_exit_released_marker(vm) {
-            vm.remove("unschedulable");
+            remove_unschedulable(vm, now_ms);
         }
         clear_pending_auto_stop(vm);
     }
@@ -328,6 +390,21 @@ pub fn keeps_exit_released_marker(vm: &JsObject) -> bool {
                 && str_or_empty(u.get("detail"))
                     .starts_with(crate::exit_control::EXIT_RELEASED_PREFIX)
         })
+}
+
+/// Drop `unschedulable`. A SIWC slot has no Codex credential to serve with, so whatever marker is
+/// lifted (start failure, missing exit, operator switch) it falls back to `no_credential`.
+fn remove_unschedulable(vm: &mut JsObject, now_ms: i64) {
+    let kept = str_or_empty(vm.get("unschedulable").and_then(|u| u.get("reason")));
+    if !crate::siwc::is_siwc_slot(vm) {
+        vm.remove("unschedulable");
+    } else if kept != "no_credential" {
+        let mut u = JsObject::new();
+        u.set("reason", "no_credential");
+        u.set("detail", JsValue::Null);
+        u.set("at", iso_from_ms(now_ms));
+        vm.set("unschedulable", u);
+    }
 }
 
 fn clear_pending_auto_stop(vm: &mut JsObject) {
@@ -382,7 +459,7 @@ pub fn apply_clear_unschedulable(
     {
         return Ok(());
     }
-    vm.remove("unschedulable");
+    remove_unschedulable(vm, now_ms);
     clear_pending_auto_stop(vm);
     stamp(vm, now_ms);
     derive_schedule_fields(vm, true);
@@ -423,7 +500,11 @@ pub fn apply_clear_hold(vm: &mut JsObject, reason: &str, tag: Option<&JsValue>, 
             return;
         }
     }
-    vm.remove("schedule_hold");
+    if let Some(previous) = take_suspended_panel_hold(vm) {
+        vm.set("schedule_hold", previous);
+    } else {
+        vm.remove("schedule_hold");
+    }
     stamp(vm, now_ms);
     derive_schedule_fields(vm, true);
 }

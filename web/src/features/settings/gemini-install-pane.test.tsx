@@ -9,7 +9,6 @@ import {
 import {
   GeminiInstallPane,
   GeminiTestPanelFallback,
-  resolveGeminiDefaultGoogleSearch,
 } from './gemini-install-pane'
 import {
   classifyMaintenanceSubmitError,
@@ -19,7 +18,6 @@ import {
   type MaintenanceSnapshot,
   type MaintenanceStatus,
 } from './gemini-maintenance'
-import { routingQueryOptions } from './queries'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
@@ -207,11 +205,16 @@ test('warns and displays version-pinned prepare-gemini command when host bundle 
       ],
     })
   )
-  expect(html).toContain('宿主机 Gemini 维护组件版本落后')
+  expect(html).toContain('宿主组件需要更新')
   expect(html).toContain('v1.5.094')
   expect(html).toContain('v1.5.114')
   expect(html).toContain(
-    'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh | sudo bash -s -- prepare-gemini --dir /opt/vm2api'
+    'curl -fsSL https://raw.githubusercontent.com/dofastted/vm2api/v1.5.114/deploy/install.sh -o deploy/install.sh.new'
+  )
+  expect(html).toContain('请先同步 v1.5.114 源码')
+  expect(html).toContain('echo 1.5.114 &gt; VERSION')
+  expect(html).toContain(
+    'bash /opt/vm2api/deploy/install.sh prepare-gemini --dir /opt/vm2api'
   )
   expect(html).toContain('宿主维护组件版本')
   expect(html).toContain('gemini_host_bundle_outdated')
@@ -260,7 +263,7 @@ describe('classifyMaintenanceSubmitError', () => {
 })
 
 describe('CRAGGemini one-click download and system install UI', () => {
-  function renderWithCatalog(status: MaintenanceStatus) {
+  function renderWithCatalog(status: MaintenanceStatus, subscribed = true) {
     const client = new QueryClient()
     client.setQueryData(maintenanceQueryOptions.queryKey, status)
     client.setQueryData(['panel', 'gemini-environments'], {
@@ -270,7 +273,7 @@ describe('CRAGGemini one-click download and system install UI', () => {
     client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
       products: {
         crag: { download_available: false },
-        craggemini: { download_available: true },
+        craggemini: { download_available: subscribed },
       },
     })
     client.setQueryData(artifactCatalogQueryKey('craggemini'), {
@@ -291,6 +294,12 @@ describe('CRAGGemini one-click download and system install UI', () => {
             'crag-license-public.pem': { size: 113, sha256: 'd'.repeat(64) },
             'manifest.json': { size: 3200, sha256: 'e'.repeat(64) },
           },
+        },
+        {
+          tag: 'payload-2026.12.05-gemini-0.6.12',
+          version: '0.6.12',
+          channel: 'stable',
+          assets: {},
         },
       ],
     })
@@ -337,117 +346,60 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(bootstrapHtml).toContain('sudo bash install.sh')
   })
 
-  test('renders default Google Search card and reflects routing.gemini.default_google_search state', () => {
-    expect(resolveGeminiDefaultGoogleSearch(undefined)).toBe(true)
-    expect(
-      resolveGeminiDefaultGoogleSearch({
-        gemini: { default_google_search: false },
-      })
-    ).toBe(false)
-    expect(
-      resolveGeminiDefaultGoogleSearch({
-        gemini: { default_google_search: true },
-      })
-    ).toBe(true)
-
-    const renderWithDefaultSearch = (enabled: boolean) => {
-      const client = new QueryClient()
-      client.setQueryData(maintenanceQueryOptions.queryKey, baseSnapshot())
-      client.setQueryData(['panel', 'gemini-environments'], {
-        available: true,
-        environments: [],
-      })
-      client.setQueryData(routingQueryOptions().queryKey, {
-        gemini: { enabled: true, default_google_search: enabled },
-      })
-      try {
-        return renderToStaticMarkup(
-          <QueryClientProvider client={client}>
-            <GeminiInstallPane />
-          </QueryClientProvider>
-        )
-      } finally {
-        client.clear()
-      }
-    }
-
-    const offHtml = renderWithDefaultSearch(false)
-    expect(offHtml).toContain('默认联网搜索（Google Search）')
-    expect(offHtml).toContain('CRAGGemini 默认携带 Google 搜索')
-    expect(offHtml).toContain('已关闭')
-    expect(offHtml).toContain('aria-checked="false"')
-
-    const onHtml = renderWithDefaultSearch(true)
-    expect(onHtml).toContain('默认联网搜索（Google Search）')
-    expect(onHtml).toContain('已开启')
-    expect(onHtml).toContain('aria-checked="true"')
-  })
-
-  test('isolates default Google Search card with unknown state, disabled switch, and retry when routing fails while keeping maintenance and download mounted', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, retryOnMount: false } },
-    })
-    client.setQueryData(maintenanceQueryOptions.queryKey, baseSnapshot())
-    client.setQueryData(['panel', 'gemini-environments'], {
-      available: true,
-      environments: [],
-    })
-    client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
-      products: {
-        crag: { download_available: false },
-        craggemini: { download_available: true },
-      },
-    })
-    client.setQueryData(artifactCatalogQueryKey('craggemini'), {
-      product: 'craggemini',
-      arch: 'linux-amd64',
-      releases: [],
+  test('a host without a bundled release offers the versions of the subscription', () => {
+    const versions = (
+      overrides: Partial<MaintenanceSnapshot>,
+      subscribed = true
+    ) =>
+      renderWithCatalog(baseSnapshot(overrides), subscribed).split(
+        '>版本</h3>'
+      )[1]
+    const updateButton = (html: string) =>
+      /<button[^>]*>(?=(?:(?!<\/button>).)*更新 CRAGGemini)/.exec(html)?.[0]
+    const payload = (version: string | null) => ({
+      state: version ? 'installed' : 'not_configured',
+      version,
+      cli_version: version ? '1.6.0' : null,
+      activation_required: false,
+      issue: null,
     })
 
-    // First: pending with no snapshot -> shows 读取中 and disabled switch, not 已开启.
-    const loadingHtml = renderToStaticMarkup(
-      <QueryClientProvider client={client}>
-        <GeminiInstallPane />
-      </QueryClientProvider>
+    // Two versions are newer; the newest is chosen without a click.
+    const older = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.11'),
+    })
+    expect(older).toContain('更新到')
+    expect(older).not.toContain('没有可更新的版本')
+    expect(updateButton(older)).toBeDefined()
+    expect(updateButton(older)).not.toContain('disabled=""')
+
+    // Nothing is installed: the version can be installed, not updated to.
+    const fresh = versions({
+      supports_remote_releases: true,
+      payload: payload(null),
+    })
+    expect(fresh).not.toContain('没有可更新的版本')
+    expect(updateButton(fresh)).toContain('disabled=""')
+
+    const newer = versions({
+      supports_remote_releases: true,
+      payload: payload('0.6.14'),
+    })
+    expect(newer).toContain('没有适合这台宿主的版本')
+    expect(updateButton(newer)).toContain('disabled=""')
+
+    const unsubscribed = versions(
+      { supports_remote_releases: true, payload: payload('0.6.11') },
+      false
     )
-    expect(loadingHtml).toContain('宿主状态与维护')
-    expect(loadingHtml).toContain('CRAGGemini 一键下载与安装')
-    expect(loadingHtml).toContain('读取中')
-    expect(loadingHtml).toMatch(
-      /<button[^>]*disabled=""[^>]*id="gemini-default-google-search"/
+    expect(unsubscribed).toContain('订阅 CRAGGemini 后可以在这里选择版本')
+    expect(updateButton(unsubscribed)).toContain('disabled=""')
+
+    // A host that only takes local packages is not offered downloads.
+    expect(versions({ payload: payload('0.6.12') })).toContain(
+      '没有可更新的版本'
     )
-
-    // Next: routing GET fails (e.g. 503) with no snapshot -> 状态未知, switch disabled, retry alert shown.
-    client
-      .getQueryCache()
-      .build(client, { queryKey: routingQueryOptions().queryKey })
-      .setState({
-        status: 'error',
-        error: new ApiError('HTTP 503', 503),
-        data: undefined,
-        fetchStatus: 'idle',
-        errorUpdatedAt: Date.now(),
-        errorUpdateCount: 1,
-      })
-
-    try {
-      const errorHtml = renderToStaticMarkup(
-        <QueryClientProvider client={client}>
-          <GeminiInstallPane />
-        </QueryClientProvider>
-      )
-      expect(errorHtml).toContain('宿主状态与维护')
-      expect(errorHtml).toContain('CRAGGemini 一键下载与安装')
-      expect(errorHtml).toContain('状态未知')
-      expect(errorHtml).toContain('无法读取当前路由配置')
-      expect(errorHtml).toContain('重试')
-      expect(errorHtml).not.toContain('>已开启<')
-      expect(errorHtml).toMatch(
-        /<button[^>]*disabled=""[^>]*id="gemini-default-google-search"/
-      )
-    } finally {
-      client.clear()
-    }
   })
 
   test('GeminiTestPanelFallback renders form-section loading skeleton with status semantics', () => {
@@ -467,6 +419,13 @@ describe('CRAGGemini one-click download and system install UI', () => {
       baseSnapshot({
         host_bundle_version: '0.1.0',
         control_plane_version: '0.2.0',
+        checks: [
+          {
+            id: 'host_bundle',
+            state: 'warning',
+            code: 'gemini_host_bundle_outdated',
+          },
+        ],
       })
     )
     try {
@@ -480,5 +439,80 @@ describe('CRAGGemini one-click download and system install UI', () => {
     } finally {
       driftClient.clear()
     }
+  })
+})
+
+describe('host component sync', () => {
+  const COMMAND = 'prepare-gemini --dir /opt/vm2api'
+  const render = (
+    host_sync: Partial<NonNullable<MaintenanceSnapshot['host_sync']>>
+  ) =>
+    renderStatus(
+      baseSnapshot({
+        host_bundle_version: '2.0.276',
+        control_plane_version: '2.0.280',
+        host_sync: {
+          state: 'current',
+          reason: null,
+          runtime: 'current',
+          stage: null,
+          phase: null,
+          gave_up: false,
+          queued_update: false,
+          queue_error: null,
+          ...host_sync,
+        },
+      })
+    )
+
+  test('shows progress, completion and waiting for an idle host', () => {
+    const syncing = render({
+      state: 'syncing',
+      phase: 'installing',
+      queued_update: true,
+    })
+    expect(syncing).toContain('正在同步宿主组件')
+    expect(syncing).toContain('接着更新 CRAGGemini')
+    expect(syncing).not.toContain('立即同步')
+    expect(render({})).toContain('已同步')
+    const waiting = render({ state: 'waiting_idle', runtime: 'pending' })
+    expect(waiting).toContain('待同步')
+    expect(waiting).toContain('不会强制中断请求')
+    expect(waiting).not.toContain(COMMAND)
+  })
+
+  test('explains a failure and keeps the manual command', () => {
+    const failed = render({
+      state: 'failed',
+      reason: 'gemini_maintenance_sync_download_failed',
+      gave_up: true,
+      queue_error: 'gemini_maintenance_sync_download_failed',
+    })
+    expect(failed).toContain('宿主组件下载或校验失败')
+    expect(failed).toContain('已停止自动重试')
+    expect(failed).toContain('CRAGGemini 没有更新')
+    expect(failed).toContain('立即同步')
+    expect(failed).toContain(COMMAND)
+  })
+
+  test('asks an old host for one last manual sync', () => {
+    const manual = render({
+      state: 'manual',
+      reason: 'gemini_host_sync_unsupported',
+    })
+    expect(manual).toContain('最后一次手动同步')
+    expect(manual).toContain(COMMAND)
+    expect(manual).not.toContain('立即同步')
+  })
+
+  test('does not ask for a bootstrap while the sync restarts the service', () => {
+    const html = renderStatus({
+      available: false,
+      bootstrap_required: true,
+      code: 'gemini_maintenance_unavailable',
+      host_syncing: true,
+    })
+    expect(html).toContain('正在同步宿主组件')
+    expect(html).not.toContain(GEMINI_LOCAL_PREPARE_COMMAND)
   })
 })

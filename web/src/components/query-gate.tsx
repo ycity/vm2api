@@ -1,5 +1,4 @@
 import { ApiError } from '@/lib/api'
-import { handleServerError } from '@/lib/handle-server-error'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -71,14 +70,11 @@ export function QueryGate({
     Boolean(staleError) &&
     !(staleError instanceof ApiError && staleError.status === 401)
 
-  if (!isPlaceholderData && !showStaleAlert) {
-    return children
-  }
-
+  // 提示条出现或消失时 children 的位置不变，里面打开的抽屉和没保存的草稿不会重新挂载。
   return (
-    <div className='space-y-3'>
+    <>
       {showStaleAlert ? (
-        <Alert variant='default'>
+        <Alert variant='default' className='mb-3'>
           <AlertDescription className='flex w-full flex-wrap items-center justify-between gap-2 text-xs'>
             <span>数据可能已过期 · 重试中</span>
             {onRetry ? (
@@ -113,10 +109,6 @@ export function QueryGate({
       ) : (
         children
       )}
-    </div>
+    </>
   )
-}
-
-export function toastQueryError(error: unknown) {
-  handleServerError(error)
 }

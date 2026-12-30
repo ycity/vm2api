@@ -10,6 +10,7 @@ import type {
   SchedulerPoolMemberInput,
 } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
+import type { StatusTone } from '@/types/status'
 import {
   AlertTriangle,
   Ban,
@@ -29,7 +30,11 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import { restrictReasonLabel, unavailableReasonLabel } from '@/lib/vm-status'
+import {
+  poolStatus,
+  restrictReasonLabel,
+  unavailableReasonLabel,
+} from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -58,10 +63,13 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { StatusMark } from '@/components/status-mark'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
+import { geminiSlot } from '@/features/vm/gemini-slot'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import { slotReason } from '@/features/vm/vm-brief-model'
 import { replacePoolMembers, unrestSchedulerNode } from './api'
 import { WeightTierBadge } from './pool-badges'
 import {
@@ -70,6 +78,7 @@ import {
   nodeKeyOf,
   normalizePromptMaskOverride,
   shouldResetPoolDraft,
+  toMemberInputs,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
@@ -83,7 +92,7 @@ export type CandidateNode = {
   runtime_kind: 'crag' | 'cli-node' | 'codex' | 'gemini' | 'api'
   dataplane?: string | null
   protocol?: string | null
-  weight_tier_mode: 'manual' | 'auto'
+  weight_tier_mode: 'manual' | 'auto' | 'fixed'
   base_weight_tier: number
   base_sub_weight: number
   inflight: number
@@ -95,11 +104,16 @@ export type CandidateNode = {
   cooldown_reason: string | null
 }
 
-export function toPercentUsed(value: number | null | undefined): number | null {
+export function toPercentUsed(
+  value: number | null | undefined,
+  source: 'vm' | 'member' = 'vm'
+): number | null {
   if (value == null) return null
   const n = Number(value)
   if (!Number.isFinite(n)) return null
-  return Math.round(n <= 1 ? n * 100 : n)
+  // 成员 *_pct 的 1 表示 1%，VM utilization 的 1 表示 100%。保留旧版小数比例兼容。
+  const isRatio = n < 1 || (n === 1 && source === 'vm')
+  return Math.round(isRatio ? n * 100 : n)
 }
 
 export const shouldResetPoolMembersDraft = shouldResetPoolDraft
@@ -147,9 +161,20 @@ export function buildCandidates(
       runtime_kind,
       dataplane,
       protocol: codex ? 'openai' : 'anthropic',
-      weight_tier_mode: vm.schedule_level_mode === 'manual' ? 'manual' : 'auto',
-      base_weight_tier:
-        Number.isInteger(lvl) && lvl >= 1 && lvl <= 10 ? lvl : 5,
+      weight_tier_mode:
+        codex && vm.schedule_level_mode === 'manual'
+          ? 'auto'
+          : (vm.schedule_level_mode ?? 'auto'),
+      base_weight_tier: codex
+        ? (vm.schedule_level_mode ?? 'auto') === 'auto' &&
+          Number.isInteger(lvl) &&
+          lvl >= 1 &&
+          lvl <= 7
+          ? lvl
+          : 1
+        : Number.isInteger(lvl) && lvl >= 1 && lvl <= 10
+          ? lvl
+          : 5,
       base_sub_weight: Number(vm.weight) > 0 ? Number(vm.weight) : 10,
       inflight: Number(vm.inflight) || 0,
       max_concurrency: Number(vm.max_concurrency) || 0,
@@ -229,21 +254,6 @@ export function buildCandidates(
   return out
 }
 
-function toMemberInputs(
-  members: SchedulerPoolMember[]
-): SchedulerPoolMemberInput[] {
-  return members.map((m, index) => ({
-    node_type: m.node_type,
-    node_id: m.node_id,
-    enabled: m.enabled !== false,
-    member_role: m.member_role === 'standby' ? 'standby' : 'active',
-    weight_tier_override: m.weight_tier_override ?? null,
-    sub_weight_override: m.sub_weight_override ?? null,
-    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
-    member_order: Number.isFinite(m.member_order) ? m.member_order : index,
-  }))
-}
-
 function membersSnapshotKey(members: SchedulerPoolMember[]): string {
   return JSON.stringify(toMemberInputs(members))
 }
@@ -281,6 +291,22 @@ export function PoolMembersTab({
     () => new Map(candidates.map((c) => [c.node_key, c])),
     [candidates]
   )
+  // Google 成员的状态和原因直接用机器页列表的同一套计算，两处说法一致。
+  const geminiStatusMap = useMemo(() => {
+    const inventory = geminiQ.data
+    const now = Date.now()
+    const out = new Map<string, { tone: StatusTone; reason: string | null }>()
+    for (const env of inventory?.environments || []) {
+      const slot = geminiSlot(env, inventory)
+      const tone = poolStatus(slot)
+      const reason = slotReason(slot, now)
+      out.set(env.id, {
+        tone,
+        reason: reason === '正常' || tone.text.includes(reason) ? null : reason,
+      })
+    }
+    return out
+  }, [geminiQ.data])
 
   const [draft, setDraft] = useState<SchedulerPoolMember[]>(
     () => pool.members || []
@@ -372,11 +398,15 @@ export function PoolMembersTab({
     return draft.map((m) => {
       const key = m.node_key || nodeKeyOf(m.node_type, m.node_id)
       const c = candidateMap.get(key)
-      const baseTier = m.base_weight_tier ?? c?.base_weight_tier ?? 5
-      const effectiveTier =
-        m.weight_tier_override ?? m.effective_weight_tier ?? baseTier
+      const baseTier =
+        m.base_weight_tier ??
+        c?.base_weight_tier ??
+        (m.node_type === 'codex_vm' ? 1 : 5)
+      const override =
+        m.node_type === 'codex_vm' ? null : m.weight_tier_override
+      const effectiveTier = override ?? m.effective_weight_tier ?? baseTier
       const mode =
-        m.weight_tier_override != null
+        override != null
           ? 'manual'
           : (m.weight_tier_mode ?? c?.weight_tier_mode ?? 'auto')
       const conflict = analyzeMemberConflicts({
@@ -402,8 +432,10 @@ export function PoolMembersTab({
           10,
         inflight: m.inflight ?? c?.inflight ?? 0,
         maxConcurrency: m.max_concurrency ?? c?.max_concurrency ?? 0,
-        quota5h: toPercentUsed(m.quota_util_5h_pct ?? c?.quota_5h_pct ?? null),
-        quota7d: toPercentUsed(m.quota_util_7d_pct ?? c?.quota_7d_pct ?? null),
+        quota5h:
+          toPercentUsed(m.quota_util_5h_pct, 'member') ?? c?.quota_5h_pct,
+        quota7d:
+          toPercentUsed(m.quota_util_7d_pct, 'member') ?? c?.quota_7d_pct,
         sinkSeq: Number(m.sink_seq) || 0,
         cooldownUntil: m.cooldown_until_ms ?? c?.cooldown_until_ms ?? null,
         cooldownReason: m.cooldown_reason ?? c?.cooldown_reason ?? null,
@@ -463,7 +495,7 @@ export function PoolMembersTab({
   // 检测混用 auto 与 manual=5（PRD §4.2 混排标尺提示）
   const hasMixedAutoAndManual5 = useMemo(() => {
     const hasAuto = enriched.some(
-      (i) => i.member.weight_tier_override == null && i.weightMode !== 'manual'
+      (i) => i.weightMode === 'auto' || i.weightMode === 'auto_7d_reset'
     )
     const hasManual5 = enriched.some(
       (i) => i.weightMode === 'manual' && i.effectiveTier === 5
@@ -627,6 +659,10 @@ export function PoolMembersTab({
                     isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
                   const rowLabel =
                     row.member.name || row.candidate?.name || row.member.node_id
+                  const geminiStatus =
+                    row.member.node_type === 'gemini_env'
+                      ? geminiStatusMap.get(row.member.node_id)
+                      : undefined
                   const subWeightId = `pool-member-subweight-${safeDomToken(row.key)}`
                   return (
                     <div
@@ -650,7 +686,10 @@ export function PoolMembersTab({
                           <WeightTierBadge
                             tier={row.effectiveTier}
                             mode={row.weightMode}
-                            override={row.member.weight_tier_override != null}
+                            override={
+                              row.member.node_type !== 'codex_vm' &&
+                              row.member.weight_tier_override != null
+                            }
                           />
                           {row.sinkSeq > 0 ? (
                             <Badge
@@ -661,7 +700,7 @@ export function PoolMembersTab({
                               429 下沉 #{row.sinkSeq}
                             </Badge>
                           ) : null}
-                          {isCooling ? (
+                          {!geminiStatus && isCooling ? (
                             <Badge
                               variant='destructive'
                               className='text-[10px]'
@@ -670,7 +709,24 @@ export function PoolMembersTab({
                               冷却中
                             </Badge>
                           ) : null}
-                          {isRestricted && !isCooling ? (
+                          {geminiStatus ? (
+                            <span
+                              className='inline-block max-w-[260px] truncate align-middle'
+                              title={geminiStatus.reason ?? undefined}
+                            >
+                              <StatusMark
+                                tone={
+                                  geminiStatus.reason
+                                    ? {
+                                        ...geminiStatus.tone,
+                                        label: `${geminiStatus.tone.text} · ${geminiStatus.reason}`,
+                                      }
+                                    : geminiStatus.tone
+                                }
+                              />
+                            </span>
+                          ) : null}
+                          {!geminiStatus && isRestricted && !isCooling ? (
                             <Badge
                               variant='outline'
                               className='border-amber-500/50 bg-amber-500/15 text-[10px] text-amber-800 dark:text-amber-200'
@@ -679,7 +735,7 @@ export function PoolMembersTab({
                               受限 · {restrictReasonText}
                             </Badge>
                           ) : null}
-                          {isUnavailable ? (
+                          {!geminiStatus && isUnavailable ? (
                             <Badge
                               variant='destructive'
                               className='max-w-[260px] truncate text-[10px]'
@@ -740,34 +796,36 @@ export function PoolMembersTab({
 
                       {/* 行内编辑：权重等级覆盖 / sub_weight / active-standby / enabled */}
                       <div className='flex flex-wrap items-center gap-2'>
-                        <Select
-                          value={
-                            row.member.weight_tier_override == null
-                              ? 'inherit'
-                              : String(row.member.weight_tier_override)
-                          }
-                          onValueChange={(v) =>
-                            updateMember(row.key, {
-                              weight_tier_override:
-                                v === 'inherit' ? null : Number(v),
-                            })
-                          }
-                        >
-                          <SelectTrigger
-                            className='h-8 w-28 text-xs'
-                            aria-label={`权重等级覆盖：${rowLabel}`}
+                        {row.member.node_type !== 'codex_vm' && (
+                          <Select
+                            value={
+                              row.member.weight_tier_override == null
+                                ? 'inherit'
+                                : String(row.member.weight_tier_override)
+                            }
+                            onValueChange={(v) =>
+                              updateMember(row.key, {
+                                weight_tier_override:
+                                  v === 'inherit' ? null : Number(v),
+                              })
+                            }
                           >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value='inherit'>跟随节点</SelectItem>
-                            {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
-                              <SelectItem key={n} value={String(n)}>
-                                覆盖 T{n}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                            <SelectTrigger
+                              className='h-8 w-28 text-xs'
+                              aria-label={`权重等级覆盖：${rowLabel}`}
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value='inherit'>跟随节点</SelectItem>
+                              {[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map((n) => (
+                                <SelectItem key={n} value={String(n)}>
+                                  覆盖 T{n}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
 
                         <div className='flex items-center gap-1'>
                           <Label
@@ -835,7 +893,7 @@ export function PoolMembersTab({
                           }
                         >
                           <SelectTrigger
-                            className='h-8 w-24 text-xs'
+                            className='h-8 w-24 text-xs max-md:w-32'
                             aria-label={`成员角色：${rowLabel}`}
                           >
                             <SelectValue />
@@ -1065,7 +1123,7 @@ function AddMembersDialog({
               aria-pressed={typeFilter === key}
               onClick={() => setTypeFilter(key)}
               className={cn(
-                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors max-md:min-h-11 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                 typeFilter === key
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
@@ -1166,7 +1224,7 @@ function AddMembersDialog({
                         </Badge>
                       ) : null}
                     </div>
-                    <div className='font-mono text-[11px] text-muted-foreground'>
+                    <div className='font-mono text-[11px] text-muted-foreground max-md:wrap-anywhere'>
                       {node.node_key}
                       {node.email ? ` · ${node.email}` : ''}
                     </div>

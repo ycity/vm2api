@@ -5,6 +5,84 @@ use gateway_ir::{
 };
 use std::sync::Arc;
 
+#[test]
+fn gemini_native_keeps_pdf_inside_function_response_parts() {
+    use crate::api_direct::GeminiApiDirectBuilder;
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::gemini::GeminiWireParser;
+
+    let pdf = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyA+PgplbmRvYmoKJSVFT0YK";
+    let req = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false)
+        .parse_normalized(
+            &serde_json::to_vec(&json!({
+                "contents": [
+                    {"role": "user", "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}]},
+                    {"role": "model", "parts": [{"functionCall": {
+                        "id": "call-1", "name": "lookup", "args": {}
+                    }}]},
+                    {"role": "model", "parts": [{"functionResponse": {
+                        "id": "call-1",
+                        "name": "lookup", "response": {"ok": true},
+                        "parts": [{"inlineData": {"mimeType": "application/pdf", "data": pdf}}]
+                    }}]}
+                ]
+            }))
+            .unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+
+    for target in [TargetChannel::GeminiCrag, TargetChannel::GoogleAiPlan] {
+        let mut slot = SlotContext::new(target, "slot-pdf");
+        slot.account_id = CompactString::const_new("acct-pdf");
+        let built = GeminiNativeBuilder::default().fill(&draft, &slot).unwrap();
+        let contents = &built.payload.contents;
+        let top = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(top[0]["inlineData"]["mimeType"], "application/pdf");
+        assert_eq!(top[0]["inlineData"]["data"], pdf);
+
+        let function_response = contents
+            .iter()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .find_map(|part| part.get("functionResponse"))
+            .expect("functionResponse must remain in the user turn");
+        assert_eq!(
+            function_response["parts"][0]["inlineData"]["mimeType"],
+            "application/pdf"
+        );
+        assert_eq!(function_response["parts"][0]["inlineData"]["data"], pdf);
+        assert_eq!(
+            contents
+                .iter()
+                .filter_map(|content| content["parts"].as_array())
+                .flatten()
+                .filter(|part| part.get("functionResponse").is_some())
+                .count(),
+            1
+        );
+    }
+
+    let direct = GeminiApiDirectBuilder::default()
+        .fill(
+            &draft,
+            &SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "slot-pdf"),
+        )
+        .unwrap();
+    let direct_contents = &direct.payload.contents;
+    let direct_function_response = direct_contents
+        .iter()
+        .filter_map(|content| content["parts"].as_array())
+        .flatten()
+        .find_map(|part| part.get("functionResponse"))
+        .expect("direct functionResponse must remain in the user turn");
+    assert_eq!(
+        direct_function_response["parts"][0]["inlineData"]["data"],
+        pdf
+    );
+}
+
 /// Production entry (Gemini / OpenAI Chat / OpenAI Responses wire -> `GeminiNativeBuilder`):
 /// audio/video MIME aliases fold onto the Gemini set, Part-level `videoMetadata` /
 /// `mediaResolution` survive, CRAG keeps `audio/*` + `video/*` `inlineData`, and CRAG turns a
@@ -3557,4 +3635,152 @@ fn gemini_helium_and_alias_normalize_and_preserve_minimal_and_xhigh() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn admin_acp_reject_override_uses_admin_ceiling_per_turn() {
+    // #4579: admin `acp_overrides` reject wins over the default `truncate`, and the admin byte
+    // ceiling is used as configured (direct-CCPA workers carry > 190000 byte turns intact).
+    let single = |text_bytes: usize| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "a".repeat(text_bytes)));
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+    let admin = |max: u64| {
+        json!({ "gemini": { "acp_overrides": {
+            "max_acp_prompt_text_bytes": max,
+            "prompt_overflow_policy": "reject",
+        } } })
+    };
+    let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+    let draft = single(260_000);
+
+    assert!(GeminiNativeBuilder::default().fill(&draft, &ctx).is_ok());
+    assert!(
+        GeminiNativeBuilder::default()
+            .with_routing_acp_overrides(&admin(1_048_576))
+            .fill(&draft, &ctx)
+            .is_ok()
+    );
+
+    let err = GeminiNativeBuilder::default()
+        .with_routing_acp_overrides(&admin(200_000))
+        .fill(&draft, &ctx)
+        .unwrap_err();
+    let BuildError::InvalidDraft(msg) = err else {
+        panic!("expected InvalidDraft, got {err:?}");
+    };
+    assert!(
+        msg.contains("(260000)") && msg.contains("limit (200000, policy=Reject)"),
+        "{msg}"
+    );
+
+    // Reject is per user turn: history totalling > 200000 with every turn under it still passes.
+    let mut multi = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Gemini,
+        "gemini-3-pro",
+        true,
+    ));
+    multi
+        .items
+        .push(FlatItem::user_text(0, "a".repeat(150_000)));
+    multi
+        .items
+        .push(FlatItem::assistant_text(1, "b".repeat(150_000)));
+    multi
+        .items
+        .push(FlatItem::user_text(2, "c".repeat(150_000)));
+    multi.after_parse();
+    assert!(
+        GeminiNativeBuilder::default()
+            .with_routing_acp_overrides(&admin(200_000))
+            .fill(&AttemptDraft::from_shared(Arc::new(multi)), &ctx)
+            .is_ok()
+    );
+}
+
+#[test]
+fn legacy_acp_policy_reject_without_acp_overrides_is_unchanged() {
+    // No `acp_overrides`: the legacy `acp_policy` reject keeps its own ceiling and whole-payload
+    // check, for both plain and `/compact` requests.
+    let ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-1");
+    let build = |turns: &[(FlatRole, usize)], max: u64, compact: bool| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        for (i, (role, n)) in turns.iter().enumerate() {
+            let text = "a".repeat(*n);
+            req.items.push(match role {
+                FlatRole::User => FlatItem::user_text(i as u32, text),
+                _ => FlatItem::assistant_text(i as u32, text),
+            });
+        }
+        req.passthrough.extra_fields.insert(
+            "acp_policy".to_owned(),
+            json!({ "max_acp_prompt_text_bytes": max, "prompt_overflow_policy": "reject" }),
+        );
+        if compact {
+            req.passthrough
+                .extra_fields
+                .insert("is_compact".to_owned(), json!(true));
+        }
+        req.after_parse();
+        GeminiNativeBuilder::default().fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+    };
+
+    assert!(build(&[(FlatRole::User, 260_000)], 1_048_576, false).is_ok());
+    let compact = build(&[(FlatRole::User, 260_000)], 1_048_576, true).unwrap();
+    assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
+    let three = [
+        (FlatRole::User, 150_000),
+        (FlatRole::Assistant, 150_000),
+        (FlatRole::User, 150_000),
+    ];
+    assert!(matches!(
+        build(&three, 190_000, false),
+        Err(BuildError::InvalidDraft(_))
+    ));
+
+    // Admin `acp_overrides` and a legacy `acp_policy` together: the admin byte ceiling wins in
+    // both directions, for plain and `/compact` requests.
+    let both = |admin_max: u64, legacy_max: u64, compact: bool| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-3-pro",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "a".repeat(260_000)));
+        req.passthrough.extra_fields.insert(
+            "acp_policy".to_owned(),
+            json!({ "max_acp_prompt_text_bytes": legacy_max, "prompt_overflow_policy": "truncate" }),
+        );
+        if compact {
+            req.passthrough
+                .extra_fields
+                .insert("is_compact".to_owned(), json!(true));
+        }
+        req.after_parse();
+        let routing = json!({ "gemini": { "acp_overrides": {
+            "max_acp_prompt_text_bytes": admin_max,
+            "prompt_overflow_policy": "reject",
+        } } });
+        GeminiNativeBuilder::default()
+            .with_routing_acp_overrides(&routing)
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+    };
+    assert!(matches!(
+        both(200_000, 1_048_576, false),
+        Err(BuildError::InvalidDraft(_))
+    ));
+    assert!(both(1_048_576, 190_000, false).is_ok());
+    let compact = both(1_048_576, 190_000, true).unwrap();
+    assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
 }

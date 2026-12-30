@@ -32,14 +32,6 @@ fn get<'a>(v: Option<&'a JsValue>, key: &str) -> Option<&'a JsValue> {
     v.and_then(|v| v.get(key))
 }
 
-/// `a ?? b` on optional properties (`null` counts as nullish).
-fn nullish<'a>(a: Option<&'a JsValue>, b: Option<&'a JsValue>) -> Option<&'a JsValue> {
-    match a {
-        None | Some(JsValue::Null) => b,
-        some => some,
-    }
-}
-
 fn is_inherit_word(raw: &str) -> bool {
     matches!(raw, "" | "inherit" | "global" | "default" | "auto")
 }
@@ -119,6 +111,28 @@ pub fn resolve_crag_kernel_version(vm: &JsValue, routing: &JsValue) -> Option<&'
 pub fn is_crag_v2(vm: &JsValue, routing: &JsValue) -> bool {
     resolve_kernel_dataplane(vm, routing) == Some("crag")
         && resolve_crag_kernel_version(vm, routing) == Some("v2")
+}
+
+/// Whether CRAG v2 is the slot's inference kernel. Such a slot executes the CRAG tree a login only
+/// needs `claude` from.
+///
+/// The dataplane decides: the slot's own (or an alias), else the global one it inherits. The last
+/// kernel install and the runtime variant count only when neither names one: a kernel switch
+/// leaves both behind, so a slot moved back to `wrap` still carries its CRAG install.
+pub fn is_active_crag_slot(vm: &JsValue, routing: &JsValue) -> bool {
+    if is_codex_vm(vm) {
+        return false;
+    }
+    let mut plane = normalize_kernel_dataplane(vm.get("dataplane"), true);
+    if plane.is_empty() {
+        plane = normalize_kernel_dataplane(get(routing.get("inference"), "dataplane"), true);
+    }
+    if !plane.is_empty() {
+        return plane == "crag";
+    }
+    let word = |v: Option<&JsValue>| js_trim(&str_nullish(v)).to_lowercase();
+    word(get(vm.get("kernel_installation"), "kernel")) == "crag"
+        || word(get(vm.get("runtime"), "runtime_variant")) == "crag-v2"
 }
 
 /// `normalizeCragShmProfile(value, { inherit })`: `Some("")` = inherit, `None` = invalid.
@@ -346,13 +360,26 @@ pub fn normalize_session_slots(value: Option<&JsValue>, fallback: Option<&JsValu
 
 /// `resolveSessionSlots(vm, routing)`.
 pub fn resolve_session_slots(vm: &JsValue, routing: &JsValue) -> f64 {
-    normalize_session_slots(
-        nullish(
-            get(vm.get("policy"), "sessionSlots"),
-            vm.get("session_slots"),
-        ),
-        get(routing.get("inference"), "session_slots"),
-    )
+    let raw = super::json_bridge::to_serde(vm);
+    let key = vm2_core::routing::capacity::claude_key(&raw, None);
+    let table = routing
+        .get("capacity_defaults")
+        .map(super::json_bridge::to_serde);
+    let row = vm2_core::routing::capacity::plan_row(table.as_ref(), key);
+    let defaults = super::json_bridge::from_serde(&row["session_slots"]);
+    let slots =
+        vm2_core::routing::capacity::claude_sessions(&raw).map(super::json_bridge::from_serde);
+    normalize_session_slots(slots.as_ref(), Some(&defaults))
+}
+
+/// Requests that sessions returning to this slot may run above its own limit.
+pub fn sticky_overflow(vm: &JsValue, routing: &JsValue) -> f64 {
+    let key = vm2_core::routing::capacity::claude_key(&super::json_bridge::to_serde(vm), None);
+    let table = routing
+        .get("capacity_defaults")
+        .map(super::json_bridge::to_serde);
+    let row = vm2_core::routing::capacity::plan_row(table.as_ref(), key);
+    f64::from(vm2_core::routing::capacity::overflow(&row))
 }
 
 /// `isHeadlessBridgeSlot(vm, options)` (slot-capacity.mjs:128).

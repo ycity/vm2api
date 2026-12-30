@@ -54,6 +54,9 @@ pub trait SlotPatchRuntime: Send + Sync {
     async fn sync_auth_scheme(&self, vm: &Value, scheme: &str) -> Result<(), String>;
     /// `projectSlotKernelConfig(vm)` after a timezone change → `changed` (kernel hot-reloads it).
     async fn project_kernel_config(&self, vm: &Value) -> bool;
+    async fn sync_account_warm(&self, _id: &str) -> Value {
+        json!({"status":"unsupported"})
+    }
     /// `pushLiveSlotTimezoneSync` for a running KVM slot.
     async fn push_live_timezone(&self, vm: &Value);
     /// `syncVmTimezoneFromProxy(..., { force: true, persist })` → `Ok(zone)` / `Err(reason)`.
@@ -67,7 +70,14 @@ pub trait SlotPatchRuntime: Send + Sync {
     /// `proxyPool.snapshot().proxies` row (for the AFO `proxy_id` checks).
     fn proxy_row(&self, proxy_id: &str) -> Option<Value>;
     /// Explicit exit rebind (`proxyPool.bind` + `bindVmProxy`, audited) or unbind (`None`).
-    async fn rebind_exit(&self, vm_id: &str, proxy_id: Option<&str>) -> Result<(), String>;
+    /// `degraded_switch`: bind only while the `degraded_pool_ids` list allows this proxy, checked
+    /// under the lock that binds; otherwise `Err("degraded_pool_changed")` and nothing changes.
+    async fn rebind_exit(
+        &self,
+        vm_id: &str,
+        proxy_id: Option<&str>,
+        degraded_switch: bool,
+    ) -> Result<(), String>;
     /// `panelUsers.getById(id)` exists.
     fn user_exists(&self, id: &str) -> bool;
     /// `afoBackendModeStore.getConfig()`.
@@ -177,15 +187,29 @@ fn parse_active_hours(raw: &Value) -> Result<Value, String> {
 }
 
 /// `parseScheduleLevelInput(value)`.
-pub(crate) fn parse_schedule_level(v: &Value) -> Result<Value, String> {
+pub(crate) fn parse_schedule_level(v: &Value, is_codex: bool) -> Result<Value, String> {
     if v.is_null() || trim(&super::js::string(Some(v))).to_lowercase() == "auto" {
         return Ok(Value::Null);
+    }
+    if is_codex {
+        return Err("Codex schedule_level is managed automatically".into());
     }
     let n = number(Some(v));
     if n.fract() != 0.0 || !(1.0..=10.0).contains(&n) {
         return Err("schedule_level must be an integer from 1 to 10, null, or \"auto\"".into());
     }
     Ok(num(n))
+}
+
+#[test]
+fn single_slot_priorities_are_read_only_for_codex() {
+    for level in [json!(1), json!(7), json!("10")] {
+        assert!(parse_schedule_level(&level, true).is_err());
+        assert!(parse_schedule_level(&level, false).is_ok());
+    }
+    for level in [Value::Null, json!("auto")] {
+        assert_eq!(parse_schedule_level(&level, true), Ok(Value::Null));
+    }
 }
 
 /// `parseVmQuotaOverride(raw)`.
@@ -205,6 +229,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
             "block_on_7d",
             "weekly_split",
             "daily_session_limit",
+            "daily_image_limit",
         ];
         if !known.contains(&k.as_str()) {
             return Err(format!("quota_override.{k} is not supported"));
@@ -218,7 +243,7 @@ fn parse_quota_override(raw: &Value) -> Result<Value, String> {
                     return Err(format!("quota_override.{k} must be a boolean"));
                 }
             }
-            "daily_session_limit" => {
+            "daily_session_limit" | "daily_image_limit" => {
                 let ok = matches!(v, Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)));
                 if !ok {
                     return Err(format!(
@@ -394,6 +419,22 @@ pub async fn patch_vm(
     }
 }
 
+/// The apply phase commits several independent writes. An error or cancellation after any one
+/// of them must invalidate the same lower caches as the normal successful response path.
+struct PartialPatch<'a> {
+    state: &'a PanelState,
+    meta: &'a RequestMeta,
+    finished: bool,
+}
+
+impl Drop for PartialPatch<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            crate::app::invalidate_mutation(self.state, &self.meta.method, &self.meta.path);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_patch(
     state: &PanelState,
@@ -457,6 +498,10 @@ async fn run_patch(
             .or(b.get("maxConcurrency"))
             .is_some_and(|v| !v.is_null());
     let has_max_sessions = has(&b, "max_sessions");
+    let has_warm = has(&b, "ws_warm_target");
+    if has_warm && !is_codex {
+        return bad("WS 预热仅支持 OpenAI 账号");
+    }
     let has_primary = has(&b, "max_primary_sessions");
     let has_sub = has(&b, "max_subagents_per_session");
     let inherit_conc = b.get("max_concurrency") == Some(&Value::Null);
@@ -497,6 +542,7 @@ async fn run_patch(
         && !inherit_rpm
         && !has_slots
         && !has_max_sessions
+        && !has_warm
         && !has_primary
         && !has_sub
         && !has_quota
@@ -540,7 +586,16 @@ async fn run_patch(
     } else {
         None
     };
+    let vendor = if is_codex { "openai" } else { "anthropic" };
+    let session_max = vm2_core::routing::capacity::session_limit_max(vendor) as f64;
     let checks: Vec<(bool, &Value, f64, f64, &str)> = vec![
+        (
+            has_warm && !b["ws_warm_target"].is_null(),
+            b.get("ws_warm_target").unwrap_or(&Value::Null),
+            0.,
+            128.,
+            "ws_warm_target",
+        ),
         (
             has_conc && !next_conc.is_null(),
             &next_conc,
@@ -573,14 +628,14 @@ async fn run_patch(
             has_primary && !b["max_primary_sessions"].is_null(),
             b.get("max_primary_sessions").unwrap_or(&Value::Null),
             1.0,
-            20.0,
+            session_max,
             "max_primary_sessions",
         ),
         (
             has_sub && !b["max_subagents_per_session"].is_null(),
             b.get("max_subagents_per_session").unwrap_or(&Value::Null),
             0.0,
-            20.0,
+            session_max,
             "max_subagents_per_session",
         ),
         (
@@ -602,7 +657,8 @@ async fn run_patch(
         }
     }
     let level = if has_level {
-        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null)) {
+        match parse_schedule_level(b.get("schedule_level").unwrap_or(&Value::Null), is_codex) {
+            Ok(_) if is_codex => None,
             Ok(v) => Some(v),
             Err(m) => return bad(&m),
         }
@@ -627,12 +683,22 @@ async fn run_patch(
     };
     if is_codex {
         if let Some(Value::Object(map)) = quota.as_ref() {
-            if map.keys().any(|k| k != "limit_5h" && k != "limit_7d") {
+            if map
+                .keys()
+                .any(|k| k != "limit_5h" && k != "limit_7d" && k != "daily_image_limit")
+            {
                 return fail(
                     StatusCode::BAD_REQUEST,
                     json!({ "ok": false, "error": { "code": "gpt_quota_override_forbidden", "message": "GPT slots do not use Claude quota tiers" } }),
                 );
             }
+        }
+    } else if let Some(Value::Object(map)) = quota.as_ref() {
+        if map.contains_key("daily_image_limit") {
+            return fail(
+                StatusCode::BAD_REQUEST,
+                json!({ "ok": false, "error": { "code": "claude_image_limit_forbidden", "message": "Claude slots do not use OpenAI daily image limits" } }),
+            );
         }
     }
     if has_max_sessions && !is_codex {
@@ -657,6 +723,50 @@ async fn run_patch(
     } else {
         None
     };
+    if let Some(ref p) = policy_patch_obj {
+        let target_is_zero = p
+            .get("persona_preset")
+            .and_then(JsValue::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("zero"));
+        if target_is_zero {
+            let confirmed = b.get("confirm_legacy_persona_switch") == Some(&Value::Bool(true));
+            let prev_persona = vm2_slot::kernel_config::resolve_slot_persona_preset(
+                &from_serde(&cur),
+                &from_serde(&routing),
+            );
+            let created_at_ms = vm2_slot::proxy_risk::parse_timestamp_ms(cur.get("created_at"));
+            let now_ms = vm2_jscompat::time::now_millis() as i64;
+            if let Some(check) = vm2_slot::proxy_risk::check_legacy_persona_zero_switch(
+                id,
+                created_at_ms,
+                now_ms,
+                prev_persona,
+                true,
+                confirmed,
+            ) {
+                if check.blocked {
+                    return fail(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "legacy_persona_switch_blocked",
+                                "message": check.message,
+                                "details": {
+                                    "vm_id": check.vm_id,
+                                    "age_days": check.age_days,
+                                    "previous_persona": check.previous_persona,
+                                    "target_persona": check.target_persona,
+                                    "confirm_field": "confirm_legacy_persona_switch"
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+        }
+    }
     let mut timezone_sync: Option<Map<String, Value>> = None;
     if has_tz {
         match valid_timezone(b.get("timezone")) {
@@ -695,18 +805,90 @@ async fn run_patch(
         }
     }
     // 2. Apply, in Node's order.
+    let mut changes = PartialPatch {
+        state,
+        meta,
+        finished: false,
+    };
     let notify = |rt: Option<&dyn SlotPatchRuntime>, lc: &SlotLifecycle| {
         if let (Some(r), Some(v)) = (rt, lc.deps.store.read(id).ok().flatten()) {
             r.account_limits_changed(&obj_value(&v));
         }
     };
     let tiers = resolve_inherit(&routing, &cur);
-    if has_conc && !next_conc.is_null() {
-        let v = number(Some(&next_conc)).clamp(0.0, 256.0);
-        policy_patch(lc, id, |p| {
-            p.set("maxConcurrency", v);
-            p.set("concurrencyOverride", true);
-        });
+    if has_conc || has_slots || has_sub || has_primary || has_warm || has_max_sessions {
+        let Some(record) = policy_patch(lc, id, |p| {
+            if let Some(value) = b.get("ws_warm_target") {
+                if value.is_null() {
+                    p.remove("wsWarmTarget");
+                } else {
+                    p.set("wsWarmTarget", from_serde(value));
+                }
+            }
+            if let Some(value) = b.get("max_sessions") {
+                p.set("sessionsOverride", !value.is_null());
+                if value.is_null() {
+                    let pol = super::summary::normalize_openai_quota_policy(path_v(
+                        &routing,
+                        &["codex", "quota"],
+                    ));
+                    if let Some(v) = pol.get("max_sessions").filter(|v| !v.is_null()) {
+                        p.set("maxSessions", from_serde(v));
+                    } else {
+                        p.remove("maxSessions");
+                    }
+                } else {
+                    p.set("maxSessions", from_serde(value));
+                }
+            }
+            if has_conc {
+                p.set(
+                    "maxConcurrency",
+                    if next_conc.is_null() {
+                        tiers.0
+                    } else {
+                        number(Some(&next_conc))
+                    },
+                );
+                p.set("concurrencyOverride", !next_conc.is_null());
+            }
+            for (key, field, marker) in [
+                ("session_slots", "sessionSlots", "sessionSlotsOverride"),
+                (
+                    "max_primary_sessions",
+                    "maxPrimarySessions",
+                    "maxPrimarySessionsOverride",
+                ),
+                (
+                    "max_subagents_per_session",
+                    "maxSubagentsPerSession",
+                    "maxSubagentsPerSessionOverride",
+                ),
+            ] {
+                if let Some(value) = b.get(key) {
+                    p.set(marker, !value.is_null());
+                    p.set(field, from_serde(value));
+                }
+            }
+        }) else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"slot_capacity_write_failed","message":"保存槽位容量失败"}}),
+            );
+        };
+        if has_conc
+            && !is_codex
+            && let Some(ops) = &svc.ops_runtime
+        {
+            ops.account_limits(&obj_value(&record), true, false);
+        }
+        if let Some(runtime) = rt {
+            // The Codex kernel enforces the account's request limit itself.
+            if has_slots || (has_conc && is_codex) {
+                runtime.project_kernel_config(&obj_value(&record)).await;
+            }
+            runtime.scheduler_changed();
+        }
     }
     if has_rpm && !next_rpm.is_null() {
         let v = number(Some(&next_rpm)).clamp(0.0, 1e6);
@@ -715,94 +897,25 @@ async fn run_patch(
             p.set("rpmOverride", true);
         });
     }
-    if (has_conc && next_conc.is_null()) || (has_rpm && next_rpm.is_null()) {
-        if has_conc && next_conc.is_null() {
-            let v = tiers.0;
-            policy_patch(lc, id, |p| {
-                p.set("maxConcurrency", v);
-                p.set("concurrencyOverride", false);
-            });
-        }
-        if has_rpm && next_rpm.is_null() {
-            let v = tiers.1;
-            policy_patch(lc, id, |p| {
-                p.set("maxRpm", v);
-                p.set("rpmOverride", false);
-            });
-        }
-    }
-    if has_conc || has_rpm {
-        notify(rt, lc);
-    }
-    if has_max_sessions && is_codex {
-        let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
-        let openai_pol =
-            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]));
+    if has_rpm && next_rpm.is_null() {
+        let v = tiers.1;
         policy_patch(lc, id, |p| {
-            if raw_ms.is_null() {
-                p.set("sessionsOverride", false);
-                match openai_pol.get("max_sessions") {
-                    Some(v) if !v.is_null() => p.set("maxSessions", from_serde(v)),
-                    _ => {
-                        p.remove("maxSessions");
-                    }
-                }
-            } else {
-                let v = number(Some(&raw_ms)).clamp(0.0, 256.0);
-                p.set("maxSessions", v);
-                p.set("sessionsOverride", true);
-            }
+            p.set("maxRpm", v);
+            p.set("rpmOverride", false);
         });
-        notify(rt, lc);
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
     }
-    if has_slots {
-        let (val, ov) = if b["session_slots"].is_null() {
-            (
-                vm2_slot::engine::normalize_session_slots(
-                    path_js(&routing, &["inference", "session_slots"]).as_ref(),
-                    None,
-                ),
-                false,
-            )
+    if has_conc || has_rpm || has_max_sessions {
+        notify(rt, lc);
+    }
+    let warm_reload =
+        if is_codex && (has_warm || has_max_sessions || has_primary || has_conc || has_slots) {
+            Some(match rt {
+                Some(runtime) => runtime.sync_account_warm(id).await,
+                None => json!({"status":"unsupported"}),
+            })
         } else {
-            (
-                vm2_slot::engine::normalize_session_slots(
-                    Some(&from_serde(&b["session_slots"])),
-                    None,
-                ),
-                true,
-            )
+            None
         };
-        policy_patch(lc, id, |p| {
-            p.set("sessionSlots", val);
-            p.set("sessionSlotsOverride", ov);
-        });
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
-    if has_primary || has_sub {
-        let (pv, sv) = (
-            b.get("max_primary_sessions").cloned(),
-            b.get("max_subagents_per_session").cloned(),
-        );
-        policy_patch(lc, id, |p| {
-            if let Some(v) = pv {
-                p.set("maxPrimarySessionsOverride", !v.is_null());
-                p.set("maxPrimarySessions", from_serde(&v));
-            }
-            if let Some(v) = sv {
-                p.set("maxSubagentsPerSessionOverride", !v.is_null());
-                p.set("maxSubagentsPerSession", from_serde(&v));
-            }
-        });
-        if let Some(r) = rt {
-            r.scheduler_changed();
-        }
-    }
     if let Some(q) = &quota {
         let q = q.clone();
         policy_patch(lc, id, |p| {
@@ -1148,6 +1261,11 @@ async fn run_patch(
         if let Err(resp) = apply_afo(lc, rt, id, &cur, &afo, &b).await {
             return resp;
         }
+        if afo.schedulable == Some(true)
+            && let Some(r) = svc.sched_runtime.as_ref()
+        {
+            r.manual_enabled(id).await;
+        }
     }
     // 3. The drawer view.
     let resp = super::list::detail_response(state, svc, id, role, auth).await;
@@ -1155,6 +1273,9 @@ async fn run_patch(
         return crate::response::internal_error();
     };
     if let Some(d) = detail.get_mut("data").and_then(Value::as_object_mut) {
+        if let Some(reload) = warm_reload {
+            d.insert("ws_warm_reload".into(), reload);
+        }
         if let Some(r) = &engine_switch {
             if r.reclaim_pending {
                 d.insert("reclaim_pending".into(), json!(true));
@@ -1194,6 +1315,7 @@ async fn run_patch(
             d.insert("memory_raise".into(), m);
         }
     }
+    changes.finished = code.is_success();
     json(code, &detail)
 }
 
@@ -1218,16 +1340,18 @@ fn path_v<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     super::js::path(Some(v), keys)
 }
 
-fn path_js(v: &Value, keys: &[&str]) -> Option<JsValue> {
-    path_v(v, keys).map(from_serde)
-}
-
 /// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     if super::summary::is_codex_vm_val(vm) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
         return (
-            number(p.get("max_concurrency")).max(1.0),
+            number(
+                vm2_core::routing::capacity::row(
+                    routing,
+                    vm2_core::routing::capacity::openai_key(vm),
+                )
+                .get("max_concurrency"),
+            ),
             number(p.get("max_rpm")).max(0.0),
         );
     }
@@ -1240,7 +1364,16 @@ pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
         || truthy(vm.get("has_token"));
     let tier = if known { tier } else { "default" };
     let p = super::quota::resolve_tier_policy(routing.get("tiers"), tier);
-    (number(p.get("max_concurrency")), number(p.get("max_rpm")))
+    (
+        number(
+            vm2_core::routing::capacity::row(
+                routing,
+                vm2_core::routing::capacity::claude_key(vm, None),
+            )
+            .get("max_concurrency"),
+        ),
+        number(p.get("max_rpm")),
+    )
 }
 
 /// `parseAllowedModelsPatch(raw, { vm })` (Claude catalog).
@@ -1479,6 +1612,19 @@ fn validate_afo(
     Ok(a)
 }
 
+#[test]
+fn vm_patch_user_id_alias_wins_over_owner_user_id() {
+    let input = json!({"user_id":"new-owner", "owner_user_id":"legacy-owner"});
+    let changes = validate_afo(
+        input.as_object().unwrap(),
+        &json!({}),
+        PanelRole::Admin,
+        None,
+    )
+    .unwrap();
+    assert_eq!(changes.owner, Some(Some("new-owner".into())));
+}
+
 async fn apply_afo(
     lc: &SlotLifecycle,
     rt: Option<&dyn SlotPatchRuntime>,
@@ -1536,7 +1682,7 @@ async fn apply_afo(
             p.is_some() && path_v(cur, &["proxy", "id"]).and_then(Value::as_str) == p.as_deref();
         if !same {
             if let Some(r) = rt {
-                if let Err(e) = r.rebind_exit(id, p.as_deref()).await {
+                if let Err(e) = r.rebind_exit(id, p.as_deref(), false).await {
                     return Err(fail(
                         StatusCode::BAD_REQUEST,
                         json!({ "ok": false, "error": { "code": e, "message": e } }),

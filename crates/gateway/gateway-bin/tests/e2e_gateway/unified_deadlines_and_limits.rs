@@ -6,10 +6,7 @@ use axum::routing::post;
 use bytes::Bytes;
 use compact_str::CompactString;
 use futures_util::stream;
-use gateway_bin::{
-    DataplaneMode, DataplanePlatforms, GatewayHttpState, GatewayRole, HandoverCoordinator,
-    build_gateway_router,
-};
+use gateway_bin::{GatewayHttpState, GatewayRole, HandoverCoordinator, build_gateway_router};
 use gateway_store::{AuthStore, FleetSnapshotStore, LogSink};
 use http_body_util::BodyExt;
 use scheduler_core::{EngineOptions, SchedulerEngine};
@@ -45,9 +42,11 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     use std::time::Instant;
 
     struct ConfigurableUnifiedAuth {
+        billing_calls: AtomicUsize,
         auth_delay_ms: AtomicU64,
         conc_delay_ms: AtomicU64,
         rpm_limit: AtomicU32,
+        ingress_cap: AtomicU32,
         rollback_rpm_calls: Arc<AtomicUsize>,
     }
 
@@ -64,15 +63,32 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
             if raw_key == "sk-unified-ingress-dl" {
                 Ok(Some(ApiKeyAuthRecord {
                     id: CompactString::const_new("ak_unified_dl"),
+                    owner_id: Some("upload-owner".into()),
                     role: CompactString::const_new("user"),
                     status: CompactString::const_new("active"),
                     rpm: self.rpm_limit.load(Ordering::SeqCst),
                     max_concurrency: Some(4),
+                    allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
                     ..Default::default()
                 }))
             } else {
                 Ok(None)
             }
+        }
+
+        async fn admit_ingress(
+            &self,
+            key: &ApiKeyAuthRecord,
+            now_ms: u64,
+            _request_id: &str,
+        ) -> Result<(gateway_store::RpmCheckResult, Option<ConcurrencyPermit>), StoreError>
+        {
+            self.ingress_cap
+                .store(key.max_concurrency.unwrap_or(0), Ordering::SeqCst);
+            let rpm = self
+                .check_and_incr_rpm(&key.id, key.effective_rpm(), now_ms)
+                .await?;
+            Ok((rpm, None))
         }
 
         async fn check_and_incr_rpm(
@@ -113,6 +129,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         }
 
         async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            self.billing_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -143,10 +160,12 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     }
 
     #[derive(Default)]
-    struct DummySink;
+    struct UploadSink(std::sync::Mutex<Vec<UsageLogRow>>);
     #[async_trait]
-    impl LogSink for DummySink {
-        fn enqueue_usage(&self, _: UsageLogRow) {}
+    impl LogSink for UploadSink {
+        fn enqueue_usage(&self, row: UsageLogRow) {
+            self.0.lock().unwrap().push(row);
+        }
         fn enqueue_attempt(&self, _: RequestAttemptRow) {}
         fn enqueue_debug(&self, _: RequestDebugRow) {}
         fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
@@ -224,7 +243,8 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
                 "failover": {
                     "max_account_switches": 0,
                     "total_retry_deadline_ms": 150
-                }
+                },
+                "concurrency": { "small_pool_key_cap": true }
             }),
         })),
     });
@@ -287,13 +307,16 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
 
     let rollback_rpm_calls = Arc::new(AtomicUsize::new(0));
     let auth_concrete = Arc::new(ConfigurableUnifiedAuth {
+        billing_calls: AtomicUsize::new(0),
         auth_delay_ms: AtomicU64::new(0),
         conc_delay_ms: AtomicU64::new(0),
         rpm_limit: AtomicU32::new(0),
+        ingress_cap: AtomicU32::new(0),
         rollback_rpm_calls: Arc::clone(&rollback_rpm_calls),
     });
     let auth_store: Arc<dyn AuthStore> = auth_concrete.clone();
-    let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
+    let uploads = Arc::new(UploadSink::default());
+    let log_sink: Arc<dyn LogSink> = uploads.clone();
     let api_direct = Arc::new(ApiDirectClient::new(Duration::from_secs(5)));
     let crag_client = Arc::new(CragUdsClient::new(
         tmp.path.clone(),
@@ -324,13 +347,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
     let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
+        GatewayHttpState::new(Arc::clone(&handover), Some(dp)).with_max_body_bytes(16 * 1024),
     );
 
     let msg_body = || {
@@ -339,7 +356,7 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         )
     };
 
-    // Subcase A: Slow body upload (>150ms) returns 504 with zero upstream dispatches.
+    // Subcase A: No body progress within 150ms returns 504 with zero upstream dispatches.
     let slow_body = Body::from_stream(stream::once(async move {
         tokio::time::sleep(Duration::from_millis(450)).await;
         Ok::<Bytes, Infallible>(msg_body())
@@ -365,6 +382,141 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     );
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(engine.health().active_leases, 0);
+
+    // Subcase A2 (#4711): a body that stalls after a partial upload leaves a structured warn log
+    // with the stage and the wire bytes read so far, not a silent 504.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+    let logs = LogBuf::default();
+    // With only one registered dispatch, tracing caches the first emitting thread's
+    // interest. A parallel timeout without our thread-local subscriber can disable
+    // this shared warn! callsite. Keep both interests registered during capture.
+    let _other_threads = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let log_guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let partial_body = Body::from_stream(stream::unfold(0u8, |step| async move {
+        match step {
+            0 => Some((Ok::<Bytes, Infallible>(Bytes::from(vec![b' '; 1024])), 1)),
+            _ => {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                None
+            }
+        }
+    }));
+    let resp_partial = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header("x-request-id", "req-4711-slow-body")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, "4096")
+                .body(partial_body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(log_guard);
+    assert_eq!(resp_partial.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(resp_partial.headers()["x-request-id"], "req-4711-slow-body");
+    let ingress = resp_partial.headers()["x-kin-ingress-id"].to_str().unwrap();
+    assert_ne!(ingress, "req-4711-slow-body");
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let line = logged
+        .lines()
+        .find(|l| l.contains(ingress))
+        .unwrap_or_else(|| panic!("no pre-commit failure log for slow body: {logged}"));
+    for field in [
+        "stage=reading_body",
+        "bytes_read=1024",
+        "content_length=4096",
+        "path=/v1/messages",
+        "error_code=gateway_timeout",
+        "elapsed_ms=",
+    ] {
+        assert!(line.contains(field), "missing `{field}` in: {line}");
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(auth_concrete.billing_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 0);
+    {
+        let rows = uploads.0.lock().unwrap();
+        assert_eq!(rows.len(), 2, "one usage row per stalled upload");
+        let row = &rows[1];
+        assert_eq!(row.request_id, ingress);
+        assert_eq!(row.path.as_deref(), Some("/v1/messages"));
+        assert_eq!(row.api_key_id.as_deref(), Some("ak_unified_dl"));
+        assert_eq!(row.user_id.as_deref(), Some("upload-owner"));
+        assert_eq!(row.status, Some(504));
+        assert_eq!(row.error_code.as_deref(), Some("gateway_timeout"));
+        assert_eq!(row.attempt_count, Some(0));
+        assert_eq!(row.upstream_status, None);
+        assert_eq!((row.input_tokens, row.output_tokens), (0, 0));
+        assert_eq!((row.actual_cost, row.total_cost), (Some(0.0), Some(0.0)));
+        let details: serde_json::Value =
+            serde_json::from_str(row.error_details.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stage"], "reading_body");
+        assert_eq!(details["bytes_read"], 1024);
+        assert_eq!(details["content_length"], 4096);
+    }
+
+    // Wire and decoded limits apply before admission. Never attribute an invalid key or log opt-out.
+    for (key, mode, compressed) in [
+        ("invalid", "normal", false),
+        ("sk-unified-ingress-dl", "off", false),
+        ("sk-unified-ingress-dl", "normal", false),
+        ("sk-unified-ingress-dl", "normal", true),
+    ] {
+        let mut request = Request::post("/v1/responses")
+            .header("x-api-key", key)
+            .header("x-kin-log", mode);
+        let bytes = vec![b' '; 16 * 1024 + 1];
+        let body = if compressed {
+            request = request.header(header::CONTENT_ENCODING, "zstd");
+            Body::from(zstd::stream::encode_all(bytes.as_slice(), 1).unwrap())
+        } else {
+            Body::from(bytes)
+        };
+        let resp = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    {
+        let rows = uploads.0.lock().unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in &rows[2..] {
+            assert_eq!(row.status, Some(413));
+            assert_eq!(row.error_code.as_deref(), Some("payload_too_large"));
+            assert_eq!(row.attempt_count, Some(0));
+            assert_eq!(row.actual_cost, Some(0.0));
+        }
+    }
+    assert_eq!(auth_concrete.billing_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 0);
 
     // Subcase B: Slow auth lookup (>150ms) returns 504 with zero upstream dispatches.
     auth_concrete.auth_delay_ms.store(450, Ordering::SeqCst);
@@ -409,6 +561,9 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
         .await
         .unwrap();
     assert_eq!(resp_conc.status(), StatusCode::GATEWAY_TIMEOUT);
+    // A lost Redis reply can retain the original permit without a second acquisition.
+    // The one-account watermark must already apply to the combined admission.
+    assert_eq!(auth_concrete.ingress_cap.load(Ordering::SeqCst), 3);
     assert!(
         t_conc.elapsed() < Duration::from_millis(350),
         "slow conc exceeded pre-commit deadline: {:?}",
@@ -440,6 +595,32 @@ pub(crate) async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and
     assert_eq!(resp_ok.status(), StatusCode::OK);
     assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_ok + 1);
     assert_eq!(engine.health().active_leases, 0);
+
+    // #4711: chunked upload longer than the entire pre-commit budget, followed by an 80ms upstream.
+    let progressing = Body::from_stream(stream::unfold(0, move |step| async move {
+        match step {
+            0..=4 => {
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                Some((Ok::<_, Infallible>(Bytes::from(vec![b' '; 2048])), step + 1))
+            }
+            5 => Some((Ok(msg_body()), 6)),
+            _ => None,
+        }
+    }));
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/messages")
+                .header("x-api-key", "sk-unified-ingress-dl")
+                .header("anthropic-version", "2023-06-01")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(progressing)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), hits_before_ok + 2);
 
     // Subcase E: Shared budget across ingress + upstream: 90ms auth + 120ms upstream = 210ms > 150ms -> 502/504!
     auth_concrete.auth_delay_ms.store(90, Ordering::SeqCst);
@@ -627,10 +808,11 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         },
     );
 
+    #[derive(Clone)]
     struct StalledNativeBillingAuth {
-        keys: Mutex<HashMap<String, ApiKeyAuthRecord>>,
-        overlay_req_used: Mutex<HashMap<String, i64>>,
-        persisted_req_used: Mutex<HashMap<String, i64>>,
+        keys: Arc<Mutex<HashMap<String, ApiKeyAuthRecord>>>,
+        overlay_req_used: Arc<Mutex<HashMap<String, i64>>>,
+        persisted_req_used: Arc<Mutex<HashMap<String, i64>>>,
         active_conc: Arc<AtomicUsize>,
         billing_done: Arc<AtomicUsize>,
         billing_entered_count: Arc<AtomicUsize>,
@@ -641,6 +823,15 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
 
     #[async_trait]
     impl AuthStore for StalledNativeBillingAuth {
+        async fn reserve_request_quota(
+            &self,
+            key_id: &str,
+            _request_id: &str,
+        ) -> Result<Option<Arc<dyn AuthStore>>, StoreError> {
+            assert_eq!(key_id, "ak_unified_capped");
+            Ok(Some(Arc::new(self.clone())))
+        }
+
         async fn authenticate_api_key(
             &self,
             raw_key: &str,
@@ -735,9 +926,9 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
     }
 
     let auth: Arc<dyn AuthStore> = Arc::new(StalledNativeBillingAuth {
-        keys: Mutex::new(keys),
-        overlay_req_used: Mutex::new(HashMap::new()),
-        persisted_req_used: Mutex::new(HashMap::new()),
+        keys: Arc::new(Mutex::new(keys)),
+        overlay_req_used: Arc::new(Mutex::new(HashMap::new())),
+        persisted_req_used: Arc::new(Mutex::new(HashMap::new())),
         active_conc: Arc::clone(&active_conc),
         billing_done: Arc::clone(&billing_done),
         billing_entered_count: Arc::clone(&billing_entered_count),
@@ -832,15 +1023,7 @@ pub(crate) async fn unified_native_anthropic_nonstream_stalled_billing_stages_ov
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let req1 = Request::post("/v1/messages")
         .header("x-api-key", "sk-unified-capped")
@@ -920,6 +1103,7 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     struct ConfigurablePinAuth {
         auth_delay_ms: AtomicU64,
         conc_delay_ms: AtomicU64,
+        revocable_lookups: AtomicUsize,
     }
 
     #[async_trait]
@@ -933,7 +1117,10 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
             match raw_key {
-                "sk-non-master-pin" => Ok(Some(ApiKeyAuthRecord {
+                "sk-revoked" if self.revocable_lookups.fetch_add(1, Ordering::SeqCst) > 0 => {
+                    Ok(None)
+                }
+                "sk-non-master-pin" | "sk-revoked" => Ok(Some(ApiKeyAuthRecord {
                     id: CompactString::const_new("ak_non_master_pin"),
                     role: CompactString::const_new("user"),
                     status: CompactString::const_new("active"),
@@ -1063,6 +1250,7 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
     let auth_concrete = Arc::new(ConfigurablePinAuth {
         auth_delay_ms: AtomicU64::new(0),
         conc_delay_ms: AtomicU64::new(0),
+        revocable_lookups: AtomicUsize::new(0),
     });
     let auth_store: Arc<dyn AuthStore> = auth_concrete.clone();
     let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
@@ -1093,19 +1281,76 @@ pub(crate) async fn unified_unauth_and_non_master_pin_header_capped_at_55s_while
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     let msg_bytes = Bytes::from_static(
         br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"pin"}]}"#,
     );
+
+    // #4711: 2 MiB at ~26 KiB/s should reach JSON validation, even with the normal 55s cap.
+    let upload = |chunks, size| {
+        Body::from_stream(stream::unfold(chunks, move |left| async move {
+            if left == 0 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some((Ok::<_, Infallible>(Bytes::from(vec![b' '; size])), left - 1))
+        }))
+    };
+    let started = tokio::time::Instant::now();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer sk-non-master-pin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, 2 * 1024 * 1024)
+                .body(upload(8, 256 * 1024))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(started.elapsed() >= Duration::from_secs(80));
+
+    // Long uploads must re-check authority. An unverified request gets no extension at all.
+    for (key, expected) in [
+        ("sk-revoked", StatusCode::UNAUTHORIZED),
+        ("invalid", StatusCode::GATEWAY_TIMEOUT),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header("x-api-key", key)
+                    .body(upload(8, 256 * 1024))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+
+    // Neither empty frames nor a trickle can buy arbitrary time. Even sustained input is bounded.
+    for (size, cap) in [(0, 55), (1, 55), (256 * 1024, 600)] {
+        let started = tokio::time::Instant::now();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/responses")
+                    .header(header::AUTHORIZATION, "Bearer sk-non-master-pin")
+                    .header(header::CONTENT_LENGTH, 20 * 1024 * 1024)
+                    .body(upload(70, size))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(started.elapsed().as_secs(), cap, "chunk size {size}");
+    }
 
     // Subcase A: Unauthenticated request with forged pin header must still cap body read at 55s, NOT 90s.
     let slow_body = Body::from_stream(stream::once(async move {
@@ -1502,15 +1747,7 @@ pub(crate) async fn unified_auth_rpm_timeout_rolls_back_late_commit_and_holds_ha
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let t0 = Instant::now();
     let resp = app
@@ -1758,15 +1995,7 @@ pub(crate) async fn unified_auth_rpm_handler_drop_rolls_back_late_commit_and_hol
         observability: None,
     };
     let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::clone(&handover),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(Arc::clone(&handover), Some(dp)));
 
     let mut req_fut = Box::pin(app.oneshot(
         Request::post("/v1/messages")
@@ -2093,15 +2322,10 @@ pub(crate) async fn unified_conc_timeout_mid_user_slot_does_not_leak_key_concurr
         direct_dialer: Arc::new(ClusterDirectDialer::default()),
         observability: None,
     };
-    let app = build_gateway_router(
-        GatewayHttpState::new(
-            Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
-            DataplaneMode::Anthropic,
-            "127.0.0.1:1",
-            Some(dp),
-        )
-        .with_dataplane_platforms(DataplanePlatforms::all()),
-    );
+    let app = build_gateway_router(GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        Some(dp),
+    ));
 
     let req1 = Request::post("/v1/messages")
         .header("x-api-key", "sk-conc-cancel")

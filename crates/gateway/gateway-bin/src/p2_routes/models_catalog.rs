@@ -9,11 +9,13 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_proto::is_claude_56_model_id;
 use gateway_store::ApiKeyAuthRecord;
-use scheduler_proto::{NodeType, PoolBindingMode, PoolConfig};
+use scheduler_proto::{BackendNodeConfig, NodeKey, NodeType, PoolBindingMode, PoolConfig};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use vm2_sched_helpers::dataplane::catalog::build_parity_entry;
 
 // ============================================================================
 // Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
@@ -63,7 +65,7 @@ pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<Str
     }
 }
 
-fn default_claude_seed_models() -> Vec<Value> {
+pub(super) fn default_claude_seed_models() -> Vec<Value> {
     type ClaudeSeedEntry<'a> = (
         &'a str,
         &'a str,
@@ -186,6 +188,16 @@ fn default_claude_seed_models() -> Vec<Value> {
             &["low", "medium", "high", "xhigh"],
         ),
         (
+            "claude-sonnet-5-6",
+            "Sonnet 5.6",
+            "sonnet",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
             "claude-opus-5",
             "Opus 5",
             "opus",
@@ -198,6 +210,16 @@ fn default_claude_seed_models() -> Vec<Value> {
         (
             "claude-opus-5-5",
             "Opus 5.5",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-5-6",
+            "Opus 5.6",
             "opus",
             1000000,
             128000,
@@ -254,6 +276,8 @@ fn default_claude_seed_models() -> Vec<Value> {
                 let has_effort = *effort && !efforts.is_empty();
                 let has = |k: &str| has_effort && efforts.contains(&k);
                 let xhigh = has("xhigh") || has("max");
+                let supports_ctx_mgmt =
+                    !matches!(*id, "claude-haiku-4-5-20251001" | "claude-haiku-4-5");
                 json!({
                     "id": id,
                     "object": "model",
@@ -268,11 +292,15 @@ fn default_claude_seed_models() -> Vec<Value> {
                     "capabilities": {
                         "context_window": max_in,
                         "supports_1m": *max_in >= 1_000_000,
+                        "image_input": { "supported": true },
+                        "pdf_input": { "supported": true },
+                        "structured_outputs": { "supported": true },
+                        "context_management": { "supported": supports_ctx_mgmt },
                         "thinking": {
                             "supported": thinking,
                             "types": {
                                 "adaptive": { "supported": effort },
-                                "enabled": { "supported": thinking },
+                                "enabled": { "supported": *thinking && !is_claude_56_model_id(id) },
                             }
                         },
                         "effort": {
@@ -496,6 +524,11 @@ fn models_from_policy_setting(
                 .unwrap()
                 .insert("capabilities".to_owned(), caps.clone());
         }
+        if source_name == "model-policy" {
+            let mut meta = cfg_obj.clone();
+            meta.extend(item.as_object().unwrap().clone());
+            item = build_parity_entry(&meta);
+        }
         rows.push((sort, item));
     }
     rows.sort_by_key(|(s, _)| *s);
@@ -634,6 +667,53 @@ fn is_openai_catalog_model(model_id: &str) -> bool {
         || lower.starts_with("o4")
 }
 
+/// The model policy laid over what a set of Google accounts was probed to offer.
+pub(crate) struct ProbedGeminiAccounts {
+    pub(crate) catalog: vm2_catalog::gemini::ProbedCatalog,
+    nodes: Vec<NodeKey>,
+}
+
+impl ProbedGeminiAccounts {
+    /// Lower-cased model ids by account.
+    fn by_node(&self) -> HashMap<NodeKey, HashSet<String>> {
+        let ids = |ids: &Vec<String>| ids.iter().map(|id| id.to_lowercase()).collect();
+        self.nodes
+            .iter()
+            .cloned()
+            .zip(self.catalog.accounts.iter().map(ids))
+            .collect()
+    }
+}
+
+/// Collect the probe results of the accounts among `nodes` that are switched on and pass the health
+/// verdict. `None` = nothing usable was probed; callers then list the policy as it is.
+pub(crate) fn probed_gemini_accounts<'a>(
+    engine: &scheduler_core::SchedulerEngine,
+    fleet: &dyn gateway_store::FleetSnapshotStore,
+    policy: &Value,
+    nodes: impl Iterator<Item = &'a BackendNodeConfig>,
+) -> Option<ProbedGeminiAccounts> {
+    let (nodes, raw): (Vec<NodeKey>, Vec<Vec<String>>) = nodes
+        .filter(|n| {
+            n.node_type == NodeType::GeminiEnv
+                && n.enabled
+                && engine.is_gemini_account_verified(&n.node_key)
+        })
+        .filter_map(|n| {
+            // Google AI Plan accounts are not probed; their node carries the plan's fixed models.
+            let raw = match fleet.gemini_models(&n.node_key) {
+                Some(models) => models.as_ref().clone(),
+                None => n.supported_models.iter().map(|m| m.to_string()).collect(),
+            };
+            (!raw.is_empty()).then(|| (n.node_key.clone(), raw))
+        })
+        .unzip();
+    Some(ProbedGeminiAccounts {
+        catalog: vm2_catalog::gemini::probed_catalog(policy, &raw)?,
+        nodes,
+    })
+}
+
 fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) -> bool {
     if !node.enabled {
         return false;
@@ -715,6 +795,9 @@ pub(super) fn resolve_pool_for_models_or_usage<'a>(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if api_key.has_resource_scope() {
+        return Ok((true, None));
+    }
     let (binding_mode, default_pool, allowed_pools) =
         api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_claude__"));
     let strict = matches!(binding_mode, PoolBindingMode::StrictPool);
@@ -836,7 +919,7 @@ pub(super) fn model_ids_for_api_endpoint(
             }
         }
         if !prefix.is_empty() {
-            let pref = format!("{prefix}/{alias}");
+            let pref = gateway_upstream::api_endpoint_model_id(prefix, alias);
             let k = pref.to_ascii_lowercase();
             if seen.insert(k) {
                 ids.push(pref);
@@ -940,6 +1023,107 @@ pub(super) fn build_api_endpoints_catalog(
     out
 }
 
+fn codex_model_info(item: &Value, policy: &Value, index: usize) -> Value {
+    let id = &item["id"];
+    // Only policy rows and their generated -fast aliases own this metadata. An API
+    // endpoint can publish an unrelated model under the same public id.
+    let meta = if item["source"] == "gpt-model-policy" {
+        let base = item.get("alias_of").unwrap_or(id);
+        base.as_str()
+            .map(|key| &policy["models"][key]["catalog"])
+            .unwrap_or(&Value::Null)
+    } else {
+        &Value::Null
+    };
+    // Sync stores just the effort names. Codex requires a description on every
+    // reasoning preset and service tier, and rejects unknown input modalities.
+    let levels: Vec<_> = meta["supported_reasoning_levels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|effort| json!({"effort": effort, "description": effort}))
+        .collect();
+    let tiers: Vec<_> = meta["service_tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier["id"].as_str()?;
+            let name = tier["name"].as_str()?;
+            Some(json!({
+                "id": id, "name": name,
+                "description": tier["description"].as_str().unwrap_or(name),
+            }))
+        })
+        .collect();
+    let mut modalities: Vec<_> = meta["input_modalities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| matches!(*s, "text" | "image" | "audio"))
+        .collect();
+    if modalities.is_empty() {
+        modalities.push("text");
+        if item["capabilities"]["image_input"]["supported"] == true {
+            modalities.push("image");
+        }
+    }
+    let visibility = meta["visibility"]
+        .as_str()
+        .filter(|v| matches!(*v, "list" | "hide" | "none"));
+    let context = meta["context_window"]
+        .as_i64()
+        .or_else(|| item["capabilities"]["context_window"].as_i64());
+    let priority = meta["priority"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or_else(|| i32::try_from(index).unwrap_or(i32::MAX));
+    json!({
+        "slug": id,
+        "display_name": item.get("display_name").filter(|v| v.is_string()).unwrap_or(id),
+        "description": meta["description"].as_str(),
+        "visibility": visibility.unwrap_or("list"),
+        "supported_in_api": meta["supported_in_api"].as_bool().unwrap_or(true),
+        "priority": priority,
+        "default_reasoning_level": meta["default_reasoning_level"].as_str().filter(|s| !s.is_empty()),
+        "supported_reasoning_levels": levels,
+        "service_tiers": tiers,
+        "input_modalities": modalities,
+        "context_window": context.filter(|n| *n > 0),
+        "max_context_window": meta["max_context_window"].as_i64().filter(|n| *n > 0),
+        "supports_search_tool": meta["supports_search_tool"].as_bool().unwrap_or(false),
+        "supports_parallel_tool_calls": meta["supports_parallel_tool_calls"].as_bool().unwrap_or(false),
+        "shell_type": "unified_exec",
+        "support_verbosity": false,
+        "truncation_policy": {"mode":"tokens", "limit":10000},
+        "experimental_supported_tools": [],
+        "base_instructions": "",
+    })
+}
+
+fn openai_models_list(uri: &Uri, catalog: Vec<Value>, gpt_policy: Option<&Value>) -> Value {
+    let mut body = json!({"object":"list"});
+    if url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .any(|(name, value)| name == "client_version" && !value.is_empty())
+    {
+        // Derive both formats from the same authorized rows, including an empty list.
+        let policy = gpt_policy.unwrap_or(&Value::Null);
+        body["models"] = catalog
+            .iter()
+            .enumerate()
+            .map(|(i, item)| codex_model_info(item, policy, i))
+            .collect();
+    }
+    body["data"] = Value::Array(catalog);
+    if gpt_policy.is_some() {
+        body["source"] = json!("model-policy");
+    }
+    body
+}
+
 pub(crate) async fn image_models_response(
     dp: &GatewayDataPlane,
     key: &ApiKeyAuthRecord,
@@ -1002,6 +1186,8 @@ pub(crate) async fn image_models_response(
         let items: Vec<_> = models.map(render).collect();
         let body = if google_only {
             json!({"models":items})
+        } else if matches!(route, ModelsEndpointRoute::ListOpenAi { .. }) {
+            openai_models_list(uri, items, None)
         } else {
             json!({"object":"list", "data":items})
         };
@@ -1073,6 +1259,38 @@ pub async fn handle_models_route(
             }
         };
 
+    let overlay = dp.fleet_store.key_scope(&api_key, &snap.raw);
+    let mut routes = api_key.resource_routes(
+        &snap.raw,
+        headers.get("x-vm2api-pool").and_then(|v| v.to_str().ok()),
+        None,
+        is_gemini_sessions,
+    );
+    if let Some(overlay) = &overlay {
+        overlay.restrict_routes(&mut routes);
+    }
+    let has_kind = |kind| {
+        routes
+            .iter()
+            .flat_map(|r| &r.node_keys)
+            .any(|k| snap.get_node(k).is_some_and(|node| node.node_type == kind))
+    };
+    if is_gemini_sessions
+        && ((api_key.has_resource_scope() && !has_kind(NodeType::GeminiEnv))
+            || overlay.as_ref().is_some_and(|scope| {
+                !scope.nodes.iter().any(|key| {
+                    snap.get_node(key)
+                        .is_some_and(|n| n.enabled && n.node_type == NodeType::GeminiEnv)
+                })
+            }))
+    {
+        return localized_error_response(
+            err_proto,
+            403,
+            "gemini_key_required",
+            "No authorized Gemini accounts",
+        );
+    }
     // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
     // matching `src/lib/gemini/routes.mjs:8469-8496`.
     if is_gemini_sessions {
@@ -1131,8 +1349,15 @@ pub async fn handle_models_route(
     let claude_models = claude_setting
         .ok()
         .flatten()
-        .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
-        .filter(|v| !v.is_empty())
+        .filter(|v| {
+            v.get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        })
+        .map(|mut v| {
+            vm2_catalog::claude::include_claude_56_models(&mut v);
+            models_from_policy_setting(&v, "anthropic", "claude", "model-policy")
+        })
         .unwrap_or_else(default_claude_seed_models);
     let gpt_doc = gpt_setting
         .ok()
@@ -1141,12 +1366,85 @@ pub async fn handle_models_route(
         .unwrap_or_else(crate::cp_routes::codex_catalog::seed_gpt_policy);
     let (gpt_public_models, gpt_image_models) =
         build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
+    let gemini_setting = gemini_setting.ok().flatten();
     let gemini_models = gemini_setting
-        .ok()
-        .flatten()
-        .map(|v| models_from_policy_setting(&v, "google", "gemini", "gemini-model-policy"))
+        .as_ref()
+        .map(|v| models_from_policy_setting(v, "google", "gemini", "gemini-model-policy"))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_gemini_seed_models);
+    // What this key's Google accounts really offer. API endpoints keep the policy list above.
+    let probed_gemini = {
+        let nodes: Vec<&BackendNodeConfig> = if api_key.has_resource_scope() {
+            routes
+                .iter()
+                .flat_map(|r| &r.node_keys)
+                .filter_map(|k| snap.get_node(k))
+                .collect()
+        } else {
+            let pool = if pool_bound {
+                bound_pool
+            } else {
+                snap.get_pool("__virtual_gemini__")
+            };
+            let (owner, strict) = api_key.resolve_scheduler_owner_scope(false);
+            let pins = api_key
+                .constrained_gemini_env_pins()
+                .filter(|_| !pool_bound);
+            pool.into_iter()
+                .flat_map(|p| p.members.iter().filter(|m| m.enabled))
+                .filter_map(|m| snap.get_node(&m.node_key))
+                .filter(|n| {
+                    !scheduler_core::admission::tenant_owner_mismatch(
+                        owner.as_deref(),
+                        strict,
+                        n.owner_id.as_deref(),
+                    ) && pins
+                        .as_ref()
+                        .is_none_or(|pins| pins.iter().any(|p| *p == n.node_id || *p == n.node_key))
+                })
+                .collect()
+        };
+        let policy = vm2_catalog::gemini::load(gemini_setting.as_ref(), "").0;
+        probed_gemini_accounts(
+            &dp.engine,
+            dp.fleet_store.as_ref(),
+            &policy,
+            nodes.into_iter().filter(|n| {
+                overlay
+                    .as_ref()
+                    .is_none_or(|scope| scope.nodes.contains(&n.node_key))
+            }),
+        )
+    };
+    let account_gemini_models = match &probed_gemini {
+        Some(probed) => {
+            let rows: serde_json::Map<String, Value> = probed
+                .catalog
+                .list_models()
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m.clone())))
+                .collect();
+            models_from_policy_setting(
+                &json!({ "models": rows }),
+                "google",
+                "gemini",
+                "gemini-model-policy",
+            )
+        }
+        None => gemini_models.clone(),
+    };
+    let gemini_by_node = probed_gemini.as_ref().map(ProbedGeminiAccounts::by_node);
+    let node_serves = |node: &BackendNodeConfig, id: &str| match &gemini_by_node {
+        Some(by_node) if node.node_type == NodeType::GeminiEnv => {
+            node.enabled
+                && by_node
+                    .get(&node.node_key)
+                    .is_some_and(|ids| ids.contains(&id.to_lowercase()))
+        }
+        _ => node_serves_model(node, id),
+    };
 
     let group_type = api_key.effective_group_type();
     let effective_category = api_key.effective_category();
@@ -1165,13 +1463,27 @@ pub async fn handle_models_route(
         }
     };
 
-    let pool_has_api_endpoints = pool_bound
-        && bound_pool.is_some_and(|p| {
-            p.members
-                .iter()
-                .any(|m| m.enabled && m.node_type == NodeType::ApiEndpoint)
-        });
-    let pool_grants_gemini = pool_bound
+    let scoped_endpoints = api_key.has_resource_scope().then(|| {
+        routes
+            .iter()
+            .flat_map(|route| &route.node_keys)
+            .filter_map(|key| snap.get_node(key))
+            .filter(|node| node.node_type == NodeType::ApiEndpoint)
+            .map(|node| node.node_id.clone())
+            .collect::<Vec<_>>()
+    });
+    let pool_has_api_endpoints = has_kind(NodeType::ApiEndpoint)
+        || pool_bound
+            && bound_pool.is_some_and(|p| {
+                p.members
+                    .iter()
+                    .any(|m| m.enabled && m.node_type == NodeType::ApiEndpoint)
+            });
+    let pool_grants_gemini = routes.iter().flat_map(|route| &route.node_keys).any(|key| {
+        snap.get_node(key).is_some_and(|node| {
+            node.resolved_main_pool() == Some(scheduler_proto::MainPoolKind::Google)
+        })
+    }) || pool_bound
         && bound_pool.is_some_and(|p| {
             p.members.iter().any(|m| {
                 m.enabled
@@ -1188,7 +1500,7 @@ pub async fn handle_models_route(
         });
 
     if is_gemini_sessions {
-        for m in &gemini_models {
+        for m in &account_gemini_models {
             push_unique(m.clone());
         }
     } else if backend_api && !pool_bound {
@@ -1220,7 +1532,7 @@ pub async fn handle_models_route(
             || pool_grants_gemini
             || (!pool_bound && matches!(group_type, "all" | "gemini"));
         if can_use_gemini {
-            for m in &gemini_models {
+            for m in &account_gemini_models {
                 push_unique(m.clone());
             }
             if backend_all || pool_has_api_endpoints {
@@ -1228,7 +1540,7 @@ pub async fn handle_models_route(
                     &dp.fleet_store.list_api_endpoints(),
                     "gemini",
                     if pool_bound {
-                        None
+                        scoped_endpoints.as_deref()
                     } else {
                         endpoint_pins.as_deref()
                     },
@@ -1255,14 +1567,14 @@ pub async fn handle_models_route(
         for m in &claude_models {
             push_unique(m.clone());
         }
-        for m in &gemini_models {
+        for m in &account_gemini_models {
             push_unique(m.clone());
         }
         if pool_has_api_endpoints || backend_api || backend_all {
             let api_items = build_api_endpoints_catalog(
                 &dp.fleet_store.list_api_endpoints(),
                 "all",
-                None,
+                scoped_endpoints.as_deref(),
                 &claude_models,
                 &gpt_public_models,
                 &gemini_models,
@@ -1273,7 +1585,7 @@ pub async fn handle_models_route(
             }
         }
     } else if group_type == "gemini" {
-        for m in &gemini_models {
+        for m in &account_gemini_models {
             push_unique(m.clone());
         }
     } else {
@@ -1291,7 +1603,7 @@ pub async fn handle_models_route(
             }
         }
         if group_type == "all" {
-            for m in &gemini_models {
+            for m in &account_gemini_models {
                 push_unique(m.clone());
             }
         }
@@ -1390,8 +1702,37 @@ pub async fn handle_models_route(
         }
     }
 
+    if let Some(overlay) = &overlay {
+        catalog.retain(|item| {
+            item["id"].as_str().is_some_and(|id| {
+                overlay
+                    .nodes
+                    .iter()
+                    .filter_map(|k| snap.get_node(k))
+                    .any(|node| node.enabled && node_serves(node, id))
+            })
+        });
+    }
     // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
-    if pool_bound {
+    if api_key.has_resource_scope() {
+        catalog.retain(|item| {
+            item["id"].as_str().is_some_and(|id| {
+                routes.iter().any(|route| {
+                    snap.get_pool(&route.pool_id).is_some_and(|pool| {
+                        pool.allowed_models.is_empty()
+                            || scheduler_core::admission::model_matches_pool_allowlist(
+                                &pool.allowed_models,
+                                id,
+                            )
+                    }) && route
+                        .node_keys
+                        .iter()
+                        .filter_map(|key| snap.get_node(key))
+                        .any(|node| node_serves(node, id))
+                })
+            })
+        });
+    } else if pool_bound {
         if let Some(pool) = bound_pool {
             let member_nodes: Vec<&scheduler_proto::BackendNodeConfig> = pool
                 .members
@@ -1409,7 +1750,7 @@ pub async fn handle_models_route(
                                 &pool.allowed_models,
                                 id,
                             ))
-                            && member_nodes.iter().any(|node| node_serves_model(node, id))
+                            && member_nodes.iter().any(|node| node_serves(node, id))
                     })
                 });
             }
@@ -1461,11 +1802,7 @@ pub async fn handle_models_route(
                 "data": catalog,
             })
         } else {
-            json!({
-                "object": "list",
-                "data": catalog,
-                "source": "model-policy",
-            })
+            openai_models_list(uri, catalog, Some(&gpt_doc))
         }),
     )
         .into_response();

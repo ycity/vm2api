@@ -227,7 +227,7 @@ pub fn format_account(
         }
     }
     let mut o = Map::new();
-    for k in ["account_id", "vm_id", "email"] {
+    for k in ["account_id", "vm_id", "email", "org_uuid"] {
         put_some(&mut o, k, a.get(k));
     }
     o.insert("inflight".into(), n(inflight));
@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));
@@ -455,42 +457,65 @@ fn replace_rank(cur: Option<&SeatRank>, next: &SeatRank) -> bool {
     false
 }
 
-fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &str) -> Value {
-    let live_max = [
-        num0(node.get("max_sessions")),
-        num0(node.get("effective_max_concurrency")),
-        num0(node.get("max_concurrency")),
-    ]
-    .into_iter()
-    .find(|v| *v != 0.0)
-    .unwrap_or(0.0);
-    let sessions: Vec<Value> = node
+fn live_seat_sessions(node: &Value) -> Vec<Value> {
+    use vm2_panel::handlers::slots::view::seat_session_label;
+    let live_max_subagents = node.get("max_subagents_per_session");
+    node
         .get("sessions")
         .and_then(Value::as_array)
         .map(|ss| {
             ss.iter()
+                .filter(|s| num0(s.get("recent_until_ms")) == 0.0)
                 .enumerate()
                 .map(|(i, s)| {
                     let inflight = num0(s.get("inflight"));
                     let held = num0(s.get("held_until_ms"));
                     let held = (held > 0.0).then_some(held);
+                    let subagents_running = num0(s.get("subagents_running"));
                     json!({
                         "index": i + 1,
-                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
-                        "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
+                        "session_id": seat_session_label(s.get("session_id")).unwrap_or_default(),
+                        "state": if inflight > 0.0 || subagents_running > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
                         "inflight": n(inflight),
                         "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
-                        "subagents_queued": 0,
-                        "subagents_max": null,
+                        "subagents_running": n(subagents_running),
+                        "subagents_queued": n(num0(s.get("subagents_queued"))),
+                        "parent_session_id": seat_session_label(s.get("parent_session_id")),
+                        "subagents_max": live_max_subagents,
                         "held_until": held.map_or(Value::Null, n),
                     })
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &str) -> Value {
+    let live_max = [
+        num0(node.get("max_primary_sessions")),
+        num0(node.get("max_sessions")),
+    ]
+    .into_iter()
+    .filter(|v| *v > 0.0)
+    .reduce(f64::min)
+    .or_else(|| {
+        if default_main_pool == "openai" {
+            return None;
+        }
+        [
+            num0(node.get("effective_max_concurrency")),
+            num0(node.get("max_concurrency")),
+        ]
+        .into_iter()
+        .find(|v| *v > 0.0)
+    })
+    .unwrap_or(0.0);
+    let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
+        _ if default_main_pool == "openai" && nn(node.get("online_sessions")).is_some() => {
+            num0(node.get("online_sessions"))
+        }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
     };
@@ -539,6 +564,20 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     }
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
+    }
+    for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
+        "online_sessions",
+        "held_sessions",
+        "effective_max_concurrency",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
+        if let Some(value) = node.get(field) {
+            s.insert(field.into(), value.clone());
+        }
     }
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
@@ -596,31 +635,7 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
         "queue_depth".into(),
         n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
     );
-    let sessions: Vec<Value> = node
-        .get("sessions")
-        .and_then(Value::as_array)
-        .map(|ss| {
-            ss.iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let inflight = num0(s.get("inflight"));
-                    let held = num0(s.get("held_until_ms"));
-                    let held = (held > 0.0).then_some(held);
-                    json!({
-                        "index": i + 1,
-                        "session_id": s.get("session_id").filter(|v| truthy(v)).map(to_js_string).unwrap_or_default(),
-                        "state": if inflight > 0.0 { "active" } else if held.is_some() { "held" } else { "occupied" },
-                        "inflight": n(inflight),
-                        "is_primary": s.get("is_primary").is_some_and(truthy),
-                        "subagents_running": 0,
-                        "subagents_queued": 0,
-                        "subagents_max": null,
-                        "held_until": held.map_or(Value::Null, n),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let sessions = live_seat_sessions(node);
     let active_sessions = match nn(node.get("active_sessions")) {
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
@@ -636,6 +651,17 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     }
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
+    }
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
+        if let Some(value) = node.get(field) {
+            s.insert(field.into(), value.clone());
+        }
     }
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
@@ -985,6 +1011,9 @@ impl vm2_panel::p10::SchedulerView for ProcessSchedulerView {
 
 // ------------------------------------------------------------------------------ pool live
 
+/// How long the pools build waits for the Gemini host's environment list.
+const GEMINI_LIST_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// The pool views' live context (`assembleLiveContext`).
 pub struct ProcessPoolLive {
     pub engine: Arc<SchedulerEngine>,
@@ -1037,12 +1066,16 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
             }
         }
         let host = self.gemini_host.clone();
+        // Node reads the in-memory scheduler list here; the host round-trip is bounded so a busy
+        // Gemini host cannot hold the pools build (and its blocking thread) past the wait. On a
+        // timeout the previous list is kept, however old.
         let fetched = match tokio::runtime::Handle::try_current() {
             Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
                 tokio::task::block_in_place(|| {
                     h.block_on(async move {
-                        host.call("list", json!({}))
+                        tokio::time::timeout(GEMINI_LIST_WAIT, host.call("list", json!({})))
                             .await
+                            .ok()?
                             .ok()
                             .and_then(|v| v.get("environments").and_then(Value::as_array).cloned())
                     })
@@ -1081,7 +1114,7 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
 
 // ------------------------------------------------------------------------------ dashboard facts
 
-/// Host / gateway / proxy facts of `/api/panel/dashboard`, and its per-slot view.
+/// Host / proxy facts of `/api/panel/dashboard`, and its per-slot view.
 pub struct ProcessDashboardFacts {
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     pub slots: Arc<dyn vm2_panel::services::SlotDirectory>,
@@ -1115,7 +1148,7 @@ pub async fn live_credentials(
         Box::pin(async move {
             let id = vm.get("id").map(to_js_string).unwrap_or_default();
             let home = root.join("vms").join(&id).join("cli-home");
-            let file = tokio::task::spawn_blocking(move || {
+            let file = vm2_panel::swr::spawn_blocking_load(move || {
                 vm2_oauth::credfile::read_slot_credential_identity(&home)
             })
             .await
@@ -1209,9 +1242,13 @@ pub fn build_daily_sessions_map(
             acc_key.as_str()
         };
         let (used, pending) = engine.daily_session_counts(lookup_key, &node_key, reset_tz, now_u64);
-        if let Some(view) = vm2_panel::handlers::slots::view::build_daily_session_view(
+        if let Some(mut view) = vm2_panel::handlers::slots::view::build_daily_session_view(
             vm, routing, used, pending, now_f,
         ) {
+            let (h_used, h_release) = engine.hourly_session_counts(lookup_key, now_u64);
+            vm2_panel::handlers::slots::view::attach_hourly_session_view(
+                &mut view, vm, routing, h_used, h_release,
+            );
             out.insert(id.to_owned(), view);
         }
     }
@@ -1277,15 +1314,19 @@ impl LiveListInputs {
             if !want_runtime {
                 return (None, timed(t));
             }
-            let m = self.store.account_runtime().list().await.ok().map(|rows| {
-                let mut m = HashMap::new();
-                for r in rows {
-                    if let (Some(id), Ok(v)) = (r.account_id.clone(), serde_json::to_value(&r)) {
-                        m.insert(id, v);
-                    }
+            let m = match self.store.account_runtime().list().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| {
+                        let id = row.account_id.clone()?;
+                        Some((id, serde_json::to_value(row).ok()?))
+                    })
+                    .collect::<Option<HashMap<_, _>>>(),
+                Err(_) => {
+                    tracing::warn!("[panel] account_runtime list failed, snapshot is incomplete");
+                    None
                 }
-                m
-            });
+            };
             (m, timed(t))
         };
         let want_identities = i.slot_identities.is_none();
@@ -1398,7 +1439,8 @@ impl LiveListInputs {
             ));
         }
         i.phase_ms.push(("sched", sched_ms));
-        if runtime.is_some() {
+        if want_runtime {
+            i.runtime_unavailable = runtime.is_none();
             i.runtime_by_id = runtime;
         }
         i.phase_ms.push(("runtime", runtime_ms));
@@ -1429,44 +1471,61 @@ impl LiveListInputs {
 }
 
 impl ProcessDashboardFacts {
-    async fn pool_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+    /// The pool rows + config for the views: one bounded read of `ProxyService.ctl` (the prober
+    /// and exit writes hold it across their PostgreSQL save), the previous copy when it stays busy.
+    /// The 1000+ public views are built from the copy off the lock, on a blocking thread: building
+    /// them under the lock made every `/vms` build, probe and Gemini inventory queue behind each
+    /// other (`pool=` 1.1-17.8 s in the 2.0.233 cutover).
+    async fn pool_rows(&self) -> Arc<vm2_panel::handlers::proxies::PoolRowsCopy> {
+        self.proxies
+            .pool_copy(vm2_panel::handlers::proxies::POOL_READ_WAIT)
+            .await
+    }
+
+    pub(crate) async fn pool_snapshot_async(&self) -> Option<Value> {
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::pool_snapshot(&input),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::pool_snapshot(&input))
+        })
+        .await
+        .ok()
     }
 
     async fn proxy_snapshot_async(&self) -> Option<Value> {
-        let vms = self.slots.list_views().await;
+        let (vms, pool) = tokio::join!(self.slots.list_views(), self.pool_rows());
         let nodes = self.cluster_nodes.nodes();
-        let ctl = self.proxies.ctl.lock().await;
-        let anthropic = |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
-        let input = vm2_panel::handlers::proxy_view::SnapshotInput {
-            rows: ctl.pool.rows(),
-            config: &ctl.pool.config,
-            facts: vm2_panel::handlers::proxy_view::SlotFacts {
-                vms: &vms,
-                nodes: &nodes,
-            },
-            probing: false,
-            anthropic: &anthropic,
-        };
-        Some(Value::Object(
-            vm2_panel::handlers::proxy_view::panel_snapshot(&input, "admin", None),
-        ))
+        vm2_panel::swr::spawn_blocking_load(move || {
+            let anthropic =
+                |_p: &vm2_slot::jscompat_local::json::JsObject| -> Option<Value> { None };
+            let input = vm2_panel::handlers::proxy_view::SnapshotInput {
+                rows: &pool.rows,
+                config: &pool.config,
+                facts: vm2_panel::handlers::proxy_view::SlotFacts {
+                    vms: &vms,
+                    nodes: &nodes,
+                },
+                probing: false,
+                anthropic: &anthropic,
+            };
+            Value::Object(vm2_panel::handlers::proxy_view::panel_snapshot(
+                &input, "admin", None,
+            ))
+        })
+        .await
+        .ok()
     }
 }
 
@@ -1522,10 +1581,37 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
+pub(super) fn host_cpu_stats(load1: f64) -> (f64, f64) {
+    // /proc/loadavg covers the host, while available_parallelism respects the gateway's CPU quota.
+    #[cfg(unix)]
+    // SAFETY: sysconf takes a valid selector and no pointers.
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    #[cfg(not(unix))]
+    let online = -1;
+    cpu_stats_for_load(load1, online, || {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    })
+}
+
+fn cpu_stats_for_load(
+    load1: f64,
+    online: libc::c_long,
+    fallback: impl FnOnce() -> usize,
+) -> (f64, f64) {
+    let cpus = if online > 0 {
+        online as f64
+    } else {
+        fallback() as f64
+    };
+    let cpu_pct = round1((load1 / cpus * 100.0).clamp(0.0, 100.0));
+    (cpus, cpu_pct)
+}
+
+/// Local host figures from `/proc`. `cpu_pct` is the 1-minute load per CPU, not a measured CPU
+/// share; `memory_pressure` is null until this machine was sampled.
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1534,18 +1620,10 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         0.0
     };
     let rss = rss_bytes();
-    let memory_pressure = match host_memory {
-        Some(hm) => {
-            let cfg = hm.config();
-            json!({
-                "enabled": cfg.enabled,
-                "level": hm.level_of(vm2_slotjobs::host_memory::LOCAL).as_str(),
-                "tight_available_ratio": cfg.tight_available_ratio,
-                "critical_available_ratio": cfg.critical_available_ratio,
-            })
-        }
-        None => Value::Null,
-    };
+    let memory_pressure = crate::cp_wire::slots::host_memory_pressure_of(
+        host_memory,
+        vm2_slotjobs::host_memory::LOCAL,
+    );
     json!({
         "cpu_count": n(cpus),
         "load1": n(l1),
@@ -1557,8 +1635,6 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": memory_pressure,
@@ -1582,14 +1658,29 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         _active: Option<&str>,
         bypass: bool,
     ) -> Vec<Value> {
-        let records = self.slot_data.records().await;
+        self.vm_snapshot(listed, _active, bypass).await.0
+    }
+
+    async fn vm_snapshot(
+        &self,
+        listed: Vec<Value>,
+        _active: Option<&str>,
+        bypass: bool,
+    ) -> (Vec<Value>, bool) {
+        let (records, complete) = self.slot_data.records_snapshot().await;
         let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()
             .filter_map(|r| r.get("id").map(|id| (to_js_string(id), r)))
             .collect();
-        listed
+        let complete = complete
+            && !inputs.runtime_unavailable
+            && by_id.len() == listed.len()
+            && listed
+                .iter()
+                .all(|s| s["id"].as_str().is_some_and(|id| by_id.contains_key(id)));
+        let views = listed
             .into_iter()
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
@@ -1603,18 +1694,12 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
             })
-            .collect()
+            .collect();
+        (views, complete)
     }
 
     fn host_stats(&self) -> Value {
         host_stats(self.started, self.host_memory.as_deref())
-    }
-
-    fn gateway_stats(&self) -> Value {
-        json!({
-            "requests": 0, "passthrough": 0, "convert": 0, "rewrite": 0,
-            "stream": 0, "errors": 0, "by_route": {},
-        })
     }
 
     fn proxy_snapshot(&self) -> Option<Value> {
@@ -1695,6 +1780,34 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
     }
 }
 
+#[test]
+fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
+    let parallelism = || 2;
+    assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
+    assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
+}
+
+#[test]
+fn host_memory_pressure_carries_the_ratio_the_panel_prints() {
+    use vm2_slot::jscompat_local::json::JsValue;
+    struct NoNodes;
+    impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+    let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+        "host_memory_pressure": { "enabled": true }
+    })));
+    let hm = HostMemoryPressure::new(
+        Arc::new(move || routing.clone()),
+        Arc::new(|| Some((100.0, 5.0))),
+        Arc::new(NoNodes),
+        Arc::new(|| 1_800_000_000_000),
+    );
+    hm.refresh();
+    assert_eq!(
+        host_stats(std::time::Instant::now(), Some(&hm))["memory_pressure"],
+        json!({ "level": "critical", "ratio": 0.05 })
+    );
+}
+
 #[cfg(test)]
 mod codex_routing_summary_tests {
     use super::*;
@@ -1763,6 +1876,30 @@ mod codex_routing_summary_tests {
     }
 
     #[test]
+    fn panel_seat_ids_are_opaque_and_parent_links_still_match() {
+        let rows = live_seat_sessions(&json!({"sessions":[
+            {"session_id":"fake-private-root", "is_primary":true},
+            {"session_id":"fake-private-child", "parent_session_id":"fake-private-root"}
+        ]}));
+        assert!(!json!(rows).to_string().contains("fake-private"));
+        assert_eq!(rows[0]["session_id"], rows[1]["parent_session_id"]);
+        assert_ne!(rows[0]["session_id"], rows[1]["session_id"]);
+        assert!(rows[0]["parent_session_id"].is_null());
+    }
+
+    #[test]
+    fn primary_limit_bounds_live_denominator() {
+        let row = build_seat_entry(
+            &json!({"max_sessions":6,"max_primary_sessions":2,
+            "max_subagents_per_session":3,"active_sessions":2}),
+            None,
+            "anthropic",
+        );
+        assert_eq!(row["seats_used"], 2);
+        assert_eq!(row["seats_max"], 2);
+    }
+
+    #[test]
     fn seat_snapshot_exports_weight_tier_rpm_and_gemini_sessions() {
         let live = json!({
             "global_queue_depth": 0,
@@ -1821,5 +1958,46 @@ mod codex_routing_summary_tests {
         assert_eq!(snap["gemini_seats"]["gem-1"]["rpm"], json!(8));
         assert_eq!(snap["gemini_seats"]["gem-1"]["weight_tier"], json!(4));
         assert_eq!(snap["gemini_seats"]["gem-1"]["queue_depth"], json!(1));
+    }
+
+    #[test]
+    fn seat_snapshot_projects_live_subagent_counts_and_cap() {
+        let live = json!({
+            "pools": [],
+            "nodes": [
+                {
+                    "node_key": "claude_vm:vm-1",
+                    "node_type": "claude_vm",
+                    "node_id": "vm-1",
+                    "schedulable": true,
+                    "in_flight": 4,
+                    "online_sessions": 1,
+                    "held_sessions": 0,
+                    "active_sessions": 1,
+                    "max_sessions": 4,
+                    "max_concurrency": 8,
+                    "effective_max_concurrency": 7,
+                    "max_subagents_per_session": 3,
+                    "sessions": [
+                        {
+                            "session_id": "p1",
+                            "inflight": 1,
+                            "is_primary": true,
+                            "subagents_running": 3,
+                            "subagents_queued": 2,
+                            "held_until_ms": null
+                        }
+                    ]
+                }
+            ]
+        });
+        let snap = seat_snapshot(Some(&live), 50.0);
+        let p1 = &snap["seats"]["vm-1"]["sessions"][0];
+        assert_eq!(p1["subagents_running"], json!(3));
+        assert_eq!(p1["subagents_queued"], json!(2));
+        assert_eq!(snap["seats"]["vm-1"]["online_sessions"], 1);
+        assert_eq!(snap["seats"]["vm-1"]["held_sessions"], 0);
+        assert_eq!(snap["seats"]["vm-1"]["effective_max_concurrency"], 7);
+        assert_eq!(p1["subagents_max"], json!(3));
     }
 }

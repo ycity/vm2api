@@ -37,11 +37,13 @@ use vm2_kernelops::health::{KernelExec, kernel_paths};
 use vm2_panel::handlers::slots::detail::{
     crag_telemetry_status, named_kernel, to_public_kernel_health,
 };
+use vm2_panel::handlers::slots::process_status::{APPLY_SCOPES, telemetry_held_off};
 use vm2_panel::routing::TelemetryChange;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::identity::projection::{PresetOpts, sync_slot_identity_timezone_and_preset};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue, js_trim};
 use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_slot::kernel_config::GuestIdentity;
 use vm2_slot::kind::{
     ModeOpts, VmKind, is_codex_vm, is_custom_kvm_mode, is_kvm_runtime, normalize_vm_kind,
     runtime_kind,
@@ -52,7 +54,6 @@ use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, cli_view, slot_exec_container};
 pub const TELEMETRY_UPLOAD_INTERVAL_DEFAULT: i64 = 600;
 pub const TELEMETRY_UPLOAD_INTERVAL_MIN: i64 = 60;
 pub const TELEMETRY_UPLOAD_INTERVAL_MAX: i64 = 86_400;
-pub const TELEMETRY_AUDIT_RETENTION_DAYS: [i64; 3] = [1, 7, 30];
 
 const MAX_TELEMETRY_LOG_BYTES: usize = 65_536;
 const MAX_TELEMETRY_AUDIT_BYTES: usize = 512 * 1024;
@@ -148,23 +149,6 @@ fn int_exact(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-/// `telemetryAuditRetentionDays(routing, projectRoot)`.
-pub fn telemetry_audit_retention_days(
-    routing: Option<&Value>,
-    project_root: Option<&Path>,
-    env: Option<&SlotEnv>,
-) -> i64 {
-    let resolved = routing_for(routing, project_root, env);
-    let days = resolved
-        .as_ref()
-        .and_then(|r| r.get("telemetry"))
-        .and_then(|t| t.get("audit_retention_days"));
-    match int_exact(days) {
-        Some(d) if TELEMETRY_AUDIT_RETENTION_DAYS.contains(&d) => d,
-        _ => 7,
-    }
-}
-
 /// `telemetryUploadInterval(routing)`: whole minutes within 60..=86400, default 600.
 pub fn telemetry_upload_interval(routing: Option<&Value>) -> i64 {
     let raw = routing
@@ -201,9 +185,23 @@ pub fn telemetry_disable_nonessential_traffic(routing: Option<&Value>) -> bool {
 /// (native CC follows its natural ~10s + GrowthBook cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
+/// Capability advertised by CRAG kernels running zero-PTY single-process in-memory SHM telemetry
+/// (native CC follows its natural ~10s + GrowthBook cadence without an artificial 600s batching override).
+pub const CAP_CRAG_SHM_INMEM_TELEMETRY_V1: &str = "crag_shm_inmem_telemetry_v1";
+
 fn value_array_has_cap(val: Option<&Value>, cap: &str) -> bool {
     val.and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(cap)))
+}
+
+fn value_array_has_native_telemetry_cap(val: Option<&Value>) -> bool {
+    value_array_has_cap(val, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
+        || value_array_has_cap(val, CAP_CRAG_SHM_INMEM_TELEMETRY_V1)
+}
+
+fn value_obj_has_native_telemetry_flag(obj: Option<&Value>) -> bool {
+    obj.and_then(|v| v.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) == Some(&Value::Bool(true))
+        || obj.and_then(|v| v.get(CAP_CRAG_SHM_INMEM_TELEMETRY_V1)) == Some(&Value::Bool(true))
 }
 
 fn non_empty_value_caps_array(val: Option<&Value>) -> Option<&Value> {
@@ -213,9 +211,10 @@ fn non_empty_value_caps_array(val: Option<&Value>) -> Option<&Value> {
     }
 }
 
-/// True when a CRAG VM record advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`), honoring manifest precedence and skipping `null`/non-array/empty
-/// capability fields during fallback. Explicitly non-CRAG dataplanes always return `false`.
+/// True when a CRAG VM record advertises native CC telemetry
+/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`), honoring manifest precedence
+/// and skipping `null`/non-array/empty capability fields during fallback. Explicitly non-CRAG
+/// dataplanes always return `false`.
 pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
     if let Some(dp) = vm
         .get("dataplane")
@@ -235,7 +234,7 @@ pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
         vm.pointer("/kernel_installation/manifest/capabilities"),
     ] {
         if let Some(caps @ Value::Array(_)) = manifest_caps {
-            return value_array_has_cap(Some(caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+            return value_array_has_native_telemetry_cap(Some(caps));
         }
     }
     let sources = [
@@ -249,11 +248,12 @@ pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
         .iter()
         .find_map(|obj| non_empty_value_caps_array(obj.and_then(|v| v.get("capabilities"))))
     {
-        return value_array_has_cap(Some(first_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        return value_array_has_native_telemetry_cap(Some(first_caps));
     }
-    sources.iter().any(|obj| {
-        obj.and_then(|v| v.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) == Some(&Value::Bool(true))
-    })
+    sources
+        .iter()
+        .copied()
+        .any(value_obj_has_native_telemetry_flag)
 }
 
 fn resolve_apply_crag_native_tui(
@@ -269,8 +269,9 @@ fn resolve_apply_crag_native_tui(
 
 /// `buildNativeTelemetry(vm, projectRoot, routing)` (`native-telemetry.mjs:84`).
 ///
-/// For CRAG kernels advertising `crag_native_tui_telemetry_v1`, omits `upload_interval_seconds`
-/// so native CC follows its natural ~10s + GrowthBook cadence instead of an artificial 600s batch override.
+/// For CRAG kernels advertising `crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`,
+/// omits `upload_interval_seconds` so native CC follows its natural ~10s + GrowthBook cadence
+/// instead of an artificial 600s batch override.
 pub fn build_native_telemetry(
     vm: &Value,
     project_root: Option<&Path>,
@@ -522,23 +523,19 @@ pub fn supports_crag_telemetry_upload(health: &Value) -> bool {
         && health.get("crag_telemetry_upload_v1") == Some(&Value::Bool(true))
 }
 
-pub fn supports_crag_telemetry_log(health: &Value) -> bool {
-    supports_crag_telemetry_apply(health)
-        && health.get("crag_telemetry_log_v1") == Some(&Value::Bool(true))
-}
-
 pub fn supports_crag_telemetry_audit(health: &Value) -> bool {
     supports_crag_telemetry_upload(health)
         && health.get("crag_telemetry_audit_v1") == Some(&Value::Bool(true))
 }
 
-/// True when a running CRAG v2 kernel advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`), letting native CC manage its own ~10s + GrowthBook cadence.
+/// True when a running CRAG v2 kernel advertises native CC telemetry
+/// (`crag_native_tui_telemetry_v1` or `crag_shm_inmem_telemetry_v1`), letting native CC manage
+/// its own ~10s + GrowthBook cadence.
 pub fn supports_crag_native_tui_telemetry(health: &Value) -> bool {
     health.get("ok") == Some(&Value::Bool(true))
         && crag_v2_kernel_active(health)
-        && (health.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1) == Some(&Value::Bool(true))
-            || value_array_has_cap(health.get("capabilities"), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1))
+        && (value_obj_has_native_telemetry_flag(Some(health))
+            || value_array_has_native_telemetry_cap(health.get("capabilities")))
 }
 
 fn sanitize_telemetry_iso(value: Option<&Value>) -> Option<String> {
@@ -928,37 +925,24 @@ pub async fn verify_crag_telemetry_policy(
     vm: &Value,
     enabled: bool,
     timeout_ms: u64,
-    audit_retention_days: Option<i64>,
     apply_fn: Option<&TelemetryApplyFn>,
 ) -> Value {
     let mut req_body = Map::new();
     req_body.insert("enabled".into(), Value::Bool(enabled));
-    if let Some(days) = audit_retention_days {
-        req_body.insert("audit_retention_days".into(), json!(days));
-    }
     let req_val = Value::Object(req_body);
     let (status, body) = match apply_fn {
         Some(f) => f(project_root.to_path_buf(), vm.clone(), req_val, timeout_ms).await,
         None => uds_telemetry_apply(project_root, vm, &req_val, timeout_ms).await,
     };
 
-    let scope_ok = matches!(
-        body.get("scope").and_then(Value::as_str),
-        Some(
-            "native_claude_launch"
-                | "headless_bridge"
-                | "native_tui"
-                | "native_cc"
-                | "companion_pty"
-        )
-    );
-    let audit_ok =
-        audit_retention_days.is_none_or(|d| int_exact(body.get("audit_retention_days")) == Some(d));
+    let scope_ok = body
+        .get("scope")
+        .and_then(Value::as_str)
+        .is_some_and(|s| APPLY_SCOPES.contains(&s));
     if status == 200
         && body.get("ok") == Some(&Value::Bool(true))
         && body.get("applied") == Some(&Value::Bool(true))
         && body.get("enabled") == Some(&Value::Bool(enabled))
-        && audit_ok
         && scope_ok
         && matches!(body.get("upload_confirmed"), Some(Value::Bool(_)))
     {
@@ -980,9 +964,6 @@ pub async fn verify_crag_telemetry_policy(
             body.get("scope").cloned().unwrap_or(Value::Null),
         );
         out.insert("upload_confirmed".into(), Value::Bool(upload_confirmed));
-        if let Some(days) = audit_retention_days {
-            out.insert("audit_retention_days".into(), json!(days));
-        }
         if let Some(ts) = last_upload_at {
             out.insert("last_upload_at".into(), Value::String(ts));
         }
@@ -1437,6 +1418,29 @@ pub fn sync_native_telemetry_config(
     }
 }
 
+/// What a running CRAG kernel is sent once the slot's settings are published. An on that
+/// `telemetry_held_off` refuses is not sent; the saved setting stands.
+async fn apply_live_crag_policy(
+    project_root: &Path,
+    record: &Value,
+    enabled: bool,
+    slot: GuestIdentity,
+    health: Option<&Value>,
+    timeout_ms: u64,
+    apply_fn: Option<&TelemetryApplyFn>,
+) -> Value {
+    if enabled && let Some(reason) = telemetry_held_off(slot, health) {
+        return json!({
+            "ok": true,
+            "applied": false,
+            "enabled": false,
+            "code": "telemetry_held_off",
+            "error": reason,
+        });
+    }
+    verify_crag_telemetry_policy(project_root, record, enabled, timeout_ms, apply_fn).await
+}
+
 // ------------------------------------------------------------------ applyNativeTelemetry
 
 fn vm_kind_label(kind: VmKind) -> &'static str {
@@ -1578,7 +1582,6 @@ async fn restart_for_crag_telemetry(
                     &cur,
                     enabled,
                     timeout_ms,
-                    None,
                     hooks.apply_fn.as_ref(),
                 )
                 .await;
@@ -1671,7 +1674,6 @@ async fn restart_for_crag_telemetry(
                     &latest,
                     enabled,
                     timeout_ms,
-                    None,
                     hooks.apply_fn.as_ref(),
                 )
                 .await;
@@ -1993,22 +1995,13 @@ pub async fn apply_native_telemetry(
                 result.insert("error".into(), json!("运行中的 CRAG 不支持遥测生效路由"));
                 return Value::Object(result);
             }
-            let audit_days = health
-                .as_ref()
-                .is_some_and(supports_crag_telemetry_audit)
-                .then(|| {
-                    telemetry_audit_retention_days(
-                        Some(routing),
-                        Some(&deps.project_root),
-                        Some(&deps.env),
-                    )
-                });
-            let verified = verify_crag_telemetry_policy(
+            let verified = apply_live_crag_policy(
                 &deps.project_root,
                 &record,
                 enabled,
+                deps.guest_identity(&record, routing),
+                health.as_ref(),
                 timeout_ms,
-                audit_days,
                 hooks.apply_fn.as_ref(),
             )
             .await;
@@ -2240,7 +2233,6 @@ pub async fn sync_telemetry_upload_interval(
             && !opt_in
             && !change.disable_nonessential_changed
             && res.get("applied") == Some(&Value::Bool(true))
-            && res.get("audit_retention_days").is_none()
         {
             skipped += 1;
             continue;
@@ -2411,6 +2403,71 @@ mod stage3_telemetry_tests {
         assert!(!supports_crag_native_tui_telemetry(&health_legacy));
     }
 
+    /// The 6.0.44 apply route: exactly `{enabled}`, anything else is a 400; scope `native_tui`.
+    fn strict_kernel(sent: Arc<std::sync::Mutex<Vec<Value>>>) -> TelemetryApplyFn {
+        Arc::new(move |_root, _vm, req, _timeout| {
+            sent.lock().unwrap().push(req.clone());
+            Box::pin(async move {
+                match req.as_object().filter(|o| o.len() == 1) {
+                    Some(o) if o.get("enabled").is_some_and(Value::is_boolean) => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "applied": true,
+                            "enabled": o["enabled"],
+                            "scope": "native_tui",
+                            "upload_confirmed": o["enabled"],
+                        }),
+                    ),
+                    _ => (
+                        400,
+                        json!({ "error": {
+                            "type": "invalid_request_error",
+                            "message": "expected only a boolean enabled field",
+                        }}),
+                    ),
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn running_crag_kernel_accepts_the_published_telemetry_policy() {
+        let current = json!({ "ok": true, "crag_native_tui_telemetry_v1": true });
+        let old = json!({ "ok": true });
+        for slot in [
+            GuestIdentity::NotUsed,
+            GuestIdentity::PushedKernel,
+            GuestIdentity::SharedStoreKernel,
+        ] {
+            for health in [Some(&current), Some(&old), None] {
+                for enabled in [true, false] {
+                    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let kernel = strict_kernel(sent.clone());
+                    let res = apply_live_crag_policy(
+                        Path::new("/tmp"),
+                        &json!({ "id": "vm-strict-1" }),
+                        enabled,
+                        slot,
+                        health,
+                        2000,
+                        Some(&kernel),
+                    )
+                    .await;
+                    assert_eq!(res["ok"], true, "{res}");
+                    // Only a guest-identity slot on an old or unread kernel is not turned on.
+                    if enabled && slot != GuestIdentity::NotUsed && health != Some(&current) {
+                        assert_eq!(res["applied"], false, "{res}");
+                        assert!(sent.lock().unwrap().is_empty());
+                    } else {
+                        assert_eq!(res["applied"], true, "{res}");
+                        assert_eq!(*sent.lock().unwrap(), vec![json!({ "enabled": enabled })]);
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn verify_crag_telemetry_policy_accepts_companion_pty_native_tui_scopes() {
         let vm = json!({ "id": "vm-pty-1" });
@@ -2419,6 +2476,7 @@ mod stage3_telemetry_tests {
             "native_cc",
             "companion_pty",
             "headless_bridge",
+            "shm_inmem",
         ] {
             let scope_owned = scope.to_owned();
             let mock_apply: TelemetryApplyFn = Arc::new(move |_root, _vm, req, _timeout| {
@@ -2431,25 +2489,151 @@ mod stage3_telemetry_tests {
                             "applied": true,
                             "enabled": req["enabled"],
                             "scope": s,
-                            "audit_retention_days": req["audit_retention_days"],
+                            "backend": s,
+                            "companion_pid": Value::Null,
                             "upload_confirmed": req["enabled"],
                         }),
                     )
                 })
             });
-            let res = verify_crag_telemetry_policy(
-                Path::new("/tmp"),
-                &vm,
-                true,
-                2000,
-                Some(7),
-                Some(&mock_apply),
-            )
-            .await;
+            let res =
+                verify_crag_telemetry_policy(Path::new("/tmp"), &vm, true, 2000, Some(&mock_apply))
+                    .await;
             assert_eq!(res["ok"], true, "scope {scope} should succeed: {res}");
             assert_eq!(res["scope"], scope);
             assert_eq!(res["upload_confirmed"], true);
         }
+    }
+
+    #[tokio::test]
+    async fn shm_inmem_telemetry_capability_omits_600s_override_and_handles_null_companion_pid() {
+        let routing = json!({ "telemetry": { "upload_interval_seconds": 600 } });
+
+        let vm_shm = json!({
+            "id": "vm-shm-1",
+            "proxy": { "id": "px-shm" },
+            "capabilities": null,
+            "worker_status": { "capabilities": [CAP_CRAG_SHM_INMEM_TELEMETRY_V1] }
+        });
+        assert!(vm_supports_crag_native_tui_telemetry(&vm_shm));
+        let cfg_shm = build_native_telemetry(&vm_shm, None, None, Some(&routing));
+        assert!(
+            cfg_shm.get("upload_interval_seconds").is_none(),
+            "crag_shm_inmem_telemetry_v1 must omit 600s batching override: {cfg_shm}"
+        );
+        assert_eq!(cfg_shm["proxy_id"], "px-shm");
+
+        // Boolean flag fallback and manifest precedence mirror `crag_native_tui_telemetry_v1`.
+        let vm_shm_flag = json!({
+            "id": "vm-shm-flag",
+            "worker_status": { "crag_shm_inmem_telemetry_v1": true }
+        });
+        assert!(vm_supports_crag_native_tui_telemetry(&vm_shm_flag));
+
+        let vm_manifest_override = json!({
+            "id": "vm-shm-manifest-override",
+            "manifest": { "capabilities": ["prompt_spec_v1"] },
+            "worker_status": { "capabilities": [CAP_CRAG_SHM_INMEM_TELEMETRY_V1] }
+        });
+        assert!(!vm_supports_crag_native_tui_telemetry(
+            &vm_manifest_override
+        ));
+
+        let vm_non_crag = json!({
+            "id": "vm-wrap-shm",
+            "dataplane": "wrap",
+            "worker_status": { "capabilities": [CAP_CRAG_SHM_INMEM_TELEMETRY_V1] }
+        });
+        assert!(!vm_supports_crag_native_tui_telemetry(&vm_non_crag));
+
+        // Health capability recognition (both `capabilities` array and top-level bool).
+        let health_caps = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "capabilities": [CAP_CRAG_SHM_INMEM_TELEMETRY_V1],
+            "companion_pid": Value::Null,
+        });
+        let health_flag = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "crag_shm_inmem_telemetry_v1": true,
+            "companion_pid": Value::Null,
+        });
+        assert!(supports_crag_native_tui_telemetry(&health_caps));
+        assert!(supports_crag_native_tui_telemetry(&health_flag));
+        assert!(resolve_apply_crag_native_tui(
+            true,
+            true,
+            Some(&health_caps),
+            &json!({ "id": "vm-shm-1" })
+        ));
+        assert!(!resolve_apply_crag_native_tui(
+            false,
+            false,
+            Some(&health_caps),
+            &vm_shm
+        ));
+
+        // Guest-identity live apply accepts `crag_shm_inmem_telemetry_v1` + `scope: "shm_inmem"`.
+        for health in [&health_caps, &health_flag] {
+            for slot in [
+                GuestIdentity::NotUsed,
+                GuestIdentity::PushedKernel,
+                GuestIdentity::SharedStoreKernel,
+            ] {
+                let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sent_cb = Arc::clone(&sent);
+                let kernel: TelemetryApplyFn = Arc::new(move |_root, _vm, req, _timeout| {
+                    sent_cb.lock().unwrap().push(req.clone());
+                    Box::pin(async move {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "applied": true,
+                                "enabled": req["enabled"],
+                                "scope": "shm_inmem",
+                                "backend": "shm_inmem",
+                                "companion_pid": Value::Null,
+                                "upload_confirmed": req["enabled"],
+                            }),
+                        )
+                    })
+                });
+                let res = apply_live_crag_policy(
+                    Path::new("/tmp"),
+                    &json!({ "id": "vm-shm-live" }),
+                    true,
+                    slot,
+                    Some(health),
+                    2000,
+                    Some(&kernel),
+                )
+                .await;
+                assert_eq!(res["ok"], true, "{res}");
+                assert_eq!(res["applied"], true, "{res}");
+                assert_eq!(res["scope"], "shm_inmem", "{res}");
+                assert_eq!(*sent.lock().unwrap(), vec![json!({ "enabled": true })]);
+            }
+        }
+
+        // Single-PID status payload with `companion_pid: null` sanitizes cleanly.
+        let status = sanitize_crag_telemetry_status(Some(&json!({
+            "enabled": true,
+            "opted_out": false,
+            "upload_confirmed": true,
+            "backend": "shm_inmem",
+            "scope": "shm_inmem",
+            "companion_pid": Value::Null,
+            "pending_events": 0,
+            "sent_events_total": 7,
+            "failed_batches_total": 0,
+            "last_upload_at": "2026-12-26T09:10:00Z",
+        })))
+        .expect("shm_inmem status with companion_pid: null must sanitize cleanly");
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["upload_confirmed"], true);
+        assert_eq!(status["sent_events_total"], 7);
     }
 
     #[test]

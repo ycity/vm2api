@@ -3,6 +3,7 @@ import type {
   PromptMaskMode,
   ProviderScope,
   SystemPromptMode,
+  ThinkingSignatureReplaceMode,
   WeightTierMode,
 } from '@/types/panel-pools'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
@@ -243,7 +244,7 @@ export function WeightTierBadge({
       className={cn(
         'inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums',
         high
-          ? 'bg-primary/15 text-primary ring-1 ring-primary/40 ring-inset'
+          ? 'bg-primary/15 text-primary ring-1 ring-primary/40 ring-inset max-md:text-foreground'
           : mid
             ? 'bg-muted text-foreground ring-1 ring-border ring-inset'
             : 'bg-muted/60 text-muted-foreground',
@@ -251,13 +252,21 @@ export function WeightTierBadge({
       )}
       title={
         valid
-          ? `有效权重等级 ${n}（${override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
+          ? `有效权重等级 ${n}（${mode === 'fixed' ? '降智固定' : override ? '池成员覆盖' : isManual ? '手动 manual' : '自动 auto'}，1–10 数值越高越优先）`
           : '未设置权重等级'
       }
     >
       <span>有效 {valid ? n : '—'}</span>
       <span className='font-sans text-[10px] font-normal opacity-80'>
-        ({override ? '池覆写' : isManual ? 'manual' : 'auto'})
+        (
+        {mode === 'fixed'
+          ? '降智固定'
+          : override
+            ? '池覆写'
+            : isManual
+              ? 'manual'
+              : 'auto'}
+        )
       </span>
     </span>
   )
@@ -332,6 +341,39 @@ export function PromptMaskBadge({
         <Eye className='size-3' aria-hidden />
       )}
       {isOn ? '遮蔽开' : '遮蔽关'}
+    </Badge>
+  )
+}
+
+export function ThinkingSignatureReplaceBadge({
+  promptMode,
+  mode,
+  className,
+}: {
+  promptMode?: SystemPromptMode | null
+  mode?: ThinkingSignatureReplaceMode | null
+  className?: string
+}) {
+  if (promptMode !== 'zero_inject' || !mode || mode === 'inherit') return null
+  const isOn = mode === 'on'
+  return (
+    <Badge
+      variant='outline'
+      className={cn(
+        'gap-1 font-medium',
+        isOn
+          ? 'border-indigo-300/80 bg-indigo-50 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-200'
+          : 'border-zinc-300/80 bg-zinc-50 text-zinc-700 dark:border-zinc-600 dark:bg-zinc-800/70 dark:text-zinc-300',
+        className
+      )}
+      title={
+        isOn
+          ? '0 注入池强制开启随机替换思考签名（复用全局思考指纹库）'
+          : '0 注入池强制关闭随机替换思考签名'
+      }
+    >
+      <Sparkles className='size-3' aria-hidden />
+      {isOn ? '思考签替开' : '思考签替关'}
     </Badge>
   )
 }

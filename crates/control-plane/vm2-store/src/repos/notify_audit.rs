@@ -315,7 +315,7 @@ impl NotifyAuditRepo {
             .get("id")
             .filter(|v| crate::jscompat_local::truthy(v))
             .map(crate::jscompat_local::to_js_string)
-            .unwrap_or_else(crate::log_writer::new_uuid);
+            .unwrap_or_else(crate::uuid::new_uuid);
         let created = e
             .get("created_at")
             .filter(|v| crate::jscompat_local::truthy(v))
@@ -508,20 +508,6 @@ impl NotifyAuditRepo {
             )
             .await?;
         Ok(Some(Incident::from_row(&row)))
-    }
-
-    pub async fn delete_incident_state(&self, fingerprint: &str) -> Result<bool> {
-        let fp = js_trim(fingerprint);
-        if fp.is_empty() {
-            return Ok(false);
-        }
-        let c = self.store.db().write().await?;
-        Ok(c.execute(
-            "DELETE FROM notify_incident_state WHERE fingerprint = $1",
-            &[&fp],
-        )
-        .await?
-            > 0)
     }
 
     /// `listDeliveriesAsync({ decision, category, channel, limit, cursor })`: keyset pages on

@@ -14,7 +14,10 @@ pub mod files;
 pub mod redeem;
 pub mod rights;
 pub mod roster;
+pub mod seats;
 pub mod status;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 use crate::authority::{AuthorityClient, MAX_CRAG_HOST_ENTITLEMENT_BYTES};
 use crate::env::HostEnv;
@@ -113,6 +116,11 @@ pub trait SubscriptionHost: Send + Sync {
         let _ = vm;
         false
     }
+    /// A `cli-node` slot, which an operator may switch to CRAG.
+    fn is_cli_node_slot(&self, vm: &Value) -> bool {
+        let _ = vm;
+        false
+    }
     /// Whether `isSlotEnabled` is configured.
     fn has_slot_enabled_probe(&self) -> bool {
         false
@@ -133,6 +141,14 @@ pub trait SubscriptionHost: Send + Sync {
     ) -> BoxFut<'a, CragResult<bool>>;
     /// `holdKvmCragSubscriptionPublications(projectRoot)` → release.
     fn hold_publications(&self) -> Box<dyn FnOnce() + Send>;
+    /// Drop this process's record of what it delivered to local KVM guests, so the next delivery
+    /// checks each guest's own state (another process may have fenced it since).
+    fn forget_kvm_publications(&self);
+    /// When the slot's container was last started (ms), `None` when it is not confirmed running.
+    fn running_since<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Option<i64>> {
+        let _ = vm;
+        Box::pin(async { None })
+    }
     /// `vmLockBusy(<project>/vms/<id>.json)`.
     fn vm_lock_busy(&self, vm_id: &str) -> bool;
     /// `resolveKernelDataplane(vm, routing)`.
@@ -171,6 +187,45 @@ pub(crate) struct Inner {
     pub admission_waiters: u32,
     pub last_expiry_probe: Option<(String, i64)>,
     pub last_force_status_probe: i64,
+    /// Running local KVM slots whose guest is not confirmed on the current host grant (#4793).
+    pub kvm_sync: std::collections::BTreeMap<String, KvmSync>,
+    /// Every running local KVM slot must be checked against its guest on the next retry pass
+    /// (set by `recover()`: startup, leader takeover, panel resume).
+    pub kvm_reconcile_due: bool,
+    /// Last slot that finished or exhausted its full budget; the next pass starts after it.
+    pub kvm_sync_cursor: Option<String>,
+    /// Which rights were handed to running slots without a license.
+    pub seat_match: seats::SeatMatch,
+}
+
+/// Why a running local KVM slot's guest is not confirmed on the current host grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvmSyncState {
+    /// Not checked since this process became leader; the guest may hold a fence left by
+    /// another process.
+    Unverified,
+    /// The last delivery failed or did not reach the guest.
+    Failed,
+    /// Blocked because the slot's license was not valid; re-delivered once it is.
+    Blocked,
+}
+
+impl KvmSyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "unverified",
+            Self::Failed => "failed",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// One entry of [`HostSubscription::kvm_sync_pending`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvmSync {
+    pub state: KvmSyncState,
+    /// The failure code (`Failed`), else the state name.
+    pub code: String,
 }
 
 tokio::task_local! {
@@ -191,6 +246,8 @@ pub struct HostSubscription {
     pub(crate) host: Arc<dyn SubscriptionHost>,
     pub(crate) license: Arc<dyn LicenseBackend>,
     pub(crate) inner: Mutex<Inner>,
+    /// Read-modify-write of `released-seats.json`.
+    pub(crate) released_lock: Mutex<()>,
     /// Admission FIFO (`admissionQueue`).
     pub(crate) admission_queue: tokio::sync::Mutex<()>,
     /// Shared credential recovery (`credentialRecovery`).
@@ -262,7 +319,12 @@ impl HostSubscription {
             authority,
             host,
             license,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                // A new process knows nothing about the guests it did not deliver to.
+                kvm_reconcile_due: true,
+                ..Inner::default()
+            }),
+            released_lock: Mutex::new(()),
             admission_queue: tokio::sync::Mutex::new(()),
             recovery_lock: tokio::sync::Mutex::new(()),
             expiry_probe: tokio::sync::Mutex::new(()),

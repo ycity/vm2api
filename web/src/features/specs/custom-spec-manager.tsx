@@ -18,11 +18,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { VM_LOCALES } from '@/features/vm/create-options'
 import {
-  SPEC_OS_OPTIONS,
   draftFromSpec,
   emptySpecDraft,
   fieldsFor,
@@ -40,7 +38,10 @@ export { strippedSummary } from './custom-spec-model'
 const NONE = '__none__'
 
 function osLabel(os: CustomSpecOs): string {
-  return SPEC_OS_OPTIONS.find(([id]) => id === os)?.[1] ?? os
+  if (os === 'linux') return 'Linux'
+  if (os === 'macos') return 'macOS（已停用）'
+  if (os === 'windows') return 'Windows（已停用）'
+  return os
 }
 
 function specSummary(s: CustomSpec): string {
@@ -202,23 +203,13 @@ function SpecEditor({
             >
               系统
             </span>
-            <Segmented
-              label='自定义规格系统'
-              value={d.os}
-              onChange={(os) => set({ os, hardware: {} })}
-              options={SPEC_OS_OPTIONS.map(([value, label]) => ({
-                value,
-                label,
-              }))}
-            />
+            <p className='text-sm text-muted-foreground'>Linux (PC)</p>
           </div>
         </div>
 
         <fieldset className='space-y-2'>
           <legend className='text-xs font-medium text-muted-foreground'>
-            {d.os === 'macos'
-              ? 'Apple 真机硬件'
-              : 'PC 真机硬件（SMBIOS / DMI）'}
+            PC 真机硬件（SMBIOS / DMI）
           </legend>
           <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
             {fieldsFor(d.os).map((f) => {
@@ -286,7 +277,7 @@ function SpecEditor({
               <Input
                 id='custom-spec-oui'
                 className='font-mono tabular-nums'
-                placeholder={d.os === 'macos' ? '3c:22:fb' : '00:1b:21'}
+                placeholder='00:1b:21'
                 value={d.macOui}
                 onChange={(e) => set({ macOui: e.target.value })}
                 {...errA11y('custom-spec-oui-error', show('mac_oui'))}
@@ -467,17 +458,19 @@ export function CustomSpecManager() {
                 </span>
               ) : null}
               <span className='flex gap-1.5'>
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='ghost'
-                  onClick={() =>
-                    setEditing({ id: s.id, draft: draftFromSpec(s) })
-                  }
-                >
-                  <PencilIcon className='size-3.5' />
-                  编辑
-                </Button>
+                {s.os === 'linux' ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    onClick={() =>
+                      setEditing({ id: s.id, draft: draftFromSpec(s) })
+                    }
+                  >
+                    <PencilIcon className='size-3.5' />
+                    编辑
+                  </Button>
+                ) : null}
                 <Button
                   type='button'
                   size='sm'

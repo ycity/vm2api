@@ -27,6 +27,8 @@ use scheduler_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use vm2_schedcfg::api::{DEFAULT_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY};
 
 pub const PERMANENT_PENALTY_THRESHOLD_MS: u64 = 8_000_000_000_000_000;
 pub const RESET_WATERMARKS_SETTING_KEY: &str = "scheduler_sticky_reset_watermarks";
@@ -38,12 +40,14 @@ pub const SETTINGS_KEY_MODELS_DEV: &str = "price_catalog_modelsdev";
 /// Keep the final operation for each resolved business key. For older
 /// senders the two arrays retain their historical upserts-then-deletes order.
 /// Non-Codex keys keep the two SQL phases independent for compatibility.
-fn coalesce_deltas<U, D, K: Eq + std::hash::Hash>(
+async fn coalesce_deltas<U, D, K: Eq + std::hash::Hash + Serialize>(
+    tx: &deadpool_postgres::Transaction<'_>,
+    epoch: i64,
     upserts: &mut Vec<U>,
     deletes: &mut Vec<D>,
     revisions: &[u64],
-    upsert_key: impl FnMut(&mut U) -> Option<K>,
-    delete_key: impl FnMut(&mut D) -> Option<K>,
+    upsert_key: impl FnMut(&mut U) -> Option<DeltaKey<K>>,
+    delete_key: impl FnMut(&mut D) -> Option<DeltaKey<K>>,
 ) -> Result<usize, StoreError> {
     let len = upserts.len() + deletes.len();
     if !revisions.is_empty() && revisions.len() != len {
@@ -65,13 +69,87 @@ fn coalesce_deltas<U, D, K: Eq + std::hash::Hash>(
         *held = order.max(*held);
     }
     let mut keep = vec![false; len];
-    for (_, index) in latest.into_values() {
-        keep[index] = true;
+    let mut ids = Vec::new();
+    let mut scopes = Vec::new();
+    let mut versions = Vec::new();
+    let mut operations = Vec::new();
+    let mut indices = Vec::new();
+    for (key, (rev, index)) in latest {
+        if key.node_type != "codex_vm" {
+            keep[index] = true;
+            continue;
+        }
+        ids.push(key.id);
+        scopes.push(serde_json::to_string(&key.scope)?);
+        versions.push(key.version.map(|v| v.to_string()));
+        operations.push(
+            i64::try_from(rev.unwrap_or(0))
+                .map_err(|_| StoreError::Database("invalid Codex drain revision".into()))?,
+        );
+        indices.push(index);
+    }
+    if !ids.is_empty() {
+        // The scope tuple is a string for P and a three-element array for H.
+        // Revision zero is the old wire format. It can only follow another
+        // unsequenced writer, never a sequenced write or tombstone.
+        let rows = tx.query(
+            "WITH incoming AS (
+                SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[])
+                  WITH ORDINALITY AS d(vm_id,scope_key,version,rev,ord)
+             ), advanced AS (
+                INSERT INTO codex_drain_order AS held(vm_id,scope_key,grant_version,writer_epoch,operation_rev)
+                SELECT vm_id,scope_key,version::numeric,$5,rev FROM incoming
+                ON CONFLICT (vm_id,scope_key) DO UPDATE SET
+                    grant_version=excluded.grant_version,writer_epoch=excluded.writer_epoch,
+                    operation_rev=excluded.operation_rev
+                WHERE held.grant_version IS DISTINCT FROM excluded.grant_version
+                   OR (excluded.operation_rev=0 AND held.operation_rev=0)
+                   OR (excluded.operation_rev>0 AND (held.writer_epoch,held.operation_rev)
+                       < (excluded.writer_epoch,excluded.operation_rev))
+                RETURNING vm_id,scope_key
+             ) SELECT ord FROM incoming JOIN advanced USING(vm_id,scope_key)",
+            &[&ids, &scopes, &versions, &operations, &epoch],
+        ).await.map_err(|e| StoreError::Database(e.to_string()))?;
+        rejected += indices.len() - rows.len();
+        for row in rows {
+            keep[indices[row.get::<_, i64>(0) as usize - 1]] = true;
+        }
     }
     let mut keep = keep.into_iter();
     upserts.retain(|_| keep.next() == Some(true));
     deletes.retain(|_| keep.next() == Some(true));
     Ok(rejected)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct DeltaKey<K> {
+    node_type: String,
+    id: String,
+    scope: K,
+    version: Option<u64>,
+    delete_phase: bool,
+}
+
+impl<K> DeltaKey<K> {
+    fn new(
+        nt: &str,
+        id: &str,
+        scope: K,
+        grant: &scheduler_proto::CodexGrant,
+        delete: bool,
+    ) -> Self {
+        Self {
+            node_type: nt.to_owned(),
+            id: id.to_owned(),
+            scope,
+            version: if nt == "codex_vm" {
+                grant.version
+            } else {
+                None
+            },
+            delete_phase: delete && nt != "codex_vm",
+        }
+    }
 }
 
 /// Raw row loaded from `cluster_node_direct_links`.
@@ -108,11 +186,52 @@ pub struct DrainOutcome {
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
+    codex_epoch: AtomicI64,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
-        Self { db }
+        Self {
+            db,
+            codex_epoch: AtomicI64::new(0),
+        }
+    }
+
+    // A store belongs to one gateway writer. Reserve its epoch before accepting
+    // traffic so a deferred first drain cannot outrank the next leader.
+    pub async fn prepare_codex_writer(&self) -> Result<(), StoreError> {
+        let StoreDatabase::Postgres(pool) = &self.db;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        self.writer_epoch(&client).await.map(|_| ())
+    }
+
+    async fn writer_epoch(
+        &self,
+        client: &impl deadpool_postgres::GenericClient,
+    ) -> Result<i64, StoreError> {
+        let epoch = self.codex_epoch.load(Ordering::Acquire);
+        if epoch != 0 {
+            return Ok(epoch);
+        }
+        let next = client
+            .query_one(
+                "SELECT nextval(pg_get_serial_sequence('codex_drain_order','writer_epoch'))",
+                &[],
+            )
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?
+            .try_get(0)
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        match self
+            .codex_epoch
+            .compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(next),
+            Err(current) => Ok(current),
+        }
     }
 
     pub fn db(&self) -> &StoreDatabase {
@@ -449,8 +568,8 @@ impl SchedulerPersistenceStore {
                         &[],
                     )
                     .await
-                    .map(|r| r.get::<_, bool>(0))
-                    .unwrap_or(false);
+                    .map_err(|e| StoreError::Database(e.to_string()))?
+                    .get::<_, bool>(0);
                 if !has_table {
                     return Ok(Vec::new());
                 }
@@ -459,7 +578,7 @@ impl SchedulerPersistenceStore {
                         "SELECT node_type, node_id, axis, scope_kind, scope_id, channel, code,
                                 source, observed_at_ms, until_ms, confirm_deadline_ms, history_json, codex_grant
                          FROM scheduler_credential_health_states
-                         WHERE NOT (axis = 'capacity' AND until_ms <= $1)
+                         WHERE source = 'model_test' OR NOT (axis = 'capacity' AND until_ms <= $1)
                          ORDER BY node_type ASC, node_id ASC, axis ASC, scope_kind ASC, scope_id ASC",
                         &[&now_i64],
                     )
@@ -525,6 +644,18 @@ impl SchedulerPersistenceStore {
 
     pub async fn persist_drain_outcome(
         &self,
+        batch: &DrainResponse,
+    ) -> Result<DrainOutcome, StoreError> {
+        let mut client = None;
+        let outcome = self.persist_drain_with(&mut client, batch).await;
+        // Not reached when a stop or a handover gives up on it.
+        drop(client.map(crate::db::InUse::release));
+        outcome
+    }
+
+    async fn persist_drain_with(
+        &self,
+        client: &mut Option<crate::db::InUse>,
         batch: &DrainResponse,
     ) -> Result<DrainOutcome, StoreError> {
         let total = batch.sticky_upserts.len()
@@ -607,11 +738,12 @@ impl SchedulerPersistenceStore {
 
         match &self.db {
             StoreDatabase::Postgres(pool) => {
-                let mut client = pool
+                let taken = pool
                     .get()
                     .await
                     .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
                 let tx = client
+                    .insert(crate::db::InUse::new(taken))
                     .transaction()
                     .await
                     .map_err(|e| StoreError::Database(e.to_string()))?;
@@ -772,6 +904,11 @@ impl SchedulerPersistenceStore {
                             grant.clone().for_slot(id),
                         );
                 }
+                let epoch = if grants.is_empty() {
+                    0
+                } else {
+                    self.writer_epoch(&tx).await?
+                };
                 let mut accepted = HashMap::new();
                 for (id, candidates) in grants {
                     // A higher generation retires all older ones. For a tie, prefer
@@ -810,56 +947,61 @@ impl SchedulerPersistenceStore {
                 // Reject stale evidence before comparing revisions per SQL key.
                 let resolve = |nt: &str, id: &str, grant: &mut scheduler_proto::CodexGrant| {
                     if nt == "codex_vm" {
-                        *grant = accepted.get(id)?.resolve(id, grant)?;
+                        *grant = accepted.get(id)?.resolve(id, grant)?.for_slot(id);
                     }
                     Some(())
                 };
                 rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
                     &mut penalty_upserts,
                     &mut penalty_deletes,
                     &batch.penalty_revisions,
                     |p| {
                         let nt = p.node_type.as_str();
                         resolve(nt, &p.node_id, &mut p.codex_grant)?;
-                        Some((
-                            nt.to_owned(),
-                            p.node_id.to_string(),
+                        Some(DeltaKey::new(
+                            nt,
+                            &p.node_id,
                             p.model_scope.to_string(),
+                            &p.codex_grant,
                             false,
                         ))
                     },
                     |d| {
                         resolve(&d.0, &d.1, &mut d.3)?;
-                        Some((d.0.clone(), d.1.clone(), d.2.clone(), d.0 != "codex_vm"))
+                        Some(DeltaKey::new(&d.0, &d.1, d.2.clone(), &d.3, true))
                     },
-                )?;
+                )
+                .await?;
                 rejected += coalesce_deltas(
+                    &tx,
+                    epoch,
                     &mut health_upserts,
                     &mut health_deletes,
                     &batch.credential_health_revisions,
                     |h| {
                         resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
-                        Some((
-                            h.node_type,
-                            h.node_id.clone(),
-                            h.axis.clone(),
-                            h.scope_kind.clone(),
-                            h.scope_id.clone(),
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
                             false,
                         ))
                     },
                     |h| {
                         resolve(h.node_type.as_str(), &h.node_id, &mut h.codex_grant)?;
-                        Some((
-                            h.node_type,
-                            h.node_id.clone(),
-                            h.axis.clone(),
-                            h.scope_kind.clone(),
-                            h.scope_id.clone(),
-                            h.node_type != NodeType::CodexVm,
+                        Some(DeltaKey::new(
+                            h.node_type.as_str(),
+                            &h.node_id,
+                            (h.axis.clone(), h.scope_kind.clone(), h.scope_id.clone()),
+                            &h.codex_grant,
+                            true,
                         ))
                     },
-                )?;
+                )
+                .await?;
                 if !penalty_upserts.is_empty() {
                     let node_types: Vec<String> = penalty_upserts
                         .iter()
@@ -965,7 +1107,9 @@ impl SchedulerPersistenceStore {
                            AS d(node_type, node_id, model_scope, grant_json)
                          WHERE t.node_type = d.node_type
                            AND t.node_id = d.node_id
-                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
+                           AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                    jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                            AND t.model_scope = d.model_scope",
                         &[&node_types, &node_ids, &scopes, &grants],
                     )
@@ -1202,7 +1346,9 @@ impl SchedulerPersistenceStore {
                                    AS d(node_type, node_id, axis, scope_kind, scope_id, grant_json)
                                  WHERE t.node_type = d.node_type
                                    AND t.node_id = d.node_id
-                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb)
+                                   AND (t.node_type <> 'codex_vm' OR t.codex_grant::jsonb=d.grant_json::jsonb
+                                        OR (t.codex_grant::jsonb->>'account_key' = '' AND
+                                            jsonb_set(t.codex_grant::jsonb,'{account_key}',to_jsonb('codex_vm:' || t.node_id))=d.grant_json::jsonb))
                                    AND t.axis = d.axis
                                    AND t.scope_kind = d.scope_kind
                                    AND t.scope_id = d.scope_id",
@@ -1334,6 +1480,38 @@ impl SchedulerPersistenceStore {
         }
     }
 
+    /// Read live `settings.proxy_pool_config.ipv6_enabled` (fail-closed: `false` when unset,
+    /// malformed, or table missing).
+    pub async fn load_proxy_pool_ipv6_enabled(&self) -> Result<bool, StoreError> {
+        match &self.db {
+            StoreDatabase::Postgres(pool) => {
+                let client = pool
+                    .get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
+                let row = match client
+                    .query_opt(
+                        "SELECT value FROM settings WHERE key = 'proxy_pool_config'",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(e) if is_pg_missing_table(&e) => return Ok(false),
+                    Err(e) => return Err(StoreError::Database(pg_err_msg(&e))),
+                };
+                let Some(r) = row else {
+                    return Ok(false);
+                };
+                let raw: Option<String> = r.try_get(0).ok().flatten();
+                Ok(raw
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("ipv6_enabled").and_then(Value::as_bool))
+                    == Some(true))
+            }
+        }
+    }
+
     /// Resolve an explicit `proxies.id`, distinguishing active URLs, explicit `local` direct
     /// egress (`px-local*`), and unavailable/dead/disabled/deleted rows.
     pub async fn resolve_proxy_by_id(&self, proxy_id: &str) -> Result<ProxyIdLookup, StoreError> {
@@ -1400,14 +1578,6 @@ impl SchedulerPersistenceStore {
                     None => Ok(ProxyIdLookup::Unavailable),
                 }
             }
-        }
-    }
-
-    /// Resolve an enabled, non-dead proxy's URL by its `proxies.id`.
-    pub async fn load_proxy_url_by_id(&self, proxy_id: &str) -> Result<Option<String>, StoreError> {
-        match self.resolve_proxy_by_id(proxy_id).await? {
-            ProxyIdLookup::Url(url) => Ok(Some(url)),
-            ProxyIdLookup::LocalDirect | ProxyIdLookup::Unavailable => Ok(None),
         }
     }
 
@@ -1700,6 +1870,11 @@ impl SchedulerPersistenceStore {
                 models_set.into_iter().map(CompactString::from).collect();
             supported_models.sort();
 
+            let max_concurrency = ep
+                .max_concurrency
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY)
+                .clamp(1, MAX_MAX_CONCURRENCY);
+
             nodes.push(BackendNodeConfig {
                 node_key: node_key.clone(),
                 node_type: NodeType::ApiEndpoint,
@@ -1714,8 +1889,8 @@ impl SchedulerPersistenceStore {
                 sub_weight: 10,
                 supported_models,
                 capacity: NodeCapacityConfig {
-                    max_concurrency: 20,
-                    max_sessions: 20,
+                    max_concurrency,
+                    max_sessions: max_concurrency,
                     ..Default::default()
                 },
                 enabled: ep.enabled,
@@ -1748,6 +1923,17 @@ impl SchedulerPersistenceStore {
 
         let routing_snap = fleet.routing();
         let routing_strategies = resolve_routing_strategies(&routing_snap.raw);
+        // Use the same virtual pool policy during PG startup and control-plane refresh.
+        let virtual_pools = vm2_schedcfg::pools::VirtualCfg::from_routing(&routing_snap.raw)
+            .virtual_pools(vec![], vec![], vec![], vec![])
+            .into_iter()
+            .map(|value| {
+                serde_json::from_value(value).map_err(|e| {
+                    StoreError::Database(format!("invalid virtual pool settings: {e}"))
+                })
+            })
+            .collect::<Result<Vec<PoolConfig>, _>>()?;
+        let mixed_policy = PoolConfig::default();
 
         let mut pools: Vec<PoolConfig> = Vec::with_capacity(pool_rows.len() + 5);
         let mut pools_by_id: HashSet<String> = HashSet::with_capacity(pool_rows.len() + 5);
@@ -1800,15 +1986,19 @@ impl SchedulerPersistenceStore {
                 r.try_get(29).unwrap_or_else(|_| "inherit".to_string());
 
             let raw_idle_first: Option<i32> = r.try_get::<_, Option<i32>>(30).ok().flatten();
+            let raw_thinking_sig_mode: Option<String> = r.try_get(32).ok().flatten();
 
             let members = members_by_pool.remove(&id).unwrap_or_default();
             let unbound_idle_first_window_seconds = resolve_db_pool_idle_first_window_seconds(
                 raw_idle_first,
-                main_pool,
-                provider_scope,
                 routing_strategies.idle_first_window_seconds,
             );
             let pool_id = PoolId::from(id.as_str());
+            // No column of its own: a pool of one vendor follows the vendor, a mixed one the defaults.
+            let vendor = virtual_pools
+                .iter()
+                .find(|p| p.main_pool.is_some() && p.main_pool == main_pool)
+                .unwrap_or(&mixed_policy);
             if enabled && pool_role == PoolRole::Downgrade {
                 trusted_downgrade_pool_ids.push(pool_id.clone());
             }
@@ -1848,16 +2038,17 @@ impl SchedulerPersistenceStore {
                     scheduler_proto::default_slot_switch_enqueue_buffer_ms(),
                 sticky_max_waiting: scheduler_proto::default_sticky_max_waiting(),
                 sticky_wait_timeout_ms: scheduler_proto::default_sticky_wait_timeout_ms(),
-                sticky_escape_enabled: scheduler_proto::default_sticky_escape_enabled(),
-                sticky_escape_ttft_ms: scheduler_proto::default_sticky_escape_ttft_ms(),
-                sticky_escape_error_rate: scheduler_proto::default_sticky_escape_error_rate(),
-                sticky_escape_cooldown_ms: scheduler_proto::default_sticky_escape_cooldown_ms(),
+                sticky_escape_enabled: vendor.sticky_escape_enabled,
+                sticky_escape_ttft_ms: vendor.sticky_escape_ttft_ms,
+                sticky_escape_error_rate: vendor.sticky_escape_error_rate,
+                sticky_escape_cooldown_ms: vendor.sticky_escape_cooldown_ms,
                 machine_sticky_enabled,
                 machine_ttl_seconds: raw_m_ttl.clamp(60, 2_592_000) as u64,
                 session_sticky_enabled,
                 session_ttl_seconds: raw_s_ttl.clamp(60, 604_800) as u64,
                 session_busy_wait_ms: raw_busy_wait.clamp(0, 30_000) as u64,
                 session_overflow_policy: parse_session_overflow_policy(&raw_overflow),
+                reject_foreign_session: r.get::<_, Option<String>>(31).map(CompactString::from),
                 unbound_idle_first_window_seconds,
                 system_prompt_mode: parse_system_prompt_mode(&raw_prompt_mode, provider_scope),
                 system_prompt_preset: CompactString::from(if raw_prompt_preset.is_empty() {
@@ -1877,6 +2068,9 @@ impl SchedulerPersistenceStore {
                     .map(CompactString::from)
                     .collect(),
                 prompt_mask_mode: parse_prompt_mask_mode(&raw_prompt_mask_mode),
+                thinking_signature_replace_mode: parse_thinking_signature_replace_mode(
+                    raw_thinking_sig_mode.as_deref(),
+                ),
                 members,
             });
         }
@@ -1889,92 +2083,19 @@ impl SchedulerPersistenceStore {
             .cloned()
             .collect();
 
-        let make_virtual = |id: &str,
-                            name: &str,
-                            provider_scope: ProviderScope,
-                            intra_tier_strategy: IntraTierStrategy,
-                            prompt_mode: SystemPromptMode,
-                            idle_first_window: u64,
-                            machine_sticky_enabled: bool,
-                            session_ttl_seconds: u64,
-                            members: Vec<PoolMemberConfig>| PoolConfig {
-            id: PoolId::from(id),
-            slug: CompactString::from(id),
-            name: CompactString::from(name),
-            enabled: true,
-            exclusive_members: false,
-            provider_scope,
-            main_pool: MainPoolKind::from_provider_scope(provider_scope),
-            sort_order: 10_000,
-            intra_tier_strategy,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
-            unbound_idle_first_window_seconds: idle_first_window,
-            system_prompt_mode: prompt_mode,
-            machine_sticky_enabled,
-            session_sticky_enabled: true,
-            session_ttl_seconds,
-            members,
-            ..Default::default()
-        };
-
-        let virtual_pools = [
-            make_virtual(
-                "__virtual_claude__",
-                "Virtual Legacy Claude",
-                ProviderScope::Anthropic,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                claude_members,
-            ),
-            make_virtual(
-                "__virtual_codex__",
-                "Virtual Legacy Codex",
-                ProviderScope::Openai,
-                routing_strategies.codex,
-                SystemPromptMode::Passthrough,
-                0,
-                true,
-                86_400,
-                codex_members,
-            ),
-            make_virtual(
-                "__virtual_gemini__",
-                "Virtual Legacy Gemini",
-                ProviderScope::Google,
-                routing_strategies.gemini,
-                SystemPromptMode::Passthrough,
-                routing_strategies.idle_first_window_seconds,
-                false,
-                1_800,
-                gemini_members,
-            ),
-            make_virtual(
-                "__virtual_api__",
-                "Virtual Legacy API",
-                ProviderScope::Api,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                0,
-                true,
-                86_400,
-                api_members,
-            ),
-            make_virtual(
-                "__virtual_all__",
-                "Virtual Legacy All",
-                ProviderScope::Mixed,
-                routing_strategies.global,
-                SystemPromptMode::InheritGlobal,
-                routing_strategies.idle_first_window_seconds,
-                true,
-                86_400,
-                all_members,
-            ),
-        ];
-        for vp in virtual_pools {
+        for settings in virtual_pools {
+            let members = match settings.provider_scope {
+                ProviderScope::Anthropic => claude_members.clone(),
+                ProviderScope::Openai => codex_members.clone(),
+                ProviderScope::Google => gemini_members.clone(),
+                ProviderScope::Api => api_members.clone(),
+                ProviderScope::Mixed => all_members.clone(),
+            };
+            // Capacity waits follow Settings even before the first control-plane sync.
+            let vp = PoolConfig {
+                members,
+                ..settings
+            };
             if !pools_by_id.contains(vp.id.as_str()) {
                 pools_by_id.insert(vp.id.to_string());
                 pools.push(vp);
@@ -1991,7 +2112,9 @@ impl SchedulerPersistenceStore {
             pools,
             nodes,
             gemini_turn_bindings: Default::default(),
+            gemini_inventory_unavailable: false,
             codex_grant_versions: Default::default(),
+            codex_member_hashes: Default::default(),
             codex_quota: Default::default(),
             anthropic_quota: None,
             credential_health,
@@ -2092,7 +2215,9 @@ async fn query_scheduler_pool_rows(
                         session_sticky_enabled, session_ttl_seconds, session_busy_wait_ms,
                         session_overflow_policy, system_prompt_mode, system_prompt_preset,
                         system_prompt_text, client_system_policy, jev_profile,
-                        {caps_col}, {models_col}, {mask_col}, {idle_col}
+                        {caps_col}, {models_col}, {mask_col}, {idle_col},
+                        to_jsonb(scheduler_pools)->>'reject_foreign_session',
+                        to_jsonb(scheduler_pools)->>'thinking_signature_replace_mode'
                  FROM scheduler_pools
                  ORDER BY sort_order ASC, id ASC"
             );
@@ -2111,6 +2236,7 @@ async fn query_scheduler_pool_rows(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResolvedRoutingStrategies {
+    mixed: IntraTierStrategy,
     global: IntraTierStrategy,
     codex: IntraTierStrategy,
     gemini: IntraTierStrategy,
@@ -2128,18 +2254,30 @@ fn parse_main_pool_strategy(raw: Option<&Value>) -> Option<IntraTierStrategy> {
 }
 
 fn resolve_routing_strategies(routing: &Value) -> ResolvedRoutingStrategies {
-    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
-        .unwrap_or(IntraTierStrategy::Balanced);
-    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
-    let gemini =
-        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     let idle_first_window_seconds = routing
         .pointer("/pool/unbound_idle_first_window_seconds")
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite())
         .map(|v| v.round().clamp(0.0, 86_400.0) as u64)
         .unwrap_or(300);
+    if routing.get("vendors").is_some() {
+        let defaults = vm2_schedcfg::pools::VirtualCfg::from_routing(routing);
+        let strategy = |scope| parse_intra_tier_strategy(defaults.strategy_for_scope(scope));
+        return ResolvedRoutingStrategies {
+            global: strategy("anthropic"),
+            codex: strategy("openai"),
+            gemini: strategy("google"),
+            mixed: strategy("mixed"),
+            idle_first_window_seconds,
+        };
+    }
+    let global = parse_main_pool_strategy(routing.pointer("/pool/strategy"))
+        .unwrap_or(IntraTierStrategy::Balanced);
+    let codex = parse_main_pool_strategy(routing.pointer("/codex/pool/strategy")).unwrap_or(global);
+    let gemini =
+        parse_main_pool_strategy(routing.pointer("/gemini/pool/strategy")).unwrap_or(global);
     ResolvedRoutingStrategies {
+        mixed: global,
         global,
         codex,
         gemini,
@@ -2157,9 +2295,8 @@ fn resolve_db_pool_intra_tier_strategy(
         return match scope {
             ProviderScope::Openai => strategies.codex,
             ProviderScope::Google => strategies.gemini,
-            ProviderScope::Anthropic | ProviderScope::Api | ProviderScope::Mixed => {
-                strategies.global
-            }
+            ProviderScope::Anthropic => strategies.global,
+            ProviderScope::Api | ProviderScope::Mixed => strategies.mixed,
         };
     }
     parse_intra_tier_strategy(raw)
@@ -2177,29 +2314,18 @@ fn parse_intra_tier_strategy(raw: &str) -> IntraTierStrategy {
 
 fn resolve_db_pool_idle_first_window_seconds(
     raw_override: Option<i32>,
-    main_pool: Option<MainPoolKind>,
-    provider_scope: ProviderScope,
     global_idle_first_window_seconds: u64,
 ) -> u64 {
-    if let Some(secs) = raw_override {
-        return secs.clamp(0, 86_400) as u64;
-    }
-    if matches!(
-        main_pool,
-        Some(MainPoolKind::Anthropic | MainPoolKind::Google)
-    ) || provider_scope == ProviderScope::Mixed
-    {
-        global_idle_first_window_seconds
-    } else {
-        0
-    }
+    raw_override
+        .map(|secs| secs.clamp(0, 86_400) as u64)
+        .unwrap_or(global_idle_first_window_seconds)
 }
 
 fn parse_session_overflow_policy(raw: &str) -> SessionOverflowPolicy {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "wait_then_spill" => SessionOverflowPolicy::WaitThenSpill,
+        "spill_immediately" => SessionOverflowPolicy::SpillImmediately,
         "strict" => SessionOverflowPolicy::Strict,
-        _ => SessionOverflowPolicy::SpillImmediately,
+        _ => SessionOverflowPolicy::WaitThenSpill,
     }
 }
 
@@ -2287,10 +2413,11 @@ pub fn resolve_global_prompt_policy_from_routing(routing: &Value) -> GlobalPromp
 /// PG18 snapshot hydration respects explicit `routing.credential_health` overrides (`off` | `shadow` |
 /// `enforce`) while defaulting omitted or unrecognized values to `Enforce`.
 pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> CredentialHealthPolicy {
-    let raw = routing.get("credential_health").and_then(Value::as_object);
-    let parse_mode = |key: &str| -> CredentialHealthMode {
+    let parse_mode = |vendor: &str, legacy_key: &str| -> CredentialHealthMode {
+        let raw = routing
+            .pointer(&format!("/vendors/{vendor}/scheduler/credential_health"))
+            .or_else(|| routing.pointer(&format!("/credential_health/{legacy_key}")));
         match raw
-            .and_then(|m| m.get(key))
             .and_then(Value::as_str)
             .map(str::trim)
             .map(str::to_ascii_lowercase)
@@ -2302,9 +2429,9 @@ pub fn resolve_credential_health_policy_from_routing(routing: &Value) -> Credent
         }
     };
     CredentialHealthPolicy {
-        claude: parse_mode("claude"),
-        codex: parse_mode("codex"),
-        gemini: parse_mode("gemini"),
+        claude: parse_mode("anthropic", "claude"),
+        codex: parse_mode("openai", "codex"),
+        gemini: parse_mode("google", "gemini"),
     }
 }
 
@@ -2321,6 +2448,16 @@ fn parse_prompt_mask_mode(raw: &str) -> PromptMaskMode {
         "on" => PromptMaskMode::On,
         "off" => PromptMaskMode::Off,
         _ => PromptMaskMode::Inherit,
+    }
+}
+
+fn parse_thinking_signature_replace_mode(
+    raw: Option<&str>,
+) -> scheduler_proto::ThinkingSignatureReplaceMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("on") => scheduler_proto::ThinkingSignatureReplaceMode::On,
+        Some("off") => scheduler_proto::ThinkingSignatureReplaceMode::Off,
+        _ => scheduler_proto::ThinkingSignatureReplaceMode::Inherit,
     }
 }
 
@@ -2518,7 +2655,11 @@ fn merge_reset_watermarks(
     merged
 }
 
-fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&str>) -> bool {
+pub(crate) fn is_local_direct_proxy(
+    proxy_id: &str,
+    protocol: Option<&str>,
+    host: Option<&str>,
+) -> bool {
     let pid = proxy_id.trim();
     if pid.eq_ignore_ascii_case("px-local")
         || pid
@@ -2537,7 +2678,7 @@ fn is_local_direct_proxy(proxy_id: &str, protocol: Option<&str>, host: Option<&s
         .is_some_and(|h| h.eq_ignore_ascii_case("local"))
 }
 
-fn assemble_proxy_url(
+pub(crate) fn assemble_proxy_url(
     protocol: Option<String>,
     host: Option<String>,
     port: Option<i32>,
@@ -2641,51 +2782,17 @@ mod strategy_resolution_tests {
             IntraTierStrategy::Fill
         );
 
-        // Per-pool unbound_idle_first_window_seconds override (migration 029) & scope inheritance.
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(450),
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            450
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(0),
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            0
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                Some(999_999),
-                Some(MainPoolKind::Google),
-                ProviderScope::Google,
-                120
-            ),
-            86_400
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Anthropic),
-                ProviderScope::Anthropic,
-                120
-            ),
-            120
-        );
-        assert_eq!(
-            resolve_db_pool_idle_first_window_seconds(
-                None,
-                Some(MainPoolKind::Openai),
-                ProviderScope::Openai,
-                120
-            ),
-            0
-        );
+        // Every provider inherits the global window unless explicitly overridden.
+        for (value, expected) in [
+            (Some(450), 450),
+            (Some(0), 0),
+            (Some(999_999), 86_400),
+            (None, 120),
+        ] {
+            assert_eq!(
+                resolve_db_pool_idle_first_window_seconds(value, 120),
+                expected
+            );
+        }
     }
 }

@@ -18,6 +18,7 @@ use std::pin::Pin;
 
 use crate::exit_control::{BootKind, ControlError, ExitAudit};
 use crate::jscompat_local::json::{JsObject, JsValue};
+use crate::maintain::ContainerFacts;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -165,6 +166,12 @@ pub trait SlotRuntime: Send + Sync {
     /// subscription (delete, traits reset) so its H2 seat is reclaimed after a
     /// confirmed destroy; keep-mode reset passes none.
     fn destroy<'a>(&'a self, vm: &'a JsObject, reclaim_seat: bool) -> BoxFut<'a, Destroy>;
+    /// The slot was stopped on request and is recorded `stopped`: give its CRAG host-subscription
+    /// seat back. A failure is left to the subscription's own pass; the stop stands.
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        let _ = vm;
+        Box::pin(async {})
+    }
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis>;
     /// `seedFreshCliHome(projectRoot, vm, runtimeOptions)`: seed files and the
     /// resolved kernel payload of a rebuilt home.
@@ -185,10 +192,46 @@ pub trait SlotRuntime: Send + Sync {
     fn fill_timezone<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()>;
     /// `waitForSlotDrain` + `checkNativeSlotDrained` under the maintenance hold.
     fn wait_drained<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>>;
+    /// Probes and disk operations of slot maintenance (`None`: maintenance answers 503).
+    fn maintain(&self) -> Option<&dyn MaintainPort> {
+        None
+    }
     /// `slotDockerCpus(vm)` validation for a Docker slot (400 `invalid_machine`).
     fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {
         let _ = vm;
         Ok(())
+    }
+}
+
+/// Daemon and guest access of [`crate::maintain`].
+pub trait MaintainPort: Send + Sync {
+    /// The routing document (disk defaults, data plane).
+    fn routing(&self) -> JsValue;
+    /// The slot container; `Ok(None)` = absent, `Err` = the daemon could not answer.
+    fn container<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<ContainerFacts>, String>>;
+    /// stdout of `df -kP <path>` inside the running slot.
+    fn guest_df<'a>(&'a self, vm: &'a JsObject, path: &'a str) -> BoxFut<'a, Option<String>>;
+    /// `qemu-img resize kvm/disk.qcow2 <gb>G` in a one-shot runner. The slot is stopped.
+    fn resize_overlay<'a>(
+        &'a self,
+        vm: &'a JsObject,
+        target_gb: u64,
+    ) -> BoxFut<'a, Result<(), String>>;
+    /// The image the next boot of this custom-erofs slot would use, when its `kin-kvm-entry`
+    /// cannot expand an existing state disk. `Ok(None)`: it can.
+    fn runner_without_boot_expand<'a>(
+        &'a self,
+        vm: &'a JsObject,
+    ) -> BoxFut<'a, Result<Option<String>, String>>;
+    /// A wrap-dataplane slot whose CLI payload is missing or incomplete.
+    fn wrap_cli_missing(&self, vm: &JsObject) -> bool;
+    fn materialize_wrap_cli(&self, vm: &JsObject) -> Result<(), String>;
+    /// How long a booting runner may take to finish expanding its state disk.
+    fn expand_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(180)
     }
 }
 
@@ -202,6 +245,8 @@ pub trait ExitPort: Send + Sync {
         kind: BootKind,
         owner: Option<&str>,
     ) -> Result<Option<ExitAudit>, ControlError>;
+    /// Whether [`Self::boot`] would accept the slot, without changing the record or the pool.
+    fn check_boot(&self, vm_id: &str, owner: Option<&str>) -> Result<(), ControlError>;
     /// Create: the new record gets its first exit.
     fn create_exit(
         &self,
@@ -267,10 +312,22 @@ pub trait SchedulerPort: Send + Sync {
 pub trait WatchdogPort: Send + Sync {
     fn hold(&self, vm_id: &str, tag: &str);
     fn release(&self, vm_id: &str, tag: &str);
+    /// Whether any in-process watchdog hold currently protects this slot.
+    fn is_held(&self, _vm_id: &str) -> bool {
+        false
+    }
     /// `watchdog.reset(id)` → `faulted`.
     fn reset(&self, vm_id: &str) -> bool;
     /// `releaseKernelInstallSafetyHold(projectRoot, id, watchdog)`.
     fn release_install_hold(&self, vm_id: &str);
+    /// `watchdog.trackedIds()` for `C2` reconciler check.
+    fn tracked_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// `watchdog.forget(id)` for `C2` reconciler repair.
+    fn forget(&self, vm_id: &str) -> bool {
+        self.reset(vm_id)
+    }
 }
 
 pub trait CredentialPort: Send + Sync {
@@ -317,6 +374,10 @@ pub trait ClusterPort: Send + Sync {
 pub trait PanelPort: Send + Sync {
     fn supplier_tag_remove(&self, vm_id: &str);
     fn test_schedule_remove(&self, vm_id: &str);
+    /// List all slot IDs currently having saved test schedules (`D3` reconciler scan).
+    fn test_schedule_vm_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// `clearActiveVmFromDb()` + `reloadActiveVm(cfg)`.
     fn active_cleared(&self);
     /// `activateVmSlot(id)` after `vms/active.json` was written: `reloadActiveVm`

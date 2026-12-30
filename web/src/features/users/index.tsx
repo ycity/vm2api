@@ -57,6 +57,7 @@ import { TableSkeleton } from '@/components/page-skeletons'
 import { PasswordInput } from '@/components/password-input'
 import { QueryGate } from '@/components/query-gate'
 import { usersQueryOptions } from '@/features/users/queries'
+import { roleLabel, selectableRoles } from '@/features/users/role-options'
 import {
   CONCURRENCY_DEFAULT,
   CONCURRENCY_MAX,
@@ -67,7 +68,7 @@ import {
 import { UserVmDirectory } from '@/features/users/user-vm-directory'
 import { userVmPageOf, type UsersSearch } from '@/features/users/user-vm-search'
 
-// Mirrors assertPassword() in src/lib/admin/panel-users.mjs.
+// Mirrors assert_password() in vm2-panel/src/handlers/users.rs.
 const PASSWORD_MIN = 8
 const PASSWORD_MAX = 128
 const USERNAME_PATTERN_SRC = '[A-Za-z][A-Za-z0-9._\\-]{1,31}'
@@ -78,12 +79,6 @@ function parseQuota(raw: string): number | null {
   if (!/^\d+$/.test(trimmed)) return null
   const n = Number(trimmed)
   return Number.isSafeInteger(n) && n >= 0 && n <= 100 ? n : null
-}
-
-const ROLE_LABELS: Record<PanelRole, string> = {
-  admin: '管理员',
-  super: '运维',
-  user: '租户',
 }
 
 function userErrText(raw: string): string {
@@ -229,7 +224,7 @@ export function UsersPage({
             skeleton={<TableSkeleton rows={8} columns={8} />}
           >
             <div className='rounded-md border'>
-              <Table aria-label='用户列表'>
+              <Table aria-label='用户列表' className='m-cards'>
                 <TableHeader>
                   <TableRow>
                     <TableHead>用户名</TableHead>
@@ -257,7 +252,7 @@ export function UsersPage({
                     const isSelf = u.username === me?.user
                     return (
                       <TableRow key={u.id}>
-                        <TableCell className='font-medium'>
+                        <TableCell data-m='head' className='font-medium'>
                           {u.username}
                           {isSelf ? (
                             <span className='ms-2 text-xs text-muted-foreground'>
@@ -265,23 +260,23 @@ export function UsersPage({
                             </span>
                           ) : null}
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-m='end'>
                           <Badge
                             variant={
                               u.role === 'admin' ? 'default' : 'secondary'
                             }
                           >
-                            {ROLE_LABELS[u.role] || u.role}
+                            {roleLabel(u.role)}
                           </Badge>
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-label='状态'>
                           {u.enabled === false ? (
                             <Badge variant='outline'>已停用</Badge>
                           ) : (
                             <Badge variant='secondary'>启用</Badge>
                           )}
                         </TableCell>
-                        <TableCell>
+                        <TableCell data-label='两步验证'>
                           {u.two_factor ? (
                             <Badge variant='secondary'>已开启</Badge>
                           ) : (
@@ -290,19 +285,29 @@ export function UsersPage({
                             </span>
                           )}
                         </TableCell>
-                        <TableCell className='tabular-nums'>
+                        <TableCell
+                          data-label='自建配额'
+                          className='tabular-nums'
+                        >
                           {u.vm_create_quota ?? 0}
                         </TableCell>
-                        <TableCell className='tabular-nums'>
+                        <TableCell
+                          data-label='并发上限'
+                          className='tabular-nums'
+                        >
                           {concurrencyLabel(u)}
                         </TableCell>
                         <TableCell
+                          data-label='最近登录'
                           className='text-muted-foreground'
                           title={u.last_login_at || ''}
                         >
                           {fmtAgo(u.last_login_at) || '从未'}
                         </TableCell>
-                        <TableCell className='text-end whitespace-nowrap'>
+                        <TableCell
+                          data-m='full'
+                          className='text-end whitespace-nowrap'
+                        >
                           <div className='inline-flex items-center justify-end gap-1'>
                             <Button
                               size='sm'
@@ -1068,9 +1073,9 @@ export function RoleFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {(Object.keys(ROLE_LABELS) as PanelRole[]).map((r) => (
-              <SelectItem key={r} value={r}>
-                {ROLE_LABELS[r]} ({r})
+            {selectableRoles(role).map((r) => (
+              <SelectItem key={r.value} value={r.value}>
+                {r.label} ({r.value})
               </SelectItem>
             ))}
           </SelectContent>

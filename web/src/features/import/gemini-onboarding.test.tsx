@@ -16,6 +16,18 @@ import {
   retryGeminiOnboarding,
 } from './gemini-onboarding'
 
+const retryClicks = vi.hoisted(() => [] as Array<() => Promise<void>>)
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      if (props.onClick) retryClicks.push(props.onClick as never)
+      return actual.Button(props)
+    },
+  }
+})
+
 function onboarding(
   override: Partial<GeminiOnboarding> = {},
   steps: Partial<GeminiOnboarding['steps']> = {}
@@ -309,14 +321,14 @@ test('gated environments never read as ready in the list', () => {
       auth_method: 'oauth',
       onboarding: { status: 'failed' },
     })
-  ).toContain('不可调度')
+  ).toBe('已完成官方 Google 授权')
   expect(
     geminiAuthorizationLabel({
       auth_state: 'authorized',
       auth_method: 'oauth',
       onboarding: { status: 'pending' },
     })
-  ).toContain('接入验证中')
+  ).toBe('已完成官方 Google 授权')
   const html = render(
     <GeminiOnboardingNotice
       environment={{
@@ -343,10 +355,12 @@ test('gated environments never read as ready in the list', () => {
     models: ['gemini-3-flash'],
     proxy_ready: true,
     schedulable: false,
+    availability_state: 'unavailable',
+    account_health: { status: 'restricted' },
     onboarding: { status: 'failed' },
   })
   expect(failedStatus.availability).toBe('unavailable')
-  expect(failedStatus.tone.text).toBe('接入验证未通过（不可调度）')
+  expect(failedStatus.tone.text).toBe('受限')
 
   const runningStatus = geminiAccountStatus({
     auth_state: 'authorized',
@@ -355,10 +369,12 @@ test('gated environments never read as ready in the list', () => {
     models: ['gemini-3-flash'],
     proxy_ready: true,
     schedulable: false,
+    availability_state: 'unavailable',
+    account_health: { status: 'initializing' },
     onboarding: { status: 'running' },
   })
   expect(runningStatus.availability).toBe('unavailable')
-  expect(runningStatus.tone.text).toBe('接入验证中（暂不可调度）')
+  expect(runningStatus.tone.text).toBe('初始化中')
 })
 
 test('failed smoke_chat step and notice render fallback validation_url when step omits it', () => {
@@ -481,4 +497,45 @@ test('onboardingFailedSyncKey detects failure transitions and newly recovered ac
   )
   expect(keyWithRecoveredUrl).toBe('run-1:smoke_chat:true:false')
   expect(keyWithRecoveredUrl).not.toBe(keyNoUrl)
+})
+
+test('ignores a second retry click while the first request is still in flight', async () => {
+  let fail!: (error: Error) => void
+  const fetchMock = vi.fn(
+    () => new Promise<Response>((_resolve, reject) => (fail = reject))
+  )
+  const storage = new Map<string, string>()
+  vi.stubGlobal('location', { pathname: '/', search: '' })
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  })
+  setSession('test-session-token')
+  vi.stubGlobal('fetch', fetchMock)
+  retryClicks.length = 0
+  render(
+    <GeminiOnboardingNotice
+      environment={{
+        id: 'g-1',
+        onboarding: onboarding(
+          { status: 'failed', current_step: 'probe_models' },
+          { probe_models: { status: 'failed' } }
+        ),
+      }}
+    />
+  )
+  const retry = retryClicks[retryClicks.length - 1]
+  const first = retry()
+  void retry()
+  await new Promise((r) => setTimeout(r, 0))
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+
+  // 失败后放开，可以再试
+  fail(new Error('offline'))
+  await first
+  void retry()
+  await new Promise((r) => setTimeout(r, 0))
+  expect(fetchMock).toHaveBeenCalledTimes(2)
 })

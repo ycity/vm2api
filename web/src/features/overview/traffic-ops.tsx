@@ -51,8 +51,14 @@ function modelFamilyOf(id: string | undefined): string {
   return 'other'
 }
 
-/** 按模型家族聚合 `by_model`。对齐 index.html 的 `opsModelFamilyRows`。 */
-function opsModelFamilyRows(byModel: OpsModelRow[]): {
+/**
+ * 按模型家族聚合 `by_model`。「其他模型」取窗口总数减去各家族，表内合计因此等于
+ * 窗口总数（后端只返回请求最多的 12 个模型，不能直接相加）。
+ */
+function opsModelFamilyRows(
+  byModel: OpsModelRow[],
+  total: { requests: number; errors: number }
+): {
   model: string
   requests: number
   errors: number
@@ -88,37 +94,61 @@ function opsModelFamilyRows(byModel: OpsModelRow[]): {
       b.ttftN += samples
     }
     if (row.avg_duration_ms != null) {
-      const samples = Number(row.ttft_samples || n) || n
-      b.durSum += Number(row.avg_duration_ms) * samples
-      b.durN += samples
+      b.durSum += Number(row.avg_duration_ms) * n
+      b.durN += n
     }
   }
-  return MODEL_FAMILIES.map((f) => {
-    const b = bag[f.id]
-    return {
-      model: f.label,
-      requests: b.requests,
-      errors: b.errors,
-      avg_first_token_ms: b.ttftN ? Math.round(b.ttftSum / b.ttftN) : null,
-      avg_duration_ms: b.durN ? Math.round(b.durSum / b.durN) : null,
+  const rows: ReturnType<typeof opsModelFamilyRows> = MODEL_FAMILIES.map(
+    (f) => {
+      const b = bag[f.id]
+      return {
+        model: f.label,
+        requests: b.requests,
+        errors: b.errors,
+        avg_first_token_ms: b.ttftN ? Math.round(b.ttftSum / b.ttftN) : null,
+        avg_duration_ms: b.durN ? Math.round(b.durSum / b.durN) : null,
+      }
     }
-  })
+  )
+  const rest = (key: 'requests' | 'errors') =>
+    Math.max(0, total[key] - rows.reduce((n, r) => n + r[key], 0))
+  if (rest('requests') > 0)
+    rows.push({
+      model: '其他模型',
+      requests: rest('requests'),
+      errors: rest('errors'),
+      avg_first_token_ms: null,
+      avg_duration_ms: null,
+    })
+  return rows
 }
 
-/** 流量 · 首字延迟 + 模型分布。对齐 index.html 的 `renderTrafficOps(ops, {showModels})`. */
+/** 近 1 小时服务质量与模型分布。`ops` 为空表示后端查询失败。 */
 export function TrafficOps({
   ops,
   showModels = false,
 }: {
-  ops: OpsWindow | undefined
+  ops: OpsWindow | null | undefined
   showModels?: boolean
 }) {
-  const o = ops && !ops.error ? ops : {}
+  if (!ops) {
+    return (
+      <p className='rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground'>
+        近 1 小时统计暂不可用
+      </p>
+    )
+  }
+  const o = ops
   const sla = o.sla != null ? o.sla * 100 : null
   const err = o.error_rate != null ? o.error_rate * 100 : null
   const ttft = o.ttft || {}
   const dur = o.duration || {}
-  const models = showModels ? opsModelFamilyRows(o.by_model || []) : []
+  const models = showModels
+    ? opsModelFamilyRows(o.by_model || [], {
+        requests: o.requests || 0,
+        errors: o.errors || 0,
+      })
+    : []
   const streamPct = o.requests
     ? (((o.stream_requests || 0) / o.requests) * 100).toFixed(0)
     : null
@@ -132,14 +162,6 @@ export function TrafficOps({
         )
   const sticky = o.sticky || {}
   const stickyPct = sticky.rate != null ? sticky.rate * 100 : null
-
-  if (ops?.error) {
-    return (
-      <p className='rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground'>
-        统计加载失败：{ops.error}
-      </p>
-    )
-  }
 
   const hasRequests = o.requests != null && o.requests > 0
   const noRequests = o.requests === 0
@@ -209,7 +231,9 @@ export function TrafficOps({
     {
       label: '粘性调度',
       value: stickyPct == null ? '—' : fmtHitPct(stickyPct),
-      hint: `sticky ${fmtNum(sticky.hits || 0)} / ${fmtNum(sticky.selections || 0)} 次选号`,
+      hint: o.sticky
+        ? `会话命中 ${fmtNum(sticky.hits || 0)} / ${fmtNum(sticky.selections || 0)} 次选号，含重试`
+        : undefined,
     },
   ]
 
@@ -237,7 +261,7 @@ export function TrafficOps({
             aria-label='模型家族统计表'
             className='overflow-x-auto focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset'
           >
-            <table className='w-full min-w-[420px] caption-bottom text-xs'>
+            <table className='w-full min-w-[420px] caption-bottom text-xs max-md:min-w-0'>
               <caption className='sr-only'>
                 近 1 小时各模型家族请求、错误与延迟统计
               </caption>
@@ -245,31 +269,31 @@ export function TrafficOps({
                 <tr className='h-8 border-b bg-muted/30 text-[11px] font-medium text-muted-foreground/80'>
                   <th
                     scope='col'
-                    className='px-4 text-left font-medium whitespace-nowrap'
+                    className='px-4 text-left font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     模型家族
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     请求
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     错误
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     首字 avg
                   </th>
                   <th
                     scope='col'
-                    className='px-4 text-right font-medium whitespace-nowrap'
+                    className='px-4 text-right font-medium whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                   >
                     耗时 avg
                   </th>
@@ -280,25 +304,25 @@ export function TrafficOps({
                   <tr key={m.model} className='h-9 border-t'>
                     <th
                       scope='row'
-                      className='px-4 text-left font-mono font-normal whitespace-nowrap'
+                      className='px-4 text-left font-mono font-normal whitespace-nowrap max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                     >
                       {m.model}
                     </th>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtNum(m.requests)}
                     </td>
                     <td
-                      className='px-4 text-right whitespace-nowrap tabular-nums'
+                      className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'
                       style={
                         m.errors ? { color: 'var(--status-bad)' } : undefined
                       }
                     >
                       {fmtNum(m.errors)}
                     </td>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtMs(m.avg_first_token_ms)}
                     </td>
-                    <td className='px-4 text-right whitespace-nowrap tabular-nums'>
+                    <td className='px-4 text-right whitespace-nowrap tabular-nums max-md:px-1.5 max-md:first:ps-4 max-md:last:pe-4'>
                       {fmtMs(m.avg_duration_ms)}
                     </td>
                   </tr>

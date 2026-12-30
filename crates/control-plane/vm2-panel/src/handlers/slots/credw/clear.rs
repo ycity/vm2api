@@ -79,6 +79,9 @@ fn clear_record(record: &mut JsObject, now: i64) {
             || record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
             || record.get("machine_profile_mode") == Some(&JsValue::from("3os"));
         record.remove("machine_profile");
+        if record.get("machine_profile_mode") == Some(&JsValue::from("3os")) {
+            record.set("machine_profile_mode", "linux");
+        }
         record.remove("subscription_expires_at");
         record.remove("subscription_expires_account");
         if had_mp {
@@ -86,6 +89,7 @@ fn clear_record(record: &mut JsObject, now: i64) {
             if let Some(JsValue::Object(fp)) = record.get_mut("fingerprint") {
                 fp.remove("device_id");
                 fp.remove("os_family");
+                fp.remove("macos_persona");
             }
         }
     }
@@ -158,7 +162,7 @@ pub async fn clear(
     }
 }
 
-async fn clear_locked(
+pub(super) async fn clear_locked(
     cx: &CommitCtx,
     id: &str,
     delegated: bool,
@@ -211,6 +215,7 @@ async fn clear_locked(
     let mut removed: Vec<Value> = Vec::new();
     for f in [
         slot_dir.join("codex-credentials.json"),
+        slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE),
         slot_dir.join("cli-home").join(".codex").join("auth.json"),
         slot_dir
             .join("cli-home")

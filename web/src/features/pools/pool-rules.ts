@@ -9,9 +9,12 @@ import type {
   SchedulerExplainResponse,
   SchedulerPool,
   SchedulerPoolDraft,
+  SchedulerPoolMember,
+  SchedulerPoolMemberInput,
   SessionOverflowPolicy,
   SystemPromptMode,
   SystemPromptPreset,
+  ThinkingSignatureReplaceMode,
 } from '@/types/panel-pools'
 
 /** PRD v4 §4.2 & §7.3 锁定默认值（D1/D2/D3/D4）。 */
@@ -42,6 +45,7 @@ export const POOL_LOCKED_DEFAULTS = {
   client_system_policy: 'prepend_pool' as ClientSystemPolicy,
   jev_profile: 'inherit_global' as JevProfile,
   prompt_mask_mode: 'inherit' as PromptMaskMode,
+  thinking_signature_replace_mode: 'inherit' as ThinkingSignatureReplaceMode,
   allowed_models: [] as string[],
 } as const
 
@@ -183,7 +187,27 @@ export const PROMPT_MASK_MODE_LABELS: Record<PromptMaskMode, string> = {
   off: '关闭遮蔽（保留真实耗量）',
 }
 
+export const THINKING_SIGNATURE_REPLACE_MODE_LABELS: Record<
+  ThinkingSignatureReplaceMode,
+  string
+> = {
+  inherit: '跟随全局（遵循设置页开关与账号白名单）',
+  on: '本池开启（0 注入请求随机替换思考签名）',
+  off: '本池关闭（即使全局开启也不替换）',
+}
+
 export function normalizePromptMaskMode(raw: unknown): PromptMaskMode {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (s === 'on') return 'on'
+  if (s === 'off') return 'off'
+  return 'inherit'
+}
+
+export function normalizeThinkingSignatureReplaceMode(
+  raw: unknown
+): ThinkingSignatureReplaceMode {
   const s = String(raw ?? '')
     .trim()
     .toLowerCase()
@@ -202,6 +226,21 @@ export function normalizePromptMaskOverride(
   if (s === 'off') return 'off'
   if (s === 'inherit') return 'inherit'
   return null
+}
+
+export function toMemberInputs(
+  members: SchedulerPoolMember[]
+): SchedulerPoolMemberInput[] {
+  return members.map((m, index) => ({
+    node_type: m.node_type,
+    node_id: m.node_id,
+    enabled: m.enabled !== false,
+    member_role: m.member_role === 'standby' ? 'standby' : 'active',
+    weight_tier_override: m.weight_tier_override ?? null,
+    sub_weight_override: m.sub_weight_override ?? null,
+    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
+    member_order: Number.isFinite(m.member_order) ? m.member_order : index,
+  }))
 }
 
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {
@@ -282,8 +321,13 @@ export function createDefaultPoolDraft(
     client_system_policy: POOL_LOCKED_DEFAULTS.client_system_policy,
     jev_profile: POOL_LOCKED_DEFAULTS.jev_profile,
     prompt_mask_mode: POOL_LOCKED_DEFAULTS.prompt_mask_mode,
+    thinking_signature_replace_mode:
+      POOL_LOCKED_DEFAULTS.thinking_signature_replace_mode,
     allowed_models: [...POOL_LOCKED_DEFAULTS.allowed_models],
   }
+  const mergedMode = locked
+    ? 'passthrough'
+    : (overrides.system_prompt_mode ?? base.system_prompt_mode)
   const merged: SchedulerPoolDraft = {
     ...base,
     ...overrides,
@@ -299,6 +343,13 @@ export function createDefaultPoolDraft(
       : normalizePromptMaskMode(
           overrides.prompt_mask_mode ?? base.prompt_mask_mode
         ),
+    thinking_signature_replace_mode:
+      locked || mergedMode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            overrides.thinking_signature_replace_mode ??
+              base.thinking_signature_replace_mode
+          ),
   }
   if (locked) {
     merged.system_prompt_mode = 'passthrough'
@@ -361,6 +412,12 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     prompt_mask_mode: locked
       ? 'off'
       : normalizePromptMaskMode(pool.prompt_mask_mode),
+    thinking_signature_replace_mode:
+      locked || pool.system_prompt_mode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            pool.thinking_signature_replace_mode
+          ),
     allowed_models: normalizePoolAllowedModelsList(pool.allowed_models),
   }
 }
@@ -528,6 +585,12 @@ export function buildPoolPayload(
     prompt_mask_mode: locked
       ? 'off'
       : normalizePromptMaskMode(draft.prompt_mask_mode),
+    thinking_signature_replace_mode:
+      locked || mode !== 'zero_inject'
+        ? 'inherit'
+        : normalizeThinkingSignatureReplaceMode(
+            draft.thinking_signature_replace_mode
+          ),
     allowed_models: normalizePoolAllowedModelsList(draft.allowed_models),
   }
 }
@@ -877,6 +940,7 @@ const EXCLUDED_REASON_LABELS: Record<string, string> = {
   new_session_blocked: '暂停接新会话（每日上限 / 保护区）',
   new_sessions_blocked: '暂停接新会话（每日上限 / 保护区）',
   daily_session_limit: '今日新会话上限',
+  daily_image_limit: '今日生图上限',
 }
 
 export function formatAffinityWhy(why: string | null | undefined): {
@@ -1189,47 +1253,6 @@ export function classifyAnthropicModelTier(
     return 'new'
   }
   return 'legacy'
-}
-
-export function poolAllowsModel(
-  allowedModels: readonly string[] | null | undefined,
-  model: string
-): boolean {
-  const list = normalizePoolAllowedModelsList(allowedModels)
-  if (list.length === 0) return true
-  const target = String(model ?? '').trim()
-  if (!target) return false
-  const mCanon = canonicalizePoolModelId(target)
-  const mId = parseClaudeModelIdentity(mCanon)
-  for (const entry of list) {
-    const lower = entry.toLowerCase()
-    if (lower === '*') return true
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_NEW) {
-      if (classifyAnthropicModelTier(target) === 'new') return true
-      continue
-    }
-    if (lower === POOL_MODEL_TOKEN_ANTHROPIC_LEGACY) {
-      if (classifyAnthropicModelTier(target) === 'legacy') return true
-      continue
-    }
-    const eCanon = canonicalizePoolModelId(entry)
-    if (!eCanon || !mCanon) continue
-    if (eCanon === mCanon) return true
-    const eId = parseClaudeModelIdentity(eCanon)
-    if (
-      mId &&
-      eId &&
-      (mId.family !== eId.family ||
-        mId.major !== eId.major ||
-        mId.minor !== eId.minor)
-    ) {
-      continue
-    }
-    if (mCanon.startsWith(`${eCanon}-`) || eCanon.startsWith(`${mCanon}-`)) {
-      return true
-    }
-  }
-  return false
 }
 
 export function detectPoolModelPreset(

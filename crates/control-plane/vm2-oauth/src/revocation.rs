@@ -85,6 +85,10 @@ pub fn classify_credential_refresh(result: &Value) -> &'static str {
     }
     if status == 429.0
         || status >= 500.0
+        || matches!(
+            code.as_str(),
+            "credential_required" | "proxy_required" | "oauth_duplicate_refresh_token"
+        )
         || WORKER_TRANSPORT_CODES.is_match(&code)
         || RETRYABLE.is_match(&blob)
     {
@@ -241,64 +245,6 @@ pub fn public_credential_refresh_result(vm_id: &str, result: &Value, force: bool
         }
     }
     out
-}
-
-/// Inference-path verdict on a failed pre-inference refresh (kernel-router.mjs:215 `credentialEnsureFailure`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EnsureFailureVerdict {
-    pub fatal: bool,
-    pub revoked: bool,
-    /// The error code returned to the client.
-    pub code: String,
-}
-
-static ENSURE_FATAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)invalid_grant|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token|refresh_token_missing")
-        .expect("regex")
-});
-
-/// The classification half of `credentialEnsureFailure(result, ensured)`.
-pub fn ensure_failure_verdict(ensured_error: Option<&Value>) -> EnsureFailureVerdict {
-    let error = match ensured_error {
-        Some(e @ Value::Object(_)) => e.clone(),
-        _ => json!({}),
-    };
-    let raw_str = match ensured_error {
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    };
-    let blob = format!(
-        "{} {} {}",
-        js::str_or_empty(error.get("code")),
-        js::str_or_empty(error.get("message")),
-        raw_str
-    );
-    let fatal = ENSURE_FATAL.is_match(&blob);
-    let revoked = RE_REVOKED.is_match(&blob);
-    let code = if fatal {
-        if revoked {
-            "oauth_revoked".to_string()
-        } else {
-            let c = js::str_or_empty(error.get("code"));
-            if c.is_empty() {
-                "invalid_grant".into()
-            } else {
-                c
-            }
-        }
-    } else {
-        let c = js::str_or_empty(error.get("code"));
-        if c.is_empty() {
-            "credential_refresh_failed".into()
-        } else {
-            c
-        }
-    };
-    EnsureFailureVerdict {
-        fatal,
-        revoked,
-        code,
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -637,7 +583,7 @@ pub fn normalize_dead_slot_reap_config(raw: Option<&Value>) -> DeadSlotReapConfi
     }
 }
 
-/// `normalizeDeathReason` for `anthropic` / `openai`.
+/// `normalizeDeathReason` for `anthropic` / `openai` / `gemini`.
 pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
     let raw = reason.trim().to_lowercase();
     if raw.is_empty() || EXCLUDED_NON_TERMINAL.contains(&raw.as_str()) {
@@ -662,6 +608,11 @@ pub fn normalize_death_reason(provider: &str, reason: &str) -> String {
             }
             _ => raw,
         },
+        "gemini" => match raw.as_str() {
+            "account_suspended" | "gemini_account_suspended" => "account_suspended".into(),
+            "account_tos_disabled" | "tos_violation" => "account_tos_disabled".into(),
+            _ => raw,
+        },
         _ => raw,
     }
 }
@@ -677,8 +628,32 @@ pub fn is_terminal_account_death_reason(provider: &str, reason: &str) -> bool {
         ]
         .contains(&n.as_str()),
         "openai" => ["oauth_revoked", "organization_disabled"].contains(&n.as_str()),
+        "gemini" => [
+            "reauth_required",
+            "account_suspended",
+            "account_tos_disabled",
+            "permanent_ban",
+        ]
+        .contains(&n.as_str()),
         _ => false,
     }
+}
+
+#[test]
+fn gemini_terminal_reasons_are_provider_specific() {
+    for reason in [
+        " GEMINI_ACCOUNT_SUSPENDED ",
+        "tos_violation",
+        "permanent_ban",
+    ] {
+        assert_eq!(death_lifecycle_status_of("gemini", reason), Some("banned"));
+        assert_eq!(death_lifecycle_status_of("openai", reason), None);
+    }
+    assert_eq!(death_lifecycle_status_of("gemini", "quota_exhausted"), None);
+    assert_eq!(
+        normalize_death_reason("gemini", "tos_violation"),
+        "account_tos_disabled"
+    );
 }
 
 /// `deathLifecycleStatusOf`: `banned` | `revoked` for terminal reasons.
@@ -1039,6 +1014,54 @@ pub fn mark_vm_refresh_error(
         };
         let mut detail = Map::new();
         detail.insert("refresh_error".into(), json!(code));
+        if truthy(result.get("grant_rejected")) {
+            detail.insert("grant_rejected".into(), Value::Bool(true));
+        }
+        let upstream_error = result
+            .get("upstream_error")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ue) = upstream_error {
+            detail.insert("upstream_error".into(), json!(ue));
+        }
+        let cred_source = vm
+            .pointer("/claude/source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .get("credential_source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_owned);
+        if let Some(src) = &cred_source {
+            detail.insert("credential_source".into(), json!(src));
+        }
+        let is_external_export_source = cred_source.as_deref().is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "sub2api-account-export" | "afo-second-link"
+            )
+        });
+        let external_dual_refresh_suspected = truthy(result.get("grant_rejected"))
+            && (is_external_export_source
+                || matches!(
+                    upstream_error,
+                    Some("invalid_grant" | "invalid_refresh_token")
+                ));
+        if external_dual_refresh_suspected {
+            detail.insert("external_dual_refresh_suspected".into(), Value::Bool(true));
+            tracing::warn!(
+                vm_id = %vm_id_fallback,
+                credential_source = cred_source.as_deref().unwrap_or("unknown"),
+                upstream_error = upstream_error.unwrap_or("unknown"),
+                "OAuth grant rejected on refresh; external dual-write refresh collision suspected"
+            );
+        }
         if let Some(m) = &detail_msg {
             detail.insert("message".into(), json!(m));
         }

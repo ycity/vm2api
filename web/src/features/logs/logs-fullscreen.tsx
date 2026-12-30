@@ -2,7 +2,7 @@ import { useId, useState, type RefObject } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { Minimize2, SlidersHorizontal } from 'lucide-react'
-import { formatCurrency } from '@/lib/usage-format'
+import { BILLING_TIME_ZONE, formatCurrency } from '@/lib/usage-format'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { Button } from '@/components/ui/button'
 import {
@@ -21,7 +21,7 @@ import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import type { LogsTableColumn } from './column-visibility'
 import { LiveStatusBadge } from './live-status-badge'
-import type { LiveLogsStatus } from './live-stream'
+import type { LiveLogsStatus, LivePauseReason } from './live-stream'
 import { LogsAppearanceControls } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -88,6 +88,7 @@ function LogsFullscreenBody({
   onExit,
   liveStatus,
   liveBursting = false,
+  livePauseReason = null,
   liveActive = false,
   livePollingFallback,
   livePendingCount = 0,
@@ -114,6 +115,7 @@ function LogsFullscreenBody({
   onExit: () => void
   liveStatus?: LiveLogsStatus
   liveBursting?: boolean
+  livePauseReason?: LivePauseReason | null
   liveActive?: boolean
   livePollingFallback?: boolean
   livePendingCount?: number
@@ -133,9 +135,11 @@ function LogsFullscreenBody({
   const isMobile = useIsMobile()
   const [hideProvider, setHideProvider] = useState(false)
   const hideProviderSwitchId = useId()
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   const overview = useQuery(
-    usageLogsOverviewQueryOptions(tz, FULLSCREEN_POLL_INTERVAL_MS)
+    usageLogsOverviewQueryOptions(
+      BILLING_TIME_ZONE,
+      FULLSCREEN_POLL_INTERVAL_MS
+    )
   )
   const data = overview.data
 
@@ -156,6 +160,7 @@ function LogsFullscreenBody({
               status={liveStatus}
               bursting={liveBursting}
               pendingCount={livePendingCount}
+              pauseReason={livePauseReason}
               pollIntervalMs={FULLSCREEN_POLL_INTERVAL_MS}
               isMobile={isMobile}
               onTogglePause={onToggleLivePause}
@@ -196,7 +201,9 @@ function LogsFullscreenBody({
                       appearance={appearance}
                       onAppearanceChange={onAppearanceChange}
                       hasCustomWidths={hasCustomWidths}
-                      onResetWidths={() => onResetAllColumnWidths?.()}
+                      onResetWidths={
+                        isMobile ? undefined : () => onResetAllColumnWidths?.()
+                      }
                     />
                   </>
                 ) : null}
@@ -240,7 +247,7 @@ function LogsFullscreenBody({
                 overview.isError && !data
                   ? '概览加载失败'
                   : data
-                    ? formatCurrency(data.todayActualCost ?? 0, 2)
+                    ? formatCurrency(data.todayActualCost ?? 0)
                     : '—'
               }
             />
@@ -271,7 +278,7 @@ function LogsFullscreenBody({
           onColumnWidthChange={onColumnWidthChange}
           onResetColumnWidth={onResetColumnWidth}
           appearance={appearance}
-          bodyClassName='h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] md:h-[calc(100dvh_-_56px_-_32px_-_40px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
+          bodyClassName='h-[calc(100dvh_-_56px_-_16px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))] sm:h-[calc(100dvh_-_56px_-_32px_-_env(safe-area-inset-top)_-_env(safe-area-inset-bottom))]'
           onOpenDetail={onOpenDetail}
           liveStatus={liveStatus}
           liveActive={liveActive}
@@ -312,6 +319,7 @@ export function LogsFullscreen({
   onExit: () => void
   liveStatus?: LiveLogsStatus
   liveBursting?: boolean
+  livePauseReason?: LivePauseReason | null
   liveActive?: boolean
   livePollingFallback?: boolean
   livePendingCount?: number

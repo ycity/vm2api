@@ -1,4 +1,6 @@
-import { canOpenPath } from '@/config/nav'
+import { VIEW_TITLES, canOpenPath, normalizeMeViews } from '@/config/nav'
+import { extensions } from '@/extensions/registry'
+import type { WebExtension } from '@/extensions/types'
 import {
   Boxes,
   Cable,
@@ -7,6 +9,7 @@ import {
   Cpu,
   Database,
   Download,
+  HardDrive,
   History,
   KeyRound,
   Layers,
@@ -21,6 +24,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react'
+import { isMobileViewport } from '@/lib/mobile-viewport'
 import type { NavGroup, SidebarData } from '../types'
 
 // 监控组对应 claude-code-hub 的 仪表盘 / 使用记录：
@@ -29,59 +33,108 @@ const ALL_GROUPS: NavGroup[] = [
   {
     title: '监控',
     items: [
-      { title: '总览', url: '/overview', icon: LayoutDashboard },
-      { title: '统计', url: '/statistics', icon: ChartColumn },
-      { title: '日志', url: '/logs', icon: ScrollText },
+      { title: VIEW_TITLES.overview, url: '/overview', icon: LayoutDashboard },
+      { title: VIEW_TITLES.statistics, url: '/statistics', icon: ChartColumn },
+      { title: VIEW_TITLES.logs, url: '/logs', icon: ScrollText },
     ],
   },
   {
     title: '资源',
     items: [
-      { title: '集群', url: '/cluster', icon: Boxes },
-      { title: '虚拟机', url: '/vm', icon: Server },
-      { title: '账号生命周期', url: '/lifecycles', icon: History },
-      { title: '导入', url: '/import', icon: Download },
-      { title: '分组池', url: '/pools', icon: Network },
-      { title: '规格', url: '/specs', icon: Cpu },
-      { title: '代理', url: '/proxies', icon: Cable },
-      { title: '订阅 CRAG', url: '/crag-subscription', icon: CreditCard },
+      { title: VIEW_TITLES.cluster, url: '/cluster', icon: Boxes },
+      { title: VIEW_TITLES.machines, url: '/machines', icon: HardDrive },
+      { title: VIEW_TITLES.vm, url: '/vm', icon: Server },
+      { title: VIEW_TITLES.lifecycles, url: '/lifecycles', icon: History },
+      { title: VIEW_TITLES.import, url: '/import', icon: Download },
+      { title: VIEW_TITLES.pools, url: '/pools', icon: Network },
+      { title: VIEW_TITLES.specs, url: '/specs', icon: Cpu },
+      { title: VIEW_TITLES.proxies, url: '/proxies', icon: Cable },
+      {
+        title: VIEW_TITLES['crag-subscription'],
+        url: '/crag-subscription',
+        icon: CreditCard,
+      },
     ],
   },
   {
     title: '协议',
     items: [
-      { title: '模型', url: '/models', icon: Sparkles },
-      { title: '风险审计', url: '/risk', icon: ShieldAlert },
-      { title: 'system提示词', url: '/system', icon: MessageSquareText },
-      { title: 'API', url: '/api', icon: Send },
-      { title: '密钥', url: '/keys', icon: KeyRound },
+      { title: VIEW_TITLES.models, url: '/models', icon: Sparkles },
+      { title: VIEW_TITLES.risk, url: '/risk', icon: ShieldAlert },
+      { title: VIEW_TITLES.system, url: '/system', icon: MessageSquareText },
+      { title: VIEW_TITLES.api, url: '/api', icon: Send },
+      { title: VIEW_TITLES.keys, url: '/keys', icon: KeyRound },
     ],
   },
   {
     title: '系统',
     items: [
-      { title: '设置', url: '/settings', icon: Settings },
-      { title: '插件', url: '/plugins', icon: Puzzle },
-      { title: '内核', url: '/wrap', icon: Layers },
-      { title: '数据库', url: '/database', icon: Database },
+      { title: VIEW_TITLES.settings, url: '/settings', icon: Settings },
+      { title: VIEW_TITLES.plugins, url: '/plugins', icon: Puzzle },
+      { title: VIEW_TITLES.wrap, url: '/wrap', icon: Layers },
+      { title: VIEW_TITLES.database, url: '/database', icon: Database },
     ],
   },
 ]
 
-export function navGroupsFor(views?: readonly string[] | null): NavGroup[] {
-  if (views == null) return ALL_GROUPS
-  return ALL_GROUPS.map((group) => ({
+/** 主干分组加上扩展的侧栏条目：同名分组追加到末尾，没有时新建分组。 */
+export function allNavGroups(
+  exts: readonly WebExtension[] = extensions
+): NavGroup[] {
+  const extra = exts.flatMap((ext) => ext.nav ?? [])
+  if (!extra.length) return ALL_GROUPS
+  const groups = ALL_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter(
-      (item) => item.url != null && canOpenPath(views, String(item.url))
-    ),
-  })).filter((group) => group.items.length > 0)
+    items: [...group.items],
+  }))
+  for (const { group, item } of extra) {
+    const target = groups.find((g) => g.title === group)
+    if (target) target.items.push(item)
+    else groups.push({ title: group, items: [item] })
+  }
+  return groups
 }
 
-/** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */
-export function homePathFor(views?: readonly string[] | null): string {
-  const preferred = ['/overview', '/vm'].find((path) =>
-    canOpenPath(views, path)
+export function navGroupsFor(
+  views?: readonly string[] | null,
+  exts: readonly WebExtension[] = extensions
+): NavGroup[] {
+  const groups = allNavGroups(exts)
+  if (views == null) return groups
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) => item.url != null && canOpenPath(views, String(item.url), exts)
+      ),
+    }))
+    .filter((group) => group.items.length > 0)
+}
+
+/**
+ * 当前账号的侧栏 / 命令菜单。`me` 为空表示 `/api/panel/me` 还没返回：什么都不显示，
+ * 而不是先闪出全部分组；角色不明时同样是空表（见 `normalizeMeViews`）。
+ */
+export function visibleNavGroups(
+  me:
+    | { role?: string | null; views?: readonly string[] | null }
+    | null
+    | undefined
+): NavGroup[] {
+  if (!me) return []
+  return navGroupsFor(normalizeMeViews(me.role, me.views))
+}
+
+/**
+ * Landing page for a role: 总览, else 虚拟机, else its first sidebar page.
+ * On a phone 待办 comes first.
+ */
+export function homePathFor(
+  views?: readonly string[] | null,
+  mobile = isMobileViewport()
+): string {
+  const preferred = [...(mobile ? ['/todo'] : []), '/overview', '/vm'].find(
+    (path) => canOpenPath(views, path)
   )
   if (preferred) return preferred
   const first = navGroupsFor(views)[0]?.items[0]?.url

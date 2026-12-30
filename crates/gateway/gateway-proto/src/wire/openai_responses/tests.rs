@@ -739,6 +739,7 @@ fn gemini_thought_signatures_preserved_in_responses_stream_and_render() {
 #[test]
 fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation_call() {
     let img_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/";
+    let image = json!({"input_tokens":100,"output_tokens":200,"input_tokens_details":{"text_tokens":40,"image_tokens":60},"cached_tokens":30,"cached_tokens_details":{"cached_text_tokens":10,"cached_image_tokens":20}});
     let events = vec![
         FlatStreamEvent::MessageStart {
             message_id: "resp_img_1".to_owned(),
@@ -761,6 +762,10 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
                 media_resolution: None,
             },
         },
+        FlatStreamEvent::Usage(FlatUsage {
+            image_tool: Some(serde_json::from_value(image.clone()).unwrap()),
+            ..Default::default()
+        }),
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
@@ -831,6 +836,8 @@ fn openai_responses_stream_and_nonstream_encode_media_output_as_image_generation
         .unwrap();
     let body: Value = serde_json::from_slice(&rendered.body).unwrap();
     assert_eq!(body["output"][0]["type"], "image_generation_call");
+    assert_eq!(body["tool_usage"]["image_gen"], image);
+    assert_eq!(frames[5].1["response"]["tool_usage"]["image_gen"], image);
     assert_eq!(body["output"][0]["status"], "completed");
     assert_eq!(body["output"][0]["result"], img_b64);
 }
@@ -1473,4 +1480,268 @@ fn responses_image_variants_and_image_token_usage_roundtrip() {
     let u_json = build_responses_usage_json(&usage);
     assert_eq!(u_json["input_tokens_details"]["image_tokens"], 80);
     assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
+}
+
+#[test]
+fn responses_write_duration_is_not_rendered_as_a_cache_hit() {
+    let usage = FlatUsage {
+        input_tokens: Some(1000),
+        cache_read_input_tokens: Some(4000),
+        cache_creation_input_tokens: Some(7000),
+        openai_write: Some(gateway_ir::OpenAiCacheWrite {
+            ttl_30m_tokens: Some(3000),
+            ttl_12h_tokens: Some(4000),
+        }),
+        ..Default::default()
+    };
+    let u = build_responses_usage_json(&usage);
+    assert_eq!(u["input_tokens"], 12000);
+    assert_eq!(
+        u["input_tokens_details"],
+        serde_json::json!({"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}})
+    );
+}
+
+fn spawn_agent_snapshot(description: &str) -> Value {
+    json!({
+        "type": "additional_tools", "role": "developer",
+        "tools": [{"type": "namespace", "name": "collaboration", "tools": [{
+            "type": "function", "name": "spawn_agent", "strict": false,
+            "parameters": {
+                "type": "object", "required": ["message"],
+                "properties": {
+                    "message": {"type": "string"},
+                    "agent_type": {"type": "string", "description": description}
+                }
+            }
+        }]}]
+    })
+}
+
+#[test]
+fn spawn_agent_snapshot_refreshes_role_description_across_turns() {
+    let mut first = spawn_agent_snapshot("Original roles");
+    let sibling = json!({"type":"function","name":"wait_agent","parameters":{"type":"object"}});
+    first["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(sibling);
+    let last = spawn_agent_snapshot("Updated roles");
+    let question = json!({"role":"user","content":"continue"});
+    let req = json!({
+        "model":"gpt-6.3-astra",
+        "input":[first,question,spawn_agent_snapshot("Interim roles"),last]
+    });
+    for wire in [
+        req.clone(),
+        json!({"type":"response.create","response":req}),
+    ] {
+        let parsed = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&wire).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        let spawn = parsed
+            .tools
+            .iter()
+            .find(|t| t.name == "collaboration__spawn_agent")
+            .unwrap();
+        assert_eq!(
+            spawn.input_schema,
+            last["tools"][0]["tools"][0]["parameters"]
+        );
+        assert!(
+            parsed
+                .tools
+                .iter()
+                .any(|t| t.name == "collaboration__wait_agent")
+        );
+    }
+}
+
+#[test]
+fn spawn_agent_snapshot_keeps_real_conflicts() {
+    let old = spawn_agent_snapshot("Original roles");
+    let new = spawn_agent_snapshot("Updated roles");
+    let rejected = |request: Value| {
+        let error = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&request).unwrap(), &HeaderMap::new())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("conflicting schema for tool"),
+            "{error}"
+        );
+    };
+    for (path, change) in [
+        ("/parameters/properties/agent_type/type", json!("integer")),
+        ("/parameters/required", json!(["message", "agent_type"])),
+        (
+            "/parameters/properties/message",
+            json!({"type":"string","enum":["a"]}),
+        ),
+        ("/parameters/properties/agent_type/description", Value::Null),
+        ("/strict", json!(true)),
+    ] {
+        let mut changed = new.clone();
+        *changed["tools"][0]["tools"][0].pointer_mut(path).unwrap() = change;
+        rejected(json!({"model":"gpt-6.3-astra","input":[old,changed]}));
+    }
+    let mut same = old.clone();
+    same["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(new["tools"][0]["tools"][0].clone());
+    rejected(json!({"model":"gpt-6.3-astra","input":[same,new]}));
+    rejected(json!({"model":"gpt-6.3-astra","tools":new["tools"],"input":[old,new]}));
+    let mut flat = new["tools"][0]["tools"][0].clone();
+    flat["name"] = json!("collaboration__spawn_agent");
+    rejected(
+        json!({"model":"gpt-6.3-astra","input":[old,new,{"type":"additional_tools","tool":flat}]}),
+    );
+}
+
+fn mcp_snapshot_function(field: &str) -> Value {
+    json!({"type":"function","name":"js","strict":false,
+        "description":field,
+        "parameters":{"type":"object","properties":{(field):{"type":"string"}},"required":[field],"additionalProperties":false}})
+}
+
+fn mcp_snapshot_batch(field: &str) -> Value {
+    json!({"type":"additional_tools","tools":[{"type":"namespace","name":"mcp__cua_repl",
+        "tools":[mcp_snapshot_function(field)]}]})
+}
+
+#[test]
+fn mcp_snapshot_latest_definition_preserves_calls_siblings_and_compaction() {
+    let mut old = mcp_snapshot_batch("old");
+    let other = json!({"type":"function","name":"other","parameters":{"type":"object"}});
+    old["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(other.clone());
+    let call = json!({"type":"function_call","name":"js","namespace":"mcp__cua_repl","call_id":"c1","arguments":"{}"});
+    let result = json!({"type":"function_call_output","call_id":"c1","output":"done"});
+    let sealed = json!({"type":"compaction","encrypted_content":"synthetic_example"});
+    let last = mcp_snapshot_batch("code");
+    let mut req = json!({"model":"gpt-6.3-astra","input":[old,call,result,mcp_snapshot_batch("completion_summary"),sealed,last,last,{"role":"user","content":"ok"}]});
+    for wire in [
+        req.clone(),
+        json!({"type":"response.create","response": req.clone()}),
+    ] {
+        let parsed = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&wire).unwrap(), &HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.tools.len(), 2);
+        let tool = parsed
+            .tools
+            .iter()
+            .find(|t| t.name == "mcp__cua_repl__js")
+            .unwrap();
+        assert_eq!(
+            tool.input_schema,
+            mcp_snapshot_function("code")["parameters"]
+        );
+        assert_eq!(tool.namespace.as_deref(), Some("mcp__cua_repl"));
+    }
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req["input"][0]["tools"][0]["tools"], json!([other]));
+    assert_eq!(req["input"][1], call);
+    assert_eq!(req["input"][2], result);
+    assert_eq!(req["input"][3], sealed);
+    assert_eq!(req["input"][4], last);
+    assert_eq!(req["input"].as_array().unwrap().len(), 6);
+    let once = req.clone();
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req, once);
+}
+
+#[test]
+fn mcp_snapshot_same_batch_and_top_level_conflicts_still_fail() {
+    let mut invalid = mcp_snapshot_batch("a");
+    invalid["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(mcp_snapshot_function("b"));
+    let old = mcp_snapshot_batch("old");
+    let new = mcp_snapshot_batch("new");
+    for req in [
+        json!({"model":"gpt-6-astra","input":[invalid,new,{"role":"user","content":"x"}]}),
+        json!({"model":"gpt-6-astra","tools":old["tools"],"input":[new,{"role":"user","content":"x"}]}),
+        json!({"model":"gpt-6-astra","input":[{"type":"additional_tools","tool":mcp_snapshot_function("a")},{"type":"additional_tools","tool":mcp_snapshot_function("b")},{"role":"user","content":"x"}]}),
+    ] {
+        assert!(
+            OpenAiResponsesWireParser
+                .parse(&serde_json::to_vec(&req).unwrap(), &HeaderMap::new())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn mcp_snapshot_singular_flat_and_namespaces_are_isolated() {
+    let mut a = mcp_snapshot_function("a");
+    a["name"] = json!("mcp__calendar__read");
+    let mut b = a.clone();
+    b["parameters"] = mcp_snapshot_function("b")["parameters"].clone();
+    let mut other = mcp_snapshot_batch("x");
+    other["tools"][0]["name"] = json!("mcp__second");
+    let mut req = json!({"model":"gpt-6-astra","input":[{"type":"additional_tools","tool":a},other,mcp_snapshot_batch("a"),mcp_snapshot_batch("b"),{"type":"additional_tools","tools":[b]}, {"role":"user","content":"x"}]});
+    let parsed = OpenAiResponsesWireParser
+        .parse(&serde_json::to_vec(&req).unwrap(), &HeaderMap::new())
+        .unwrap();
+    assert_eq!(parsed.tools.len(), 3);
+    reconcile_mcp_snapshots(req.as_object_mut().unwrap());
+    assert_eq!(req["input"][0], other);
+    assert_eq!(req["input"][1], mcp_snapshot_batch("b"));
+    assert_eq!(req["input"][2]["tools"][0], b);
+    let mut repeated = json!({"input":[mcp_snapshot_batch("a"),mcp_snapshot_batch("a")]});
+    let original = repeated.clone();
+    reconcile_mcp_snapshots(repeated.as_object_mut().unwrap());
+    assert_eq!(repeated, original);
+}
+
+/// What a session called ciphertext is kept for a limited time and in limited number.
+#[test]
+fn codex_named_ciphertext_is_bounded_and_stays_in_its_scope() {
+    use super::{
+        CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES, CODEX_NAMED_CIPHERTEXT_TTL, CodexNamedCiphertext,
+        codex_ciphertext_scope, codex_named_ciphertext,
+    };
+    let second = std::time::Duration::from_secs(1);
+    let start = std::time::Instant::now();
+    let mut table = CodexNamedCiphertext::default();
+    table.insert("kept".into(), start);
+    table.insert("idle".into(), start);
+    let later = start + CODEX_NAMED_CIPHERTEXT_TTL - second;
+    assert!(table.holds("kept", later) && table.holds("idle", later));
+    // Use renews it, silence ends it.
+    table.insert("kept".into(), later);
+    assert!(table.holds("kept", later + second) && !table.holds("idle", later + second));
+    for n in 0..CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES {
+        table.insert(n.to_string(), later);
+    }
+    assert!(!table.holds("kept", later) && table.holds("0", later));
+    assert_eq!(table.seen.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+    assert_eq!(table.order.len(), CODEX_NAMED_CIPHERTEXT_MAX_ENTRIES);
+
+    let scope = codex_ciphertext_scope("key-1", "session-1");
+    assert!(codex_named_ciphertext(&scope, "same words", true));
+    assert!(codex_named_ciphertext(&scope, "same words", false));
+    assert!(!codex_named_ciphertext(&scope, "other words", false));
+    for (key, session) in [
+        ("key-2", "session-1"),
+        ("key-1", "session-2"),
+        ("", "session-1"),
+        ("key-1", ""),
+    ] {
+        let other = codex_ciphertext_scope(key, session);
+        assert!(
+            !codex_named_ciphertext(&other, "same words", false),
+            "{key} {session}"
+        );
+    }
+    // Without a scope nothing is kept.
+    assert!(codex_ciphertext_scope("", "session-1").is_empty());
+    assert!(codex_ciphertext_scope("key-1", "").is_empty());
+    assert!(codex_named_ciphertext("", "unscoped words", true));
+    assert!(!codex_named_ciphertext("", "unscoped words", false));
 }

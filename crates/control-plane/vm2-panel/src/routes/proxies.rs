@@ -1,9 +1,11 @@
-//! Route table: 代理 (19 endpoints, inventory/panel-api.json).
+//! Route table: 代理 (20 endpoints, inventory/panel-api.json).
 
 use super::spec::*;
 
 pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/outbound-profile").done(),
+    get("/api/panel/client-releases").done(),
+    post("/api/panel/client-releases/refresh").done(),
     get("/api/panel/proxies").done(),
     put("/api/panel/proxies/:id").done(),
     delete("/api/panel/proxies/:id").done(),
@@ -21,5 +23,6 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/proxies/import").done(),
     post("/api/panel/proxies/local").done(),
     post("/api/panel/proxies/probe").done(),
+    post("/api/panel/proxies/refresh-helpers").done(),
     post("/api/panel/vms/:id/allocate-proxy").done(),
 ];

@@ -78,6 +78,10 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)>;
     /// `listGeminiEnvs()` (environments with `id` and an optional `supplier`).
     async fn gemini_envs(&self) -> Vec<Value>;
+    /// API endpoints (`id`, `name`, `kind`, `protocol`) for `GET /api/panel/suppliers`.
+    async fn api_endpoints(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// `supplierTagStore.applyFromBody('vm', id, body, opts)` → the stored tag or `null`.
     fn supplier_apply(
         &self,
@@ -96,6 +100,7 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn set_max_rpm_for_vm(&self, vm_id: &str, rpm: f64);
     /// `notifySchedulerConfigChanged(reason)` (`schedulerRuntime.syncConfigNow`).
     fn scheduler_config_changed(&self, reason: &str);
+    fn codex_degraded(&self, vm_id: &str) -> bool;
     /// `applyVmConcurrency` / `applyVmRpm` account sync (`accountQuota.setMaxConcurrency` when
     /// `concurrency`, `setMaxRpm` when `rpm`) for the slot record just written.
     fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool);
@@ -421,12 +426,24 @@ pub async fn afo_mode_put(State(state): State<PanelState>, body: Body) -> Respon
     }
 }
 
-/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs })`.
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })`.
 pub fn aggregate_catalog(
     vms: &[Value],
     vm_tags: &[(String, Value)],
     gemini_envs: &[Value],
     gemini_tags: &[(String, Value)],
+) -> Vec<Value> {
+    aggregate_catalog_with_endpoints(vms, vm_tags, gemini_envs, gemini_tags, &[], &[])
+}
+
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })` including API endpoints.
+pub fn aggregate_catalog_with_endpoints(
+    vms: &[Value],
+    vm_tags: &[(String, Value)],
+    gemini_envs: &[Value],
+    gemini_tags: &[(String, Value)],
+    api_endpoints: &[Value],
+    endpoint_tags: &[(String, Value)],
 ) -> Vec<Value> {
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     let lookup = |tags: &[(String, Value)], id: &str| -> Option<Value> {
@@ -483,6 +500,7 @@ pub fn aggregate_catalog(
             "vm_count",
             "gemini_count",
             "gemini_env_count",
+            "endpoint_count",
             "total_count",
         ] {
             row.insert(k.into(), json!(0));
@@ -522,6 +540,17 @@ pub fn aggregate_catalog(
             &["gemini_count", "gemini_env_count", "total_count"],
         );
     }
+    for ep in api_endpoints {
+        let Some(id) = ep.get("id").filter(|v| truthy(Some(v))) else {
+            continue;
+        };
+        let id = super::js::string(Some(id));
+        let tag = super::view::sanitize_stored_tag(ep.get("supplier"))
+            .or_else(|| lookup(endpoint_tags, &id));
+        let Some(tag) = tag else { continue };
+        let i = ensure(&tag, &mut rows);
+        bump(&mut rows[i], &["endpoint_count", "total_count"]);
+    }
     let label = |r: &Map<String, Value>| {
         let n = r.get("supplier_name").filter(|v| truthy(Some(v)));
         super::js::string(n.or(r.get("supplier_id")))
@@ -546,8 +575,25 @@ fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
     la.cmp(&lb).then_with(|| b.cmp(a))
 }
 
+/// The endpoint tags can fill in fields on a VM supplier with the same ID. Authorize the
+/// source before polling either lookup, since a merged row no longer tracks field provenance.
+async fn supplier_endpoints(
+    delegated: bool,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+    load: impl Future<Output = (Vec<Value>, Vec<(String, Value)>)>,
+) -> (Vec<Value>, Vec<(String, Value)>) {
+    if delegated && !permissions.is_some_and(|p| p.read_endpoints) {
+        return (Vec::new(), Vec::new());
+    }
+    load.await
+}
+
 /// `GET /api/panel/suppliers`.
-pub async fn suppliers(State(state): State<PanelState>) -> Response {
+pub async fn suppliers(
+    State(state): State<PanelState>,
+    delegated: Option<Extension<crate::app::IntegrationDelegated>>,
+    permissions: Option<Extension<crate::app::IntegrationPermissions>>,
+) -> Response {
     let rt = match runtime(&state) {
         Ok(v) => v,
         Err(r) => return r,
@@ -557,19 +603,23 @@ pub async fn suppliers(State(state): State<PanelState>) -> Response {
         None => return unavailable(),
     };
     let now = (svc.clock)() as f64;
-    let vms: Vec<Value> = svc
-        .data
-        .records()
-        .await
-        .iter()
-        .map(|r| summarize_vm(r, now))
-        .collect();
+    let (records, complete) = svc.data.records_snapshot().await;
+    if !complete && delegated.is_some() {
+        return unavailable();
+    }
+    let vms: Vec<Value> = records.iter().map(|r| summarize_vm(r, now)).collect();
     let envs = rt.gemini_envs().await;
-    let list = aggregate_catalog(
+    let (endpoints, endpoint_tags) = supplier_endpoints(delegated.is_some(), permissions, async {
+        (rt.api_endpoints().await, rt.supplier_tags("endpoint"))
+    })
+    .await;
+    let list = aggregate_catalog_with_endpoints(
         &vms,
         &rt.supplier_tags("vm"),
         &envs,
         &rt.supplier_tags("gemini"),
+        &endpoints,
+        &endpoint_tags,
     );
     let total = list.len();
     json(
@@ -696,7 +746,7 @@ pub async fn restart(
         .ops_runtime
         .as_ref()
         .is_some_and(|rt| truthy(rt.afo_config().get("auto_bind_crag_subscription")));
-    let bind = auth.is_master_kind() || afo_bind;
+    let bind = super::lifecycle::may_bind_seat(&state, &auth, &meta) || afo_bind;
     match lc
         .execute(
             &id,
@@ -1764,6 +1814,40 @@ fn read_int_or_null(v: &Value, min: f64, max: f64, label: &str) -> Result<Option
     }
 }
 
+fn patch_pool_weights(
+    cur: &mut JsObject,
+    level: Option<&Value>,
+    weight: Option<f64>,
+    weight_unpin: bool,
+) -> Patch {
+    let level = level.filter(|_| !vm2_slot::kind::is_codex_vm(&JsValue::Object(cur.clone())));
+    if weight.is_none() && level.is_none() {
+        return Patch::Skip;
+    }
+    let mut p = cur
+        .get("policy")
+        .and_then(JsValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(w) = weight {
+        p.set("weight", w);
+        if weight_unpin {
+            p.remove("weightPinned");
+        } else {
+            p.set("weightPinned", true);
+        }
+    }
+    if let Some(l) = level {
+        if l.is_null() {
+            p.remove("priority");
+        } else {
+            p.set("priority", from_serde(l));
+        }
+    }
+    cur.set("policy", p);
+    Patch::Mutated
+}
+
 /// `POST /api/panel/vms/pool-policy` (batch weight / level / caps; each slot on its own queue).
 pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Response {
     let (rt, lc) = match (runtime(&state), lifecycle(&state)) {
@@ -1801,7 +1885,8 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         None
     };
     let level = if hl {
-        match super::patch::parse_schedule_level(&body["schedule_level"]) {
+        // Mixed batches validate the value once and apply it only to eligible records.
+        match super::patch::parse_schedule_level(&body["schedule_level"], false) {
             Ok(v) => Some(v),
             Err(m) => return msg(400, &m),
         }
@@ -1861,28 +1946,7 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     lc2.deps
                         .store
                         .patch(&id2, |cur| {
-                            let mut p = cur
-                                .get("policy")
-                                .and_then(JsValue::as_object)
-                                .cloned()
-                                .unwrap_or_default();
-                            if let Some(w) = weight {
-                                p.set("weight", w);
-                                if weight_unpin {
-                                    p.remove("weightPinned");
-                                } else {
-                                    p.set("weightPinned", true);
-                                }
-                            }
-                            if let Some(l) = &level2 {
-                                if l.is_null() {
-                                    p.remove("priority");
-                                } else {
-                                    p.set("priority", from_serde(l));
-                                }
-                            }
-                            cur.set("policy", p);
-                            Patch::Mutated
+                            patch_pool_weights(cur, level2.as_ref(), weight, weight_unpin)
                         })
                         .ok()
                         .flatten()
@@ -1958,8 +2022,13 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     rt2.account_limits(&fresh, inherit_c, inherit_r);
                 }
                 let policy = fresh.get("policy").cloned().unwrap_or(json!({}));
-                let level = super::quota::manual_schedule_level_of(Some(&fresh));
-                Some(json!({
+                let codex = is_codex(&fresh);
+                let level = if codex {
+                    rt2.codex_degraded(&id2).then_some(1.0)
+                } else {
+                    super::quota::manual_schedule_level_of(Some(&fresh))
+                };
+                let mut item = json!({
                     "id": id2,
                     "weight": super::summary::effective_slot_weight(Some(&policy)),
                     "schedule_level": level.map(super::js::num).unwrap_or(json!("auto")),
@@ -1967,7 +2036,11 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
                     "concurrency_override": truthy(policy.get("concurrencyOverride")),
                     "max_rpm": super::js::coalesce_null(&[policy.get("maxRpm")]),
                     "max_sessions": super::js::coalesce_null(&[policy.get("maxSessions")]),
-                }))
+                });
+                if codex && hl {
+                    item["schedule_level_ignored"] = json!(true);
+                }
+                Some(item)
             })
             .await;
         match r {
@@ -1979,7 +2052,14 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
             }
         }
     }
-    let n = items.len();
+    let n = if hl && !(hw || hc || hr || hs) {
+        items
+            .iter()
+            .filter(|item| item["schedule_level_ignored"] != true)
+            .count()
+    } else {
+        items.len()
+    };
     if n > 0 && (hw || hl || sessions.is_some()) {
         rt.scheduler_config_changed("pool_policy");
     }
@@ -2011,6 +2091,7 @@ pub async fn test_chat(
         "max_tokens": b.get("max_tokens").cloned().unwrap_or(Value::Null),
         "reasoning_effort": pick("reasoning_effort", "effort").unwrap_or(Value::Null),
         "timeout_ms": pick("timeout_ms", "timeoutMs").unwrap_or(Value::Null),
+        "fingerprint": b.get("fingerprint").cloned().unwrap_or(Value::Null),
     });
     ok(rt.test_chat(&seg4(&meta.path), &args).await)
 }
@@ -2179,6 +2260,58 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn batch_priority_preserves_codex_history_and_other_policy_fields() {
+        use super::{Patch, obj_value, patch_pool_weights};
+        use vm2_slot::json_bridge::object_from_serde;
+        for platform in ["openai", "anthropic"] {
+            let mut vm = object_from_serde(
+                &json!({"platform":platform, "policy":{"priority":8,"weight":12}}),
+            )
+            .unwrap();
+            let result = patch_pool_weights(&mut vm, Some(&json!(10)), None, false);
+            assert_eq!(matches!(result, Patch::Skip), platform == "openai");
+            assert_eq!(
+                obj_value(&vm)["policy"]["priority"],
+                if platform == "openai" { 8 } else { 10 }
+            );
+            patch_pool_weights(&mut vm, Some(&serde_json::Value::Null), Some(23.), false);
+            let value = obj_value(&vm);
+            assert_eq!(value["policy"]["weight"], 23);
+            assert_eq!(value["policy"]["weightPinned"], true);
+            assert_eq!(
+                value["policy"]["priority"],
+                if platform == "openai" {
+                    json!(8)
+                } else {
+                    json!(null)
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_supplier_catalog_excludes_endpoint_only_and_overlapping_sources() {
+        let vms = [json!({"id":"vm","supplier":{"supplier_id":"shared"}})];
+        for allowed in [false, true] {
+            let permissions = crate::app::IntegrationPermissions {
+                read_endpoints: allowed,
+                ..Default::default()
+            };
+            let (endpoints, tags) = super::supplier_endpoints(true, Some(axum::Extension(permissions)), async {
+                assert!(allowed, "unauthorized endpoint source was polled");
+                (vec![json!({"id":"e"}),json!({"id":"other"})],vec![
+                    ("e".into(),json!({"supplier_id":"shared","supplier_email":"exclusive@example.org"})),
+                    ("other".into(),json!({"supplier_id":"exclusive"})),
+                ])
+            }).await;
+            let rows =
+                super::aggregate_catalog_with_endpoints(&vms, &[], &[], &[], &endpoints, &tags);
+            assert_eq!(rows.len(), 1 + usize::from(allowed));
+            assert_eq!(rows[0]["supplier_email"].is_string(), allowed);
+        }
+    }
+
+    #[test]
     fn panel_count_tokens_switch_defaults_open_and_only_explicit_false_disables() {
         assert!(is_count_tokens_enabled(&json!({})));
         assert!(is_count_tokens_enabled(&json!({ "compatibility": {} })));
@@ -2188,5 +2321,89 @@ mod tests {
         assert!(!is_count_tokens_enabled(
             &json!({ "compatibility": { "count_tokens": false } })
         ));
+    }
+
+    /// Start and restart give a CRAG slot without a license a seat for the same callers: the
+    /// master key and a same-origin administrator session.
+    #[tokio::test]
+    async fn restart_binds_a_seat_for_the_same_callers_as_start() {
+        use crate::auth::{AuthContext, AuthKind};
+        use crate::handlers::slots::credw::refresh::admin_refresh_tests::{
+            NoopRt, test_lifecycle_on,
+        };
+        use crate::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+        use axum::{Extension, extract::State};
+        use std::sync::Arc;
+
+        struct Empty;
+        #[async_trait::async_trait]
+        impl SlotDataSource for Empty {
+            async fn records(&self) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+            async fn inputs(&self, _: &[serde_json::Value], _: bool) -> ListInputs {
+                ListInputs::default()
+            }
+        }
+
+        let root = std::env::temp_dir().join(vm2_slot::lifecycle::power::uuid_v4());
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let record = root.join("vms").join("vm-a.json");
+        std::fs::write(
+            &record,
+            r#"{"id":"vm-a","status":"running","dataplane":"crag"}"#,
+        )
+        .unwrap();
+        let runtime = Arc::new(NoopRt::default());
+        let slots = SlotsService::new(Arc::new(Empty), Arc::new(|| 1_770_000_000_000))
+            .with_lifecycle(test_lifecycle_on(&root, runtime.clone()));
+        let state = crate::state::PanelStateBuilder::new(
+            crate::config::PanelConfig::from_env(crate::config::Env::from_pairs([(
+                "VM2API_ADMIN_USER",
+                "admin",
+            )])),
+            Arc::new(crate::store::MemorySettings::new()),
+            Arc::new(crate::store::MemoryUsers::new()),
+            Arc::new(crate::store::MemorySessions::new()),
+        )
+        .slots(Arc::new(slots))
+        .build();
+
+        let session = |role: &str| AuthContext {
+            kind: AuthKind::Session,
+            user: Some("someone".into()),
+            role: Some(role.into()),
+            ..AuthContext::master()
+        };
+        for (auth, site, binds) in [
+            (session("admin"), "same-origin", true),
+            (session("admin"), "cross-site", false),
+            (session("user"), "same-origin", false),
+            (AuthContext::master(), "cross-site", true),
+        ] {
+            for action in ["start", "restart"] {
+                let path = format!("/api/panel/vms/vm-a/{action}");
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("sec-fetch-site", site.parse().unwrap());
+                let meta = Extension(crate::handlers::RequestMeta {
+                    method: "POST".into(),
+                    raw_url: path.clone(),
+                    path,
+                    search: String::new(),
+                    headers: crate::node_headers::NodeHeaders::from_header_map(&headers),
+                    remote_addr: None,
+                    encrypted: true,
+                });
+                let (state, auth) = (State(state.clone()), Extension(auth.clone()));
+                if action == "start" {
+                    super::super::lifecycle::start(state, meta, auth).await;
+                } else {
+                    super::restart(state, meta, auth).await;
+                }
+                let got = std::mem::take(&mut *runtime.binds.lock().unwrap());
+                assert_eq!(got, [binds], "{action} {site}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

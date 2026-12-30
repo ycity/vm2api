@@ -9,10 +9,12 @@ export type ApiKeyEntry = {
    */
   api_key: string
   key_suffix?: string
+  /** 已去掉账号密码，只用来显示。 */
   proxy_url?: string
   proxy_id?: string
   disabled?: boolean
-  cooldown_until?: number
+  /** ISO 时间；旧数据可能是毫秒数。 */
+  cooldown_until?: number | string | null
 }
 
 export type ApiModelEntry = {
@@ -38,6 +40,8 @@ export type ApiEndpoint = {
   base_url?: string
   prefix?: string
   priority?: number
+  /** 同时进行的请求数上限，也是在线会话数上限（1–1024，默认 20）。 */
+  max_concurrency?: number
   disabled?: boolean
   disable_cooling?: boolean
   kind?: 'claude' | 'openai' | 'gemini' | 'custom'

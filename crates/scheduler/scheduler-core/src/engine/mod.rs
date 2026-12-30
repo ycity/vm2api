@@ -12,17 +12,22 @@ mod acquire;
 mod health_ops;
 mod inspect;
 mod lease_lifecycle;
+mod links;
 mod live_snapshot;
 mod queue_handoff;
 mod reserve;
+mod risk_ops;
 mod sticky;
 mod topology;
+
+pub use risk_ops::{SubnetCascadeConfig, SubnetCascadeOutcome};
 
 use self::topology::TopologyOverlayState;
 use crate::account_cap::AccountConcurrency;
 use crate::affinity::{MachineStick, SessionStick};
 use crate::clock::{Clock, SystemClock};
 use crate::daily_gate::DailySessionLedger;
+use crate::daily_image_gate::DailyImageLedger;
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::health::PoisonWindow;
@@ -37,7 +42,7 @@ use crate::tier_rank::{SwrrRound, TierBucketKey};
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use scheduler_proto::{
     BackendNodeConfig, DrainRequest, DrainResponse, HealthResponse, LeaseId, ModelFamily, NodeKey,
     NodeType, PoolConfig, PoolId, Provider, QueueKind, ReleaseOutcome, RequestId, Role,
@@ -47,7 +52,7 @@ use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 const RESET_WATERMARK_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const RESET_WATERMARK_MAX_ENTRIES: usize = 4096;
@@ -84,11 +89,77 @@ struct WaitablePoolPlan {
 /// R8: distinct nodes probed by one scheduling decision, capped at `SELECTION_PROBE_LIMIT`.
 #[derive(Default)]
 struct SelectionProbeBudget {
+    credit_check: Option<watch::Receiver<bool>>,
+    allow_credit_check: bool,
     probed: SmallVec<[NodeKey; 8]>,
+    blocked: SmallVec<[NodeKey; 8]>,
+    /// The part of `blocked` where only the shared board has no unit left.
+    full: Vec<NodeKey>,
+    /// Compatible nodes beyond the probe limit. Collected for a shared line only.
+    unprobed: Vec<NodeKey>,
+    /// Place in the shared line, and the nodes it offered for this round.
+    ticket: u64,
+    turns: Vec<NodeKey>,
+    /// Nodes this session may return to above their ordinary limit.
+    returning: SmallVec<[NodeKey; 2]>,
+    blocked_index: std::collections::HashSet<NodeKey>,
+    pending_roots: Vec<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+    deferred_seats: usize,
+    snapshot_changed: bool,
+    spill_waited: bool,
+    queue_on_snapshot_change: bool,
+    carried: Option<reserve::ReplanPermit>,
+    has_alternative: bool,
     exhausted: bool,
 }
 
 impl SelectionProbeBudget {
+    // Preserve the ordered wake subscription, but avoid a quadratic scan when
+    // a busy tier has many more nodes than the inline list holds.
+    fn is_blocked(&self, key: &NodeKey) -> bool {
+        if self.blocked_index.is_empty() {
+            self.blocked.contains(key)
+        } else {
+            self.blocked_index.contains(key)
+        }
+    }
+
+    fn block(&mut self, key: &NodeKey) {
+        if self.is_blocked(key) {
+            return;
+        }
+        self.blocked.push(key.clone());
+        if !self.blocked_index.is_empty() {
+            self.blocked_index.insert(key.clone());
+        } else if self.blocked.spilled() {
+            self.blocked_index.extend(self.blocked.iter().cloned());
+        }
+    }
+
+    fn block_full(&mut self, key: &NodeKey) {
+        if !self.is_blocked(key) {
+            self.full.push(key.clone());
+            self.block(key);
+        }
+    }
+
+    /// This gateway already runs all units it may. If the board nevertheless
+    /// offered one, step out of the line so that a peer can take it.
+    fn block_local(&mut self, key: &NodeKey) {
+        if self.turns.contains(key) {
+            self.block(key);
+        } else {
+            self.block_full(key);
+        }
+    }
+
+    fn clear_blocked(&mut self) {
+        self.full.clear();
+        self.unprobed.clear();
+        self.blocked.clear();
+        self.blocked_index.clear();
+    }
+
     /// `true` when `node_key` may be probed: it was already probed in this decision, or the
     /// budget still has room for one more distinct node.
     fn admit(&mut self, node_key: &NodeKey) -> bool {
@@ -172,6 +243,13 @@ impl Drop for InflightCasGuard<'_> {
 pub struct EngineOptions {
     pub lease_ttl_ms: u64,
     pub config_barrier_timeout_ms: u64,
+    /// Percentage (`0..=90`) of healthy pool concurrency reserved against
+    /// `reserved_headroom_yield_keys` for non-yielding callers (e.g. `30` keeps
+    /// 30% free for them). `0` disables the reservation.
+    pub reserved_headroom_pct: u8,
+    /// API key IDs that yield new requests once free healthy capacity falls to
+    /// or below `ceil(total_cap * reserved_headroom_pct / 100)`.
+    pub reserved_headroom_yield_keys: Vec<CompactString>,
 }
 
 impl Default for EngineOptions {
@@ -179,6 +257,8 @@ impl Default for EngineOptions {
         Self {
             lease_ttl_ms: 120_000,
             config_barrier_timeout_ms: 2_000,
+            reserved_headroom_pct: 0,
+            reserved_headroom_yield_keys: Vec::new(),
         }
     }
 }
@@ -208,19 +288,83 @@ enum UnbindScope {
     SessionAndDevice,
 }
 
+struct LinkOwner {
+    node_key: NodeKey,
+    node_type: NodeType,
+    node_id: CompactString,
+    machine_id: Option<CompactString>,
+}
+
+#[derive(Clone)]
+struct SessionLink {
+    path: Arc<crate::lease::SessionAncestor>,
+    root: ScopedSessionKey,
+    expires_at_ms: u64,
+    // Only a link-only publication needs its own reset filters. Sticky
+    // publications use the binding's filters under its existing shard lock.
+    unbound: Option<Arc<LinkOwner>>,
+    // A long stream can renew only the publication it still owns. A weak
+    // handle lets the reaper distinguish expiry from explicit revocation.
+    publisher: std::sync::Weak<Mutex<crate::lease::SessionPublication>>,
+}
+
+/// Start or join the gateway's read-only quota query. Dropping the receiver never cancels it.
+pub type CodexCreditRecheck =
+    dyn Fn(&str, scheduler_proto::CodexGrant) -> Option<watch::Receiver<bool>> + Send + Sync;
+
+pub type CodexReimportRefresh = dyn Fn(CompactString, scheduler_proto::CodexGrant) + Send + Sync;
+
+/// In-process only. A wire caller cannot attest to independent text history.
+#[derive(Clone, Copy)]
+pub enum CodexTurn {
+    Serial,
+    /// Full CLI messages may carry IDs. Never use them for cross-slot spill.
+    Cli {
+        current: [u8; 32],
+        prefix: Option<[u8; 32]>,
+        interrupted: bool,
+    },
+    Text {
+        current: [u8; 32],
+        previous: Option<[u8; 32]>,
+    },
+}
+
+struct CancelledTurn {
+    history: [u8; 32],
+    expires_at_ms: u64,
+    node: NodeKey,
+    grant: scheduler_proto::CodexGrant,
+    /// A completed resume can hand off once, only under the original live holder.
+    holder: Option<crate::GateToken>,
+}
+
 pub struct SchedulerEngine {
+    pub codex_credit_recheck: std::sync::OnceLock<Box<CodexCreditRecheck>>,
+    pub codex_reimport_refresh: std::sync::OnceLock<Box<CodexReimportRefresh>>,
     opts: EngineOptions,
     clock: Arc<dyn Clock>,
     started_at: Instant,
     boot_nonce: u64,
     bootstrapped: AtomicBool,
+    // A gateway needs installed node/grant identities to restore persisted state.
+    // Config syncs and external overlays may bootstrap the graph during that read.
+    startup_hydration_pending: AtomicBool,
     control_plane_bootstrapped: AtomicBool,
     role: Mutex<Role>,
     topology_overlay: Mutex<TopologyOverlayState>,
+    // Keep the admin scan and its reset publication indivisible to committing leases.
+    sticky_reset: RwLock<()>,
     config: ArcSwap<IndexedSnapshot>,
     config_notify: Arc<Notify>,
     pub session_gates: Arc<SessionGateTable>,
+    cancelled_turns: Mutex<std::collections::HashMap<ScopedSessionKey, CancelledTurn>>,
     nodes: DashMap<NodeKey, Arc<NodeRuntimeState>>,
+    // Parent identity is independent of routing affinity. Both raw and derived
+    // names resolve to a scoped root, which must still be online or held.
+    session_links: DashMap<ScopedSessionKey, SessionLink>,
+    // Legacy session bindings lack caller identity. Keep them out of every L1 lookup.
+    route_hints: DashMap<ScopedSessionKey, scheduler_proto::StickyBindingDto>,
     session_sticks: DashMap<ScopedSessionKey, SessionStick>,
     /// O(1) secondary index `(model_family, api_key_id, session_id) -> latest stick`,
     /// eliminating full-table `session_sticks` scans in `resolve_prior_session_stick`
@@ -230,6 +374,8 @@ pub struct SchedulerEngine {
     reset_watermarks: DashMap<CompactString, StickyResetWatermarkDto>,
     swrr_states: DashMap<TierBucketKey, Mutex<SwrrRound>>,
     leases: DashMap<LeaseId, ActiveLease>,
+    execution: std::sync::OnceLock<Arc<dyn crate::execution::ExecutionBoard>>,
+    execution_permits: DashMap<LeaseId, Box<dyn crate::execution::ExecutionPermit>>,
     idempotency: DashMap<(RequestId, u32), CachedLeaseReply>,
     poison_tracker: DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: DashMap<Provider, AtomicU64>,
@@ -242,7 +388,12 @@ pub struct SchedulerEngine {
     quality: QualityStats,
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
+    /// Per-node 10m sliding-window tracker for protective cooldown on 2+ real upstream refusals.
+    refusal_cooldowns: Mutex<crate::risk_guards::NodeRefusalCooldownTracker>,
+    /// Per-`/24` 24h sliding-window tracker for same-subnet Claude A-class ban cascades.
+    subnet_cascade_tracker: Mutex<crate::risk_guards::SubnetCascadeTracker>,
     daily_ledger: DailySessionLedger,
+    daily_image_ledger: DailyImageLedger,
     /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
     account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
@@ -268,24 +419,33 @@ impl SchedulerEngine {
             Arc::clone(&clock),
         ));
         Self {
+            codex_credit_recheck: Default::default(),
+            codex_reimport_refresh: Default::default(),
             opts,
             clock,
             started_at: Instant::now(),
             boot_nonce,
             bootstrapped: AtomicBool::new(false),
+            startup_hydration_pending: AtomicBool::new(false),
             control_plane_bootstrapped: AtomicBool::new(false),
             role: Mutex::new(Role::Leader),
             topology_overlay: Mutex::new(TopologyOverlayState::default()),
+            sticky_reset: RwLock::new(()),
             config: ArcSwap::from_pointee(IndexedSnapshot::default()),
             config_notify: Arc::new(Notify::new()),
             session_gates: Arc::new(SessionGateTable::new()),
+            cancelled_turns: Mutex::default(),
             nodes: DashMap::new(),
+            session_links: DashMap::new(),
+            route_hints: DashMap::new(),
             session_sticks: DashMap::new(),
             session_latest_stick: DashMap::new(),
             machine_sticks: DashMap::new(),
             reset_watermarks: DashMap::new(),
             swrr_states: DashMap::new(),
             leases: DashMap::new(),
+            execution: Default::default(),
+            execution_permits: DashMap::new(),
             idempotency: DashMap::new(),
             poison_tracker: DashMap::new(),
             provider_last_healthy: DashMap::new(),
@@ -295,7 +455,10 @@ impl SchedulerEngine {
             pool_last_probe_at_ms: DashMap::new(),
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
+            refusal_cooldowns: Mutex::new(crate::risk_guards::NodeRefusalCooldownTracker::default()),
+            subnet_cascade_tracker: Mutex::new(crate::risk_guards::SubnetCascadeTracker::default()),
             daily_ledger: DailySessionLedger::new(),
+            daily_image_ledger: DailyImageLedger::new(),
             account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
@@ -334,6 +497,7 @@ impl SchedulerEngine {
             // R7: the quality EWMA is Leader-only and in-memory; a new term starts from zero.
             self.quality.clear();
             self.session_escape_cooldowns.clear();
+            self.cancelled_turns.lock().clear();
         }
         prev
     }
@@ -458,11 +622,27 @@ impl SchedulerEngine {
             .clone()
     }
 
+    /// Close admission before installing the first topology, including external overlays.
+    pub fn begin_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(true, Ordering::Release);
+    }
+
+    pub fn finish_startup_hydration(&self) {
+        self.startup_hydration_pending
+            .store(false, Ordering::Release);
+    }
+
+    fn ready_for_admission(&self) -> bool {
+        self.bootstrapped.load(Ordering::Acquire)
+            && !self.startup_hydration_pending.load(Ordering::Acquire)
+    }
+
     pub fn health(&self) -> HealthResponse {
         let snap = self.config.load();
         HealthResponse {
             ok: true,
-            bootstrapped: self.bootstrapped.load(Ordering::Acquire),
+            bootstrapped: self.ready_for_admission(),
             role: *self.role.lock(),
             config_version: snap.config_version(),
             epoch: self.events.current_epoch(),
@@ -510,6 +690,10 @@ impl SchedulerEngine {
     /// SessionGates!), purges stale 60s idempotency entries, 120s poison windows, expired sticks,
     /// and attempts handoff on waiting pools (e.g. if a cooldown or temp park expired).
     pub fn reap_expired(&self) -> usize {
+        self.reap_with_hook(|| {})
+    }
+
+    fn reap_with_hook(&self, after_scan: impl FnOnce()) -> usize {
         let now = self.now_ms();
 
         let expired_lease_ids: Vec<LeaseId> = self
@@ -519,24 +703,71 @@ impl SchedulerEngine {
             .map(|e| e.key().clone())
             .collect();
 
+        after_scan();
         let mut reaped = 0usize;
         for lid in expired_lease_ids {
-            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None) {
+            if self.release_lease_internal(&lid, ReleaseOutcome::Timeout, None, None, Some(now)) {
                 reaped += 1;
                 self.expired_leases_total.fetch_add(1, Ordering::Relaxed);
             }
         }
 
         self.idempotency.retain(|_, v| now <= v.expires_at_ms);
+        self.cancelled_turns
+            .lock()
+            .retain(|_, turn| now < turn.expires_at_ms);
+        self.route_hints.retain(|_, row| now < row.expires_at_ms);
+        self.session_links
+            .retain(|_, link| now < link.expires_at_ms || link.publisher.strong_count() > 0);
         self.poison_tracker.retain(|_, v| now <= v.expires_at_ms);
-        self.session_sticks.retain(|_, v| now <= v.expires_at_ms);
+        // A heartbeat can keep a turn active beyond its commit-time sticky TTL.
+        let expired: Vec<_> = self
+            .session_sticks
+            .iter()
+            .filter(|entry| now > entry.expires_at_ms)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in expired {
+            self.remove_session_binding(&key, true, |stick| {
+                now > stick.expires_at_ms
+                    && !self
+                        .nodes
+                        .get(stick.stand_in_node.as_ref().unwrap_or(&stick.pinned_node))
+                        .is_some_and(|node| node.inner.lock().active_sessions.contains_key(&key))
+            });
+        }
         self.session_latest_stick
             .retain(|_, v| now <= v.expires_at_ms);
         self.machine_sticks.retain(|_, v| now <= v.expires_at_ms);
         self.session_escape_cooldowns
             .retain(|_, until_ms| now < *until_ms);
+        let mut freed_nodes: Vec<NodeKey> = Vec::new();
+        for entry in self.nodes.iter() {
+            let rt = entry.value();
+            let mut st = rt.inner.lock();
+            let pruned_held = st.prune_expired_held_seats(now);
+            let pruned_codex = st.prune_expired_codex_recent_sessions(now);
+            if pruned_held || pruned_codex {
+                st.sync_fast(&rt.fast);
+                if pruned_held {
+                    freed_nodes.push(entry.key().clone());
+                }
+            }
+        }
+        for nk in freed_nodes {
+            self.try_handoff_for_node(&nk);
+        }
         self.prune_reset_watermarks(now);
         self.daily_ledger.prune_expired(now);
+        let daily_tz = self
+            .config
+            .load()
+            .raw
+            .anthropic_quota
+            .as_ref()
+            .map(|q| q.quota.daily_session_gate.reset_timezone.clone())
+            .unwrap_or_else(|| CompactString::const_new("UTC"));
+        self.daily_image_ledger.prune_expired(now, &daily_tz);
         self.sweep_transient_bans(now);
         self.process_due_cooldown_wakeups();
         self.try_handoff_all_waiting_pools();

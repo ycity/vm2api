@@ -42,9 +42,7 @@ fn test_env_url(keys: &[&str]) -> Option<String> {
     })
 }
 
-fn test_pg_url() -> Option<String> {
-    test_env_url(&["TEST_PG_URL", "VM2API_TEST_PG_URL"])
-}
+use gateway_store::test_pg_url;
 
 fn test_redis_url() -> Option<String> {
     test_env_url(&["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"])
@@ -1013,128 +1011,6 @@ async fn api_key_expiry_and_request_quota_overlay_and_cap_hit_enforcement() {
 }
 
 #[tokio::test]
-#[ignore = "requires Node with project dependencies, PostgreSQL and Redis"]
-async fn embedded_usage_shared_redis() {
-    check_embedded_usage(None).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Node with project dependencies, PostgreSQL and separate Redis cache and state DBs"]
-async fn embedded_usage_split_redis() {
-    let state_url = test_redis_state_url().expect("test state Redis required");
-    check_embedded_usage(Some(&state_url)).await;
-}
-
-async fn check_embedded_usage(state: Option<&str>) {
-    let cache_url = test_redis_url().expect("test Redis required");
-    let pg = TestPg::open("usageowner").await.expect("test PG required");
-    let prefix = format!("{}:", pg.schema);
-    let cache = Arc::new(
-        GatewayCache::connect(GatewayCacheConfig {
-            key_prefix: prefix.clone(),
-            redis_url: Some(cache_url.clone()),
-            redis_state_url: state.map(str::to_owned),
-            ..Default::default()
-        })
-        .await,
-    );
-    assert!(cache.has_redis() && cache.has_state_redis());
-    assert_eq!(cache.has_separate_state_redis(), state.is_some());
-    let auth = GatewayAuthStore::new(
-        pg.db(),
-        cache,
-        AuthStoreConfig {
-            hash_secret: Some(pg.schema.clone()),
-            master_api_key: Some(String::new()),
-            ..Default::default()
-        },
-    );
-    let raw = format!("sk-vm-{}", pg.schema);
-    let client = pg.pool.get().await.unwrap();
-    client
-        .execute(
-            "INSERT INTO api_keys (id, name, key, key_hash, status, quota)
-             VALUES ('usage-owner', 'test', 'hmac:' || $1, $1, 'active', 3.0)",
-            &[&auth.hash_api_key(&raw)],
-        )
-        .await
-        .unwrap();
-    let now = chrono::Utc::now().timestamp_millis() as u64;
-    let delta = |cost_usd| BillingDelta {
-        api_key_id: CompactString::const_new("usage-owner"),
-        requests: 1,
-        cost_usd,
-        now_ms: now,
-        ..Default::default()
-    };
-    let initial = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
-    assert_eq!(initial.quota_used, 0.0);
-    auth.record_billing_delta(delta(1.25)).await.unwrap();
-
-    // Give Node the first chance to drain the real queue, including shutdown.
-    // If it ACKs this delta, Rust cannot retire the corresponding local overlay.
-    let status = tokio::time::timeout(
-        Duration::from_secs(20),
-        tokio::process::Command::new("node")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../test/fixtures/embedded-usage-writer.mjs"
-            ))
-            .env("TEST_PG_URL", &pg.url)
-            .env("TEST_REDIS_URL", &cache_url)
-            .env("TEST_REDIS_STATE_URL", state.unwrap_or_default())
-            .env("TEST_KEY_PREFIX", prefix)
-            .env("KIN_GATEWAY_EMBEDDED", "1")
-            .env("KIN_RUST_DATAPLANE_MODE", "all")
-            .env("KIN_RUST_DATAPLANE_PLATFORMS", "all")
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .expect("Node usage drain timed out")
-    .unwrap();
-    assert!(status.success(), "Node usage drain failed: {status}");
-    let first = auth.flush_pending_billing(10).await.unwrap();
-    auth.record_billing_delta(delta(1.25)).await.unwrap();
-    let second = auth.flush_pending_billing(10).await.unwrap();
-
-    // Verify the persisted total separately: an orphaned overlay makes 2.50 look like 3.75.
-    let totals = "SELECT requests, quota_used, status FROM api_keys WHERE id = 'usage-owner'";
-    let row = client.query_one(totals, &[]).await.unwrap();
-    let view = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
-    let pending = auth.pending_billing_count();
-
-    // Spending the last 0.50 must still trigger the real limit.
-    auth.record_billing_delta(delta(0.5)).await.unwrap();
-    let final_row = client.query_one(totals, &[]).await.unwrap();
-    let at_limit = auth.authenticate_api_key(&raw).await.unwrap().unwrap();
-    let final_pending = auth.pending_billing_count();
-    drop(client);
-    drop(auth);
-    pg.cleanup().await;
-
-    assert_eq!(row.get::<_, i64>(0), 2);
-    assert_eq!(row.get::<_, f64>(1), 2.5);
-    assert_eq!(row.get::<_, &str>(2), "active");
-    assert_eq!(view.quota_used, 2.5);
-    assert_eq!(check_api_key_quota(&view, now), QuotaCheckVerdict::Allowed);
-    assert_eq!(pending, 0);
-    assert_eq!((first.flushed, second.flushed), (1, 1));
-
-    assert_eq!(final_row.get::<_, i64>(0), 3);
-    assert_eq!(final_row.get::<_, f64>(1), 3.0);
-    assert_eq!(final_row.get::<_, &str>(2), "quota_exhausted");
-    assert_eq!(final_pending, 0);
-    assert_eq!(
-        check_api_key_quota(&at_limit, now),
-        QuotaCheckVerdict::UsdQuotaExhausted {
-            limit: 3.0,
-            used: 3.0
-        }
-    );
-}
-
-#[tokio::test]
 async fn billing_delta_sort_by_key_id_and_batch_flush_reclaim_semantics() {
     // 1. Verify deterministic ascending key_id ordering (prevents PG 40P01 deadlocks).
     let mut entries = vec![
@@ -1980,6 +1856,16 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
     assert!(!stats.redis_state_separate);
     store.logs.clear_inflight("req-live-1");
     assert_eq!(store.health_stats().log_inflight, 0);
+    // A bill without a hold is only counted in memory.
+    assert!(store.auth.stage_billing_overlay(&BillingDelta {
+        api_key_id: CompactString::const_new("k_hard"),
+        requests: 1,
+        ..Default::default()
+    }));
+    let stats = store.health_stats();
+    assert_eq!(stats.billing_pending, 1);
+    assert_eq!(stats.billing_uncharged_requests, 0);
+    assert_eq!(stats.billing_staged_bills, 1);
     let drain = store.logs.drain(Duration::from_secs(3)).await.unwrap();
     assert!(!drain.timed_out);
     store.close_background_watchers();
@@ -1988,7 +1874,7 @@ async fn circuit_breaker_fail_open_remote_invalidation_and_health_stats() {
 }
 
 /// Optional live PG18 + Redis 8 end-to-end hardening test.
-/// Activated when both `TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
+/// Activated when both `VM2API_TEST_PG_URL` and `TEST_REDIS_URL` are exported in the environment.
 #[tokio::test]
 async fn live_pg18_and_redis8_hardening_integration() {
     let (Some(pg_url), Some(redis_url)) = (test_pg_url(), test_redis_url()) else {
@@ -2640,7 +2526,7 @@ async fn live_pg18_and_redis8_hardening_integration() {
 }
 
 /// Live dual-Redis isolation (`REDIS_STATE_URL` vs `REDIS_URL`) + single-Redis fallback parity test.
-/// Activated when `TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
+/// Activated when `VM2API_TEST_PG_URL`, `TEST_REDIS_URL`, and `TEST_REDIS_STATE_URL` are exported.
 #[tokio::test]
 async fn live_dual_redis_isolation_and_single_redis_fallback_integration() {
     let (Some(pg), Some(cache_url), Some(state_url)) = (
@@ -3519,6 +3405,8 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
 
     let ep = view.get_api_endpoint("ep1").expect("ep1 loaded");
     assert_eq!(ep.prefix.as_deref(), Some("p1"));
+    // The column is optional until migration 066 has run.
+    assert_eq!(ep.max_concurrency, None);
     assert!(!ep.disable_cooling);
     assert_eq!(
         ep.api_key_entries.len(),
@@ -3545,6 +3433,22 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
         Some("claude-sonnet-4-6-primary")
     );
 
+    client
+        .batch_execute(include_str!(
+            "../../../../migrations/066_api_endpoint_max_concurrency.sql"
+        ))
+        .await
+        .unwrap();
+    view.refresh_api_endpoints_from_db().await.unwrap();
+    let max_concurrency = |v: &RuntimeViewStore| v.get_api_endpoint("ep1").unwrap().max_concurrency;
+    assert_eq!(max_concurrency(&view), Some(20));
+    client
+        .batch_execute("UPDATE api_endpoints SET max_concurrency = 7 WHERE id = 'ep1'")
+        .await
+        .unwrap();
+    view.refresh_api_endpoints_from_db().await.unwrap();
+    assert_eq!(max_concurrency(&view), Some(7));
+
     // Persisting cooldown on k_ready updates both DB and in-memory RuntimeViewStore immediately.
     let future_ms = 4_102_444_800_000u64; // 2100-01-01T00:00:00Z
     assert!(
@@ -3566,6 +3470,113 @@ async fn api_endpoint_multi_subkey_model_aliases_and_key_cooldown() {
         .unwrap()
         .get(0);
     assert!(db_cd.is_some(), "cooldown_until must be persisted to DB");
+    drop(client);
+    drop(view);
+    pg.cleanup().await;
+}
+
+/// A key's exit comes from its own `proxy_id` as the proxy page has it now, then its own
+/// `proxy_url`, then direct. Lookup errors keep the last good view and are retried.
+#[tokio::test]
+async fn api_endpoint_key_exit_follows_the_bound_proxy() {
+    use gateway_store::ProxyUnavailable::{Deleted, Disabled};
+    let Some(pg) = TestPg::open("ep_key_exit").await else {
+        return;
+    };
+    let dir = TempDir::new("ep-key-exit");
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE api_endpoint_keys ADD COLUMN proxy_id TEXT NOT NULL DEFAULT '';
+             CREATE TABLE proxies (
+                 id TEXT PRIMARY KEY, protocol TEXT, host TEXT, port INTEGER, username TEXT,
+                 password TEXT, raw TEXT, status TEXT, enabled INTEGER DEFAULT 1, last_error TEXT,
+                 deleted_at TEXT);
+             INSERT INTO proxies (id, protocol, host, port, status, enabled, last_error) VALUES
+                 ('px-probed-out', 'http', '10.0.0.5', 8005, 'dead', 0, 'proxy_connect_failed'),
+                 ('px-off-dead', 'http', '10.0.0.6', 8006, 'dead', 0, NULL);
+             INSERT INTO proxies (id, protocol, host, port, username, password, status, enabled, deleted_at) VALUES
+                 ('px-a', 'http', '10.0.0.1', 8001, 'u', 'p@ss', 'healthy', 1, NULL),
+                 ('px-dead', 'socks5', '10.0.0.2', 1080, NULL, NULL, 'dead', 1, NULL),
+                 ('px-off', 'http', '10.0.0.3', 8003, NULL, NULL, 'healthy', 0, NULL),
+                 ('px-soft', 'http', '10.0.0.4', 8004, NULL, NULL, 'healthy', 1, '2026-12-01T00:00:00Z'),
+                 ('px-local', 'local', 'local', 0, NULL, NULL, 'healthy', 1, NULL);
+             INSERT INTO api_endpoints (id, name, disabled, base_url, protocol)
+             VALUES ('ep1', 'ep', 0, 'https://api.example.com', 'anthropic');
+             INSERT INTO api_endpoint_keys (id, endpoint_id, api_key, proxy_url, proxy_id, created_at) VALUES
+                 ('gone', 'ep1', 'sk-00', 'http://9.9.9.9:1', 'px-gone', '00'),
+                 ('bound', 'ep1', 'sk-01', 'http://9.9.9.9:1', 'px-a', '01'),
+                 ('dead', 'ep1', 'sk-02', '', 'px-dead', '02'),
+                 ('off', 'ep1', 'sk-03', '', 'px-off', '03'),
+                 ('probed-out', 'ep1', 'sk-08', '', 'px-probed-out', '08'),
+                 ('off-dead', 'ep1', 'sk-09', '', 'px-off-dead', '09'),
+                 ('soft', 'ep1', 'sk-04', '', 'px-soft', '04'),
+                 ('local', 'ep1', 'sk-05', '', 'px-local', '05'),
+                 ('custom', 'ep1', 'sk-06', 'http://10.0.0.9:9', '', '06'),
+                 ('direct', 'ep1', 'sk-07', '', '', '07');",
+        )
+        .await
+        .unwrap();
+
+    let cache = Arc::new(GatewayCache::new(GatewayCacheConfig::default()));
+    let view = RuntimeViewStore::new(
+        RuntimeViewConfig {
+            project_root: dir.path.clone(),
+            routing_file: dir.path.join("routing.json"),
+            mtime_fallback_interval: Duration::from_secs(60),
+            enable_watcher: false,
+        },
+        Some(pg.db()),
+        Some(Arc::clone(&cache)),
+    )
+    .unwrap();
+    view.refresh_api_endpoints_from_db().await.unwrap();
+    let exit = |id: &str| {
+        let ep = view.get_api_endpoint("ep1").unwrap();
+        let key = ep.api_key_entries.iter().find(|k| k.id == id).unwrap();
+        (key.proxy_url.clone(), key.proxy_unavailable)
+    };
+    let via = |url: &str| (Some(url.to_owned()), None);
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    assert_eq!(exit("dead"), via("socks5h://10.0.0.2:1080"));
+    assert_eq!(exit("gone"), (None, Some(Deleted)));
+    assert_eq!(exit("soft"), (None, Some(Deleted)));
+    assert_eq!(exit("off"), (None, Some(Disabled)));
+    // Failed probes also clear `enabled`, but only an operator's disable takes the proxy away.
+    assert_eq!(exit("probed-out"), via("http://10.0.0.5:8005/"));
+    assert_eq!(exit("off-dead"), (None, Some(Disabled)));
+    assert_eq!(exit("local"), (None, None));
+    assert_eq!(exit("custom"), via("http://10.0.0.9:9"));
+    assert_eq!(exit("direct"), (None, None));
+    // The endpoint-level pair never comes from a key that cannot be used.
+    assert_eq!(view.get_api_endpoint("ep1").unwrap().api_key, "sk-01");
+
+    // A failed lookup is an error, not "no proxy", and the worker retries it by itself.
+    let moved = "http://u:p%40ss@10.0.0.1:8009/";
+    client
+        .batch_execute(
+            "UPDATE proxies SET port = 8009 WHERE id = 'px-a';
+             ALTER TABLE proxies RENAME TO proxies_away;",
+        )
+        .await
+        .unwrap();
+    assert!(view.refresh_api_endpoints_from_db().await.is_err());
+    assert_eq!(exit("bound"), via("http://u:p%40ss@10.0.0.1:8001/"));
+    cache
+        .invalidate_prefixes_async(&["sched:".to_owned()], None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .batch_execute("ALTER TABLE proxies_away RENAME TO proxies")
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if exit("bound") == via(moved) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(exit("bound"), via(moved));
     drop(client);
     drop(view);
     pg.cleanup().await;
@@ -3763,6 +3774,79 @@ async fn daily_session_creations_persist_drain_load_and_prune() {
         store.load_daily_session_creations(0).await.unwrap(),
         vec![row_recent]
     );
+    drop(store);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancelled_scheduler_drain_ends_in_pg_and_closes_its_connection() {
+    let Some(pg) = TestPg::open("drain_cut").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+    let batch = scheduler_proto::DrainResponse {
+        ok: true,
+        daily_session_creations: vec![scheduler_proto::DailySessionCreationDto {
+            platform: CompactString::const_new("anthropic"),
+            account_key: CompactString::const_new("acc-1"),
+            day_key: CompactString::const_new("2026-12-08"),
+            session_id: CompactString::const_new("sess-cut"),
+            vm_id: CompactString::const_new("vm1"),
+            created_at_ms: 50_000,
+        }],
+        ..Default::default()
+    };
+    let locker = pg.pool.get().await.unwrap();
+    locker
+        .batch_execute("BEGIN; LOCK TABLE vm_daily_session_creations IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let waiting = async || -> i64 {
+        locker
+            .query_one(
+                "SELECT count(*) FROM pg_locks
+                 WHERE relation=to_regclass('vm_daily_session_creations') AND NOT granted",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    };
+    let mut persist = Box::pin(store.persist_drain_outcome(&batch));
+    let reached = async {
+        while waiting().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut persist => panic!("the drain did not wait for the lock"),
+        () = reached => {}
+    }
+    drop(persist);
+    // PG learns of it a moment later.
+    for _ in 0..40 {
+        if waiting().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (mut busy, mut idle) = (0, Vec::new());
+    for _ in 0..pg.pool.status().available {
+        let client = pg.pool.get().await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), client.simple_query("SELECT 1"));
+        busy += usize::from(answer.await.is_err());
+        idle.push(client);
+    }
+    assert_eq!(
+        (waiting().await, busy),
+        (0, 0),
+        "statements left in PG; busy clients in the pool"
+    );
+    drop(idle);
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    // Nobody acknowledged the batch, so it comes again and is new to PG.
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 1);
+    drop(locker);
     drop(store);
     pg.cleanup().await;
 }
@@ -4252,6 +4336,20 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
         .expect("endpoint node");
     assert_eq!(ep_node.node_type, NodeType::ApiEndpoint);
     assert_eq!(ep_node.provider, Provider::Anthropic);
+    let caps = |n: &scheduler_proto::BackendNodeConfig| {
+        (n.capacity.max_concurrency, n.capacity.max_sessions)
+    };
+    assert_eq!(caps(ep_node), (20, 20), "unset channel keeps the default");
+    let capped = TestFleet {
+        vms: Vec::new(),
+        endpoints: vec![Arc::new(ApiEndpointRecord {
+            max_concurrency: Some(7),
+            ..(*fleet.endpoints[0]).clone()
+        })],
+        routing: fleet.routing.clone(),
+    };
+    let capped_snap = store.load_topology_snapshot(&capped).await.unwrap();
+    assert_eq!(caps(&capped_snap.unwrap().nodes[0]), (7, 7));
     assert_eq!(
         ep_node.supported_models,
         vec![CompactString::const_new("claude-sonnet-4-6")]
@@ -4452,6 +4550,34 @@ async fn load_topology_snapshot_from_pg_hydrates_pools_members_nodes_and_virtual
     assert_eq!(custom_idle.unbound_idle_first_window_seconds, 450);
     assert_eq!(dg_idle.unbound_idle_first_window_seconds, 0);
 
+    // 6. A pool of one vendor leaves a slow account by the vendor's settings, like the built-in
+    // pool of that vendor. A mixed pool keeps the defaults.
+    let mut routing = fleet.routing.clone();
+    vm2_core::routing::vendors::migrate(&mut routing).unwrap();
+    let session = &mut routing["vendors"]["anthropic"]["session"];
+    session["sticky_escape_enabled"] = false.into();
+    session["sticky_escape_ttft_ms"] = 1_000.into();
+    session["sticky_escape_error_rate"] = 0.1.into();
+    session["sticky_escape_cooldown_ms"] = 10_000.into();
+    let tuned = TestFleet {
+        vms: fleet.vms.clone(),
+        endpoints: Vec::new(),
+        routing,
+    };
+    let snap = store.load_topology_snapshot(&tuned).await.unwrap().unwrap();
+    let escape = |id: &str| {
+        let pool = snap.pools.iter().find(|p| p.id.as_str() == id).unwrap();
+        (
+            pool.sticky_escape_enabled,
+            pool.sticky_escape_ttft_ms,
+            pool.sticky_escape_error_rate,
+            pool.sticky_escape_cooldown_ms,
+        )
+    };
+    assert_eq!(escape("__virtual_claude__"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_custom"), (false, 1_000, 0.1, 10_000));
+    assert_eq!(escape("pool_pg_downgrade"), (true, 15_000, 0.5, 180_000));
+
     drop(store);
     pg.cleanup().await;
 }
@@ -4591,5 +4717,39 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
 
     drop(client);
     drop(view);
+    pg.cleanup().await;
+}
+
+#[tokio::test]
+async fn codex_images_used_today_are_restored_per_account_with_real_counts() {
+    let Some(pg) = TestPg::open("img_day").await else {
+        return;
+    };
+    pg.pool
+        .get()
+        .await
+        .unwrap()
+        .batch_execute(
+            r#"INSERT INTO usage_logs
+                 (id, created_at, protocol, via, status, vm_id, usage_account_id, image_usage, image_billing_snapshot)
+               VALUES
+                 ('n4', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', '{"generated_images":4,"input_tokens":1}', NULL),
+                 ('n1', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images-sse', 200, 'vm-2', 'openai:a', '{"input_tokens":1}', NULL),
+                 ('chat', '2026-02-02T01:00:00.000Z', 'openai.chat', 'codex-images', 200, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":2}'),
+                 ('cut', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 499, 'vm-1', 'openai:a', NULL, '{"requested_n":3,"delivered_images":1}'),
+                 ('bad', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 502, 'vm-1', 'openai:a', NULL, NULL),
+                 ('old', '2026-02-01T23:59:59.999Z', 'openai.images', 'codex-images', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('text', '2026-02-02T01:00:00.000Z', 'openai.responses', 'codex-kernel', 200, 'vm-1', 'openai:a', NULL, NULL),
+                 ('noacct', '2026-02-02T01:00:00.000Z', 'openai.images', 'codex-images', 200, 'vm-3', NULL, NULL, NULL)"#,
+        )
+        .await
+        .unwrap();
+    let used = SchedulerPersistenceStore::new(pg.db())
+        .load_topology_codex_daily_images_used("2026-02-02T00:00:00.000Z")
+        .await
+        .unwrap();
+    assert_eq!(used.get("openai:a"), Some(&8));
+    assert_eq!(used.get("codex_vm:vm-3"), Some(&1));
+    assert_eq!(used.len(), 2);
     pg.cleanup().await;
 }

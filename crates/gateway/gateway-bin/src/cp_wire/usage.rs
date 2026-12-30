@@ -53,7 +53,13 @@ pub fn push_official_quota_admission(
     // silently dropped by the scheduler anyway, and checking here keeps a rebind race
     // from pushing the fact onto a node the account no longer backs.
     let node_key = CompactString::from(format!("claude_vm:{vm_id}"));
-    if !engine.node_configured(&node_key) {
+    let snapshot = engine.config_snapshot();
+    let Some(node) = snapshot.get_node(&node_key) else {
+        return;
+    };
+    if let Some(key) = node.account_session_key.as_deref()
+        && non_empty("account_id").is_some_and(|id| id != key)
+    {
         return;
     }
     let now_ms = now_ms() as u64;
@@ -270,33 +276,8 @@ fn public_headers(h: &http::HeaderMap) -> Map<String, Value> {
     out
 }
 
-#[async_trait]
-impl UsagePorts for ProbePorts {
-    fn crs_mock(&self) -> bool {
-        self.crs_mock
-    }
-
-    fn crag_usage_kernel(&self, exec: &ProbeExec) -> bool {
-        let Some((sock, _)) = self.kernel_paths(exec) else {
-            return false;
-        };
-        if !sock.exists() {
-            return false;
-        }
-        let rt = exec.vm.get("runtime");
-        if rt
-            .and_then(|r| r.get("kernel_socket"))
-            .is_some_and(|v| truthy(Some(v)))
-        {
-            return true;
-        }
-        let plane = vm2_oauth::js::str_or_empty(exec.vm.get("dataplane")).to_lowercase();
-        let version =
-            vm2_oauth::js::str_or_empty(exec.vm.get("crag_kernel_version")).to_lowercase();
-        (plane.is_empty() || plane == "crag") && (version.is_empty() || version == "v2")
-    }
-
-    async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value {
+impl ProbePorts {
+    async fn kernel_oauth_get(&self, exec: &ProbeExec, path: &str, timeout_ms: u64) -> Value {
         let transport = |code: &str, message: String| {
             json!({
                 "ok": false,
@@ -322,7 +303,7 @@ impl UsagePorts for ProbePorts {
                 .request(
                     &sock,
                     http::Method::GET,
-                    "/internal/v1/oauth/usage",
+                    path,
                     &hv,
                     bytes::Bytes::new(),
                     Some(d),
@@ -360,6 +341,45 @@ impl UsagePorts for ProbePorts {
             }
         }
     }
+}
+
+#[async_trait]
+impl UsagePorts for ProbePorts {
+    fn crs_mock(&self) -> bool {
+        self.crs_mock
+    }
+
+    fn crag_usage_kernel(&self, exec: &ProbeExec) -> bool {
+        let Some((sock, _)) = self.kernel_paths(exec) else {
+            return false;
+        };
+        if !sock.exists() {
+            return false;
+        }
+        let rt = exec.vm.get("runtime");
+        if rt
+            .and_then(|r| r.get("kernel_socket"))
+            .is_some_and(|v| truthy(Some(v)))
+        {
+            return true;
+        }
+        let plane = vm2_oauth::js::str_or_empty(exec.vm.get("dataplane")).to_lowercase();
+        let version =
+            vm2_oauth::js::str_or_empty(exec.vm.get("crag_kernel_version")).to_lowercase();
+        (plane.is_empty() || plane == "crag") && (version.is_empty() || version == "v2")
+    }
+
+    async fn kernel_usage_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Value {
+        self.kernel_oauth_get(exec, "/internal/v1/oauth/usage", timeout_ms)
+            .await
+    }
+
+    async fn kernel_profile_get(&self, exec: &ProbeExec, timeout_ms: u64) -> Option<Value> {
+        Some(
+            self.kernel_oauth_get(exec, "/internal/v1/oauth/profile", timeout_ms)
+                .await,
+        )
+    }
 
     async fn slot_oauth(&self, exec: &ProbeExec, op: &str, timeout_ms: u64) -> Value {
         if self.crs_mock {
@@ -371,9 +391,11 @@ impl UsagePorts for ProbePorts {
                 Some(&format!("unsupported oauth operation: {op}")),
             );
         };
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, &exec.vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            &exec.vm,
+            &self.rt.slots.proxies,
+        ) else {
             return vm2_oauth::worker::failure("proxy_required", Some("slot has no exit"));
         };
         self.rt
@@ -460,7 +482,7 @@ impl ProbeHostImpl {
         exec.exec
             .run(id, move || async move {
                 let mut out = None;
-                let _ = lc.deps.store.patch(&id2, |r| {
+                let written = lc.deps.store.patch(&id2, |r| {
                     let mut v = vm2_slot::json_bridge::to_serde(
                         &vm2_slot::jscompat_local::json::JsValue::Object(r.clone()),
                     );
@@ -475,6 +497,10 @@ impl ProbeHostImpl {
                     out = Some(v);
                     vm2_slot::vm_file::Patch::Mutated
                 });
+                if written.is_err() {
+                    tracing::warn!(vm = %id2, "could not persist usage probe state");
+                    return None;
+                }
                 out
             })
             .await
@@ -688,14 +714,27 @@ impl ProbeHost for ProbeHostImpl {
         vm2_panel::handlers::slots::availability::cred_status_from_availability(availability)
     }
 
-    async fn mark_org_disabled(&self, id: &str, detail: Value) {
+    async fn mark_org_disabled(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        detail: Value,
+    ) -> bool {
         let reap = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             (self.rt.host.routing)().get("dead_slot_reap"),
         );
         let id2 = id.to_owned();
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let c2 = calls.clone();
+        let (original, result) = (original.clone(), result.clone());
+        let applies = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let a2 = applies.clone();
         self.patch_record(id, move |vm| {
+            if !vm2_oauth::probe_one::failure_applies(vm, &original, &result) {
+                a2.store(false, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
             let (changed, lc) = vm2_oauth::revocation::mark_unschedulable_record(
                 vm,
                 &id2,
@@ -713,19 +752,54 @@ impl ProbeHost for ProbeHostImpl {
         for c in drained {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
+        applies.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn mark_refresh_error(&self, id: &str, code: &str, message: &Value) {
+    async fn force_refresh(&self, vm: &Value) -> Value {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            vm,
+            &self.rt.slots.proxies,
+        ) else {
+            return vm2_oauth::worker::failure("proxy_required", Some("slot has no exit"));
+        };
+        self.rt
+            .slots
+            .refresh
+            .ensure(
+                &slot,
+                &vm2_oauth::refresh::EnsureOptions {
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .mapped
+    }
+
+    async fn mark_refresh_error(
+        &self,
+        id: &str,
+        original: &Value,
+        result: &Value,
+        error: Value,
+    ) -> bool {
         let reap = vm2_oauth::revocation::normalize_dead_slot_reap_config(
             (self.rt.host.routing)().get("dead_slot_reap"),
         );
-        let result = json!({ "error": { "code": code, "message": message } });
         let id2 = id.to_owned();
         let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let c2 = calls.clone();
+        let (original, result) = (original.clone(), result.clone());
+        let applies = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let a2 = applies.clone();
         self.patch_record(id, move |vm| {
+            if !vm2_oauth::probe_one::failure_applies(vm, &original, &result) {
+                a2.store(false, std::sync::atomic::Ordering::SeqCst);
+                return false;
+            }
             let mark =
-                vm2_oauth::revocation::mark_vm_refresh_error(vm, &id2, &result, &reap, now_ms());
+                vm2_oauth::revocation::mark_vm_refresh_error(vm, &id2, &error, &reap, now_ms());
             c2.lock().extend(mark.lifecycle);
             true
         })
@@ -733,21 +807,36 @@ impl ProbeHost for ProbeHostImpl {
         for c in calls.lock().drain(..) {
             vm2_oauth::lifecycle::LifecycleSink::call(&*self.rt.slots.tracker, c);
         }
+        applies.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn persist_subscription_profile(&self, id: &str, profile: &Value) -> Option<Value> {
+    async fn persist_subscription_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        verified_usage: bool,
+    ) -> Option<Value> {
         let p = profile.clone();
         let saved = Arc::new(parking_lot::Mutex::new(None));
         let s2 = saved.clone();
         self.patch_record(id, move |vm| {
-            let Some(next) = vm2_oauth::probe_host::subscription_profile_update(vm, &p) else {
+            let changed = vm["claude"]["subscription_type"] != p["subscription_type"]
+                || vm["claude"]["rate_limit_tier"] != p["rate_limit_tier"];
+            let parked = !vm["unschedulable"].is_null();
+            let Some(next) =
+                vm2_oauth::probe_host::subscription_profile_update(vm, &p, verified_usage)
+            else {
                 return false;
             };
-            *s2.lock() = Some(next);
+            *s2.lock() = Some((next, changed || (parked && vm["unschedulable"].is_null())));
             true
         })
-        .await;
-        saved.lock().take()
+        .await?;
+        let (next, resync) = saved.lock().take()?;
+        if resync {
+            (self.rt.on_resync)("oauth_subscription");
+        }
+        Some(next)
     }
 
     async fn persist_subscription(
@@ -955,6 +1044,12 @@ impl UsageMonitorHost for MonitorHost {
         if vm2_schedcfg::codex::is_codex_vm(vm) {
             return Some(codex_account_for_usage_probe(vm, now_ms() as f64));
         }
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        if vm2_sched_helpers::claude::scoped_identity(&key).is_some() {
+            return vm2_sched_helpers::claude::lookup(&key, vm["id"].as_str()?, |k| {
+                u.host.rt.accounts.get(k).map(Value::Object)
+            });
+        }
         for k in [
             vm.get("claude").and_then(|c| c.get("account_uuid")),
             vm.get("account_uuid"),
@@ -986,11 +1081,10 @@ impl UsageMonitorHost for MonitorHost {
             // mid-window, so it needs the same `stale_sec` coverage Claude slots get.
             return u.host.rt.codex_sticky_active(id);
         }
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
         let acct = account
-            .and_then(|a| a.get("account_id"))
-            .or_else(|| vm.get("claude").and_then(|c| c.get("account_uuid")))
-            .and_then(Value::as_str)
-            .unwrap_or(id);
+            .and_then(|a| a["account_id"].as_str())
+            .unwrap_or(&key);
         u.host.rt.usage_active(id, acct)
     }
 
@@ -1411,9 +1505,11 @@ impl vm2_oauth::reset_redeem::ResetTransport for ResetPorts {
         let vm =
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(vm));
         let op = vm2_oauth::worker::WorkerOp::parse(op).ok_or(())?;
-        let Some(slot) =
-            crate::cp_wire::refresh_record::oauth_slot_ref(&self.rt.slots.project_root, &vm)
-        else {
+        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(
+            &self.rt.slots.project_root,
+            &vm,
+            &self.rt.slots.proxies,
+        ) else {
             return Ok(vm2_oauth::worker::failure("proxy_required", None));
         };
         let call = vm2_oauth::worker::WorkerCall {

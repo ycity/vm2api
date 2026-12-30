@@ -40,6 +40,13 @@ fn clamp_int(raw: Js<'_>, min: f64, max: f64, fallback: f64) -> f64 {
 
 /// Loaded-document normalization. `Err` carries the inner message Node would throw.
 pub fn normalize_routing(doc: &mut Value) -> Result<(), String> {
+    if let Some(legacy) = doc.pointer_mut("/codex/ws_limits/warm_target") {
+        *legacy = json!(0);
+    }
+    if let Some(table) = doc.get_mut("capacity_defaults") {
+        super::capacity::upgrade(table);
+        super::capacity::validate(table)?;
+    }
     let root = match doc {
         Value::Object(m) => m,
         Value::Null => return Err("Cannot read properties of null (reading 'failover')".to_owned()),
@@ -212,8 +219,21 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
 
     let raw_pool = prop(src, "pool").filter(|v| plain_object(Some(v)).is_some());
     let p = |k: &str| prop(raw_pool, k);
-    let max_conc = clamp_int(p("max_concurrency_per_account"), 1.0, 64.0, 10.0);
-    let max_sessions = clamp_int(p("max_sessions_per_account"), 1.0, 256.0, 10.0);
+    let base = &super::capacity::STANDARD["gemini_starter"];
+    let max_conc = clamp_int(
+        p("max_concurrency_per_account"),
+        1.0,
+        64.0,
+        base["max_concurrency"]
+            .as_f64()
+            .expect("standard concurrency"),
+    );
+    let max_sessions = clamp_int(
+        p("max_sessions_per_account"),
+        1.0,
+        256.0,
+        base["max_sessions"].as_f64().expect("standard sessions"),
+    );
     let min_warm = js_min(max_conc, clamp_int(p("min_warm_slots"), 0.0, 16.0, 1.0));
     let zero_or = |k: &str, min: f64, max: f64, def: f64| {
         if as_num(p(k)) == Some(0.0) {
@@ -223,7 +243,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         }
     };
     let idle_ttl = zero_or("session_idle_ttl_secs", 10.0, 86_400.0, 1800.0);
-    let eligibility = zero_or("eligibility_probe_interval_secs", 30.0, 3_600.0, 180.0);
     let account_check = zero_or("account_check_interval_secs", 60.0, 3_600.0, 300.0);
     let usage_probe = zero_or("usage_probe_interval_secs", 15.0, 3_600.0, 60.0);
     let raw_idle = to_number(p("idle_timeout_ms"));
@@ -303,10 +322,6 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
             30_000.0,
         )),
     );
-    pool.insert(
-        "eligibility_probe_interval_secs".into(),
-        number(eligibility),
-    );
     pool.insert("account_check_interval_secs".into(), number(account_check));
     pool.insert("usage_probe_interval_secs".into(), number(usage_probe));
     pool.insert(
@@ -333,11 +348,8 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
         "ttl_seconds": number(clamp_int(prop(raw_sticky, "ttl_seconds"), 0.0, 604_800.0, 1800.0)),
     });
     let raw_failover = prop(src, "failover").filter(|v| plain_object(Some(v)).is_some());
-    let u502 = prop(raw_failover, "unschedulable_on_502");
     let failover = json!({
         "max_account_switches": number(clamp_int(prop(raw_failover, "max_account_switches"), 0.0, 20.0, 3.0)),
-        "quota_cooldown_ms": number(clamp_int(prop(raw_failover, "quota_cooldown_ms"), 5_000.0, 3_600_000.0, 60_000.0)),
-        "unschedulable_on_502": if u502.is_some() { not_false(u502) } else { false },
     });
     let raw_shm = prop(src, "shm").filter(|v| plain_object(Some(v)).is_some());
     let shm = json!({
@@ -357,6 +369,12 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     );
     if is_true(prop(src, "gate_derived_sessions")) {
         out.insert("gate_derived_sessions".into(), Value::Bool(true));
+    }
+    if let Some(search) = prop(src, "default_google_search")
+        .or_else(|| prop(src, "defaultGoogleSearch"))
+        .and_then(Value::as_bool)
+    {
+        out.insert("default_google_search".into(), Value::Bool(search));
     }
     out.insert("protocols".into(), Value::Object(protocols));
     out.insert("pool".into(), Value::Object(pool));
@@ -688,23 +706,31 @@ pub fn normalize_gemini_waf_sanitizer_config(raw: Js<'_>) -> Value {
         "rewrite_codemode": not_false(prop(src, "rewrite_codemode")),
         "text_data_url_mode": data_url,
         "sanitize_tools_description": not_false(prop(src, "sanitize_tools_description")),
-        "apply_to_google_direct": false,
         "custom_rules": normalize_custom_rules(prop(src, "custom_rules"), "waf-rule-"),
     })
 }
 
 // ---------------------------------------------------------------- anthropic
 
+pub const DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 1_000_000;
+pub const MAX_ANTHROPIC_MAX_CONTEXT_TOKENS: u64 = 100_000_000;
+
 /// protocol/anthropic-brand-sanitizer.mjs:337 `normalizeAnthropicBrandSanitizerConfig`.
 pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let enabled = is_true(prop(src, "enabled"));
+    let scrub_third_party_agent_headers = match prop(src, "scrub_third_party_agent_headers") {
+        Some(Value::Bool(b)) => *b,
+        _ => enabled,
+    };
     let mode = one_of(
         as_str(prop(src, "replacement_mode")),
         &["claude", "blank"],
         "claude",
     );
     json!({
-        "enabled": not_false(prop(src, "enabled")),
+        "enabled": enabled,
+        "scrub_third_party_agent_headers": scrub_third_party_agent_headers,
         "replacement_mode": mode,
         "clean_competitor_brands": not_false(prop(src, "clean_competitor_brands")),
         "clean_open_source_models": not_false(prop(src, "clean_open_source_models")),
@@ -713,12 +739,124 @@ pub fn normalize_anthropic_brand_sanitizer_config(raw: Js<'_>) -> Value {
     })
 }
 
+pub const MAX_ANTHROPIC_THINKING_SIGNATURES: usize = 2048;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS: usize = 32_768;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS: usize = 512;
+pub const MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS: usize = 128;
+
+pub fn is_valid_anthropic_thinking_signature(sig: &str) -> bool {
+    !sig.is_empty()
+        && sig.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_CHARS
+        && !sig.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !sig.chars().any(char::is_whitespace)
+}
+
+pub fn is_valid_anthropic_thinking_signature_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().count() <= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_ID_CHARS
+        && !id.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !id.chars().any(char::is_whitespace)
+}
+
+pub fn normalize_anthropic_thinking_signature_pool(raw: Js<'_>) -> Value {
+    let src = raw.filter(|v| plain_object(Some(v)).is_some());
+    let enabled = is_true(prop(src, "enabled"));
+    let is_compat_mode = prop(src, "mode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("compat"));
+    let zero_inject_only = is_true(prop(src, "zero_inject_only"));
+    let mut signatures: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "signatures") {
+        for item in items {
+            if signatures.len() >= MAX_ANTHROPIC_THINKING_SIGNATURES {
+                break;
+            }
+            let Some(raw_sig) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_sig.trim();
+            if !is_valid_anthropic_thinking_signature(trimmed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                signatures.push(trimmed.to_owned());
+            }
+        }
+    }
+    let mut account_ids: Vec<String> = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    if let Some(Value::Array(items)) = prop(src, "account_ids") {
+        for item in items {
+            if account_ids.len() >= MAX_ANTHROPIC_THINKING_SIGNATURE_ACCOUNT_IDS {
+                break;
+            }
+            let Some(raw_id) = item.as_str() else {
+                continue;
+            };
+            let trimmed = raw_id.trim();
+            if !is_valid_anthropic_thinking_signature_account_id(trimmed) {
+                continue;
+            }
+            if seen_accounts.insert(trimmed.to_owned()) {
+                account_ids.push(trimmed.to_owned());
+            }
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("enabled".to_owned(), Value::Bool(enabled));
+    if is_compat_mode {
+        obj.insert("mode".to_owned(), Value::String("compat".to_owned()));
+    }
+    if zero_inject_only {
+        obj.insert("zero_inject_only".to_owned(), Value::Bool(true));
+    }
+    obj.insert(
+        "signatures".to_owned(),
+        Value::Array(signatures.into_iter().map(Value::String).collect()),
+    );
+    obj.insert(
+        "account_ids".to_owned(),
+        Value::Array(account_ids.into_iter().map(Value::String).collect()),
+    );
+    Value::Object(obj)
+}
+
 /// protocol/anthropic-brand-sanitizer.mjs:428 `normalizeAnthropicRouting`.
 pub fn normalize_anthropic_routing(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
     let mut out = spread(src);
-    let bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
+    let mut bs = normalize_anthropic_brand_sanitizer_config(prop(src, "brand_sanitizer"));
+    let third_party_system_prompt_scrub = match prop(src, "third_party_system_prompt_scrub") {
+        Some(Value::Bool(b)) => {
+            if let Some(obj) = bs.as_object_mut() {
+                obj.insert("scrub_third_party_agent_headers".into(), Value::Bool(*b));
+            }
+            *b
+        }
+        _ => bs
+            .get("scrub_third_party_agent_headers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    let max_context_tokens = match as_num(prop(src, "max_context_tokens")) {
+        Some(v)
+            if is_safe_integer(v)
+                && (0.0..=MAX_ANTHROPIC_MAX_CONTEXT_TOKENS as f64).contains(&v) =>
+        {
+            v as u64
+        }
+        _ => DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS,
+    };
     set(&mut out, "brand_sanitizer", bs);
+    set(
+        &mut out,
+        "third_party_system_prompt_scrub",
+        Value::Bool(third_party_system_prompt_scrub),
+    );
+    set(&mut out, "max_context_tokens", json!(max_context_tokens));
+    let tsp = normalize_anthropic_thinking_signature_pool(prop(src, "thinking_signature_pool"));
+    set(&mut out, "thinking_signature_pool", tsp);
     Value::Object(out)
 }
 
@@ -766,7 +904,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
     set(&mut next, "max_subagents_per_session", msub);
     let saf = not_false(next.get("session_affinity_first"));
     set(&mut next, "session_affinity_first", Value::Bool(saf));
-    let frm = is_true(next.get("fable_requires_max"));
+    let frm = not_false(next.get("fable_requires_max"));
     set(&mut next, "fable_requires_max", Value::Bool(frm));
     let kp = is_true(next.get("keep_pin_on_model_gate"));
     set(&mut next, "keep_pin_on_model_gate", Value::Bool(kp));
@@ -857,19 +995,13 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     }
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
+/// `routing.vm.default_computer_os` when absent or legacy/invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
-/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
-pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
-/// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
-
-/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+/// 3-OS emulation is retired: only `"linux"` is valid (`None` otherwise).
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
     match js_lower(js_trim(raw?)).as_str() {
-        "macos" | "darwin" => Some("macos"),
         "linux" => Some("linux"),
-        "windows" | "win32" => Some("windows"),
-        "auto" => Some("auto"),
         _ => None,
     }
 }
@@ -1015,19 +1147,25 @@ fn normalize_limit_int(v: Js<'_>) -> f64 {
 /// pool/daily-session-gate.mjs:98 `normalizeDailySessionGate`.
 pub fn normalize_daily_session_gate(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
-    let limits_src = prop(src, "tier_limits").filter(|v| plain_object(Some(v)).is_some());
-    let mut limits = Obj::new();
-    for tier in DAILY_SESSION_TIERS {
-        limits.insert(
-            tier.to_owned(),
-            number(normalize_limit_int(prop(limits_src, tier))),
-        );
-    }
+    let tier_map = |key: &str| {
+        let limits_src = prop(src, key).filter(|v| plain_object(Some(v)).is_some());
+        let mut limits = Obj::new();
+        for tier in DAILY_SESSION_TIERS {
+            limits.insert(
+                tier.to_owned(),
+                number(normalize_limit_int(prop(limits_src, tier))),
+            );
+        }
+        limits
+    };
+    let limits = tier_map("tier_limits");
+    let hourly = tier_map("hourly_tier_limits");
     let tz = valid_timezone(prop(src, "reset_timezone"));
     json!({
         "enabled": is_true(prop(src, "enabled")),
         "reset_timezone": if tz.is_empty() { "UTC".to_owned() } else { tz },
         "tier_limits": limits,
+        "hourly_tier_limits": hourly,
     })
 }
 
@@ -1231,17 +1369,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+    fn vm_config_default_computer_os_coerces_legacy_values_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
-        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
-        assert_eq!(pick(json!({})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
+        assert_eq!(pick(json!({})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "macos"})), "linux");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
-        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
-        assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
-        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "auto"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "linux");
     }
 
     #[test]
@@ -1311,6 +1450,82 @@ mod tests {
         assert_eq!(
             zero.get("unbound_idle_first_window_seconds"),
             Some(&json!(0))
+        );
+    }
+
+    #[test]
+    fn anthropic_routing_defaults_brand_scrub_off_and_normalizes_context_limit() {
+        let def = normalize_anthropic_routing(None);
+        assert_eq!(def["brand_sanitizer"]["enabled"], json!(false));
+        assert_eq!(
+            def["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(def["third_party_system_prompt_scrub"], json!(false));
+        assert_eq!(
+            def["max_context_tokens"],
+            json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
+        );
+
+        let opt_in = normalize_anthropic_routing(Some(&json!({
+            "third_party_system_prompt_scrub": true,
+            "max_context_tokens": 0
+        })));
+        assert_eq!(opt_in["brand_sanitizer"]["enabled"], json!(false));
+        assert_eq!(
+            opt_in["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(opt_in["third_party_system_prompt_scrub"], json!(true));
+        assert_eq!(opt_in["max_context_tokens"], json!(0));
+
+        let top_override_off = normalize_anthropic_routing(Some(&json!({
+            "third_party_system_prompt_scrub": false,
+            "brand_sanitizer": {
+                "enabled": true,
+                "scrub_third_party_agent_headers": true
+            }
+        })));
+        assert_eq!(
+            top_override_off["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(
+            top_override_off["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+
+        let legacy_brand_on = normalize_anthropic_routing(Some(&json!({
+            "brand_sanitizer": { "enabled": true }
+        })));
+        assert_eq!(legacy_brand_on["brand_sanitizer"]["enabled"], json!(true));
+        assert_eq!(
+            legacy_brand_on["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(true)
+        );
+        assert_eq!(
+            legacy_brand_on["third_party_system_prompt_scrub"],
+            json!(true)
+        );
+
+        let explicit_disable = normalize_anthropic_routing(Some(&json!({
+            "brand_sanitizer": {
+                "enabled": true,
+                "scrub_third_party_agent_headers": false
+            },
+            "max_context_tokens": -5
+        })));
+        assert_eq!(
+            explicit_disable["brand_sanitizer"]["scrub_third_party_agent_headers"],
+            json!(false)
+        );
+        assert_eq!(
+            explicit_disable["third_party_system_prompt_scrub"],
+            json!(false)
+        );
+        assert_eq!(
+            explicit_disable["max_context_tokens"],
+            json!(DEFAULT_ANTHROPIC_MAX_CONTEXT_TOKENS)
         );
     }
 }

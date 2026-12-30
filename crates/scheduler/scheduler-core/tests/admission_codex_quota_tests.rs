@@ -101,6 +101,7 @@ fn make_req(model: &str, family: ModelFamily) -> AcquireRequest {
         protocol: CompactString::const_new(""),
         machine_id: None,
         session_id: CompactString::const_new("s1"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -210,6 +211,7 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: 0.8,
             limit_7d: 1.0,
             account_max_concurrency: 0,
@@ -250,6 +252,19 @@ fn codex_soft_quota_uses_snapshot_fraction_not_hardcoded_95() {
         excluded2[0].reason,
         scheduler_proto::ExcludeReason::QuotaExhausted
     );
+    assert_eq!(excluded2[0].detail, "quota_5h=81.0%>=80.0%(block=true)");
+
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_7d_pct: Some(100.0),
+            ..Default::default()
+        },
+    );
+    let (_, weekly) = filter_members(&snap, pool, &req, &nodes, 3_000);
+    assert_eq!(weekly[0].detail, "quota_7d=100.0%>=100.0%(block=true)");
 }
 
 #[test]
@@ -294,6 +309,7 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
     let policy = CodexQuotaPolicy {
         new_session_ratio: 0.0,
         daily_session_limit: 0,
+        daily_image_limit: 0,
         limit_5h: f64::NAN,
         limit_7d: 1.0,
         account_max_concurrency: 0,
@@ -343,6 +359,7 @@ fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: 1.0,
             limit_7d: 1.0,
             account_max_concurrency: 0,
@@ -555,6 +572,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
             codex_quota: CodexQuotaPolicy {
                 new_session_ratio: 0.0,
                 daily_session_limit: 0,
+                daily_image_limit: 0,
                 limit_5h: 0.80,
                 limit_7d: 0.95,
                 account_max_concurrency: 0,
@@ -620,6 +638,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
                 node_key: CompactString::const_new("codex_vm:oai_t9"),
                 quota_util_5h_pct: Some(85.0),
                 quota_reset_5h_at_ms: Some(Some(t0_ms + 60_000)),
+                quota_reset_7d_at_ms: Some(Some(t0_ms + 3_600_000)),
                 ..Default::default()
             },
         ],
@@ -656,7 +675,7 @@ async fn three_main_pools_two_state_live_summary_and_codex_manual_clock_recovery
         vec![UnavailableReason::LicenseInvalid]
     );
 
-    // OpenAI Codex: Tier-9 quota-gated stays Available+restricted(QuotaGateReached) sunk below Tier-8!
+    // The 5h gate still sinks the higher weekly tier below its unrestricted peer.
     let oai = live.main_pools.get(&MainPoolKind::Openai).unwrap();
     assert_eq!(oai.strategy, IntraTierStrategy::Fill);
     assert_eq!(oai.available_count, 2);
@@ -749,12 +768,14 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         CompactString::const_new("claude-opus-5"),
     ];
     max_node.quota_override = Some(NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.90),
         limit_7d: Some(0.95),
         block_on_5h: None,
         block_on_7d: None,
         weekly_split: Some(true),
         daily_session_limit: Some(50),
+        daily_image_limit: None,
     });
 
     let mut tier_limits = BTreeMap::new();
@@ -781,6 +802,7 @@ async fn anthropic_native_gates_quota_override_fable_weekly_split_large_cold_all
         enabled: true,
         reset_timezone: CompactString::const_new("UTC"),
         tier_limits,
+        ..Default::default()
     };
 
     eng.bootstrap(BootstrapRequest {
@@ -1442,6 +1464,7 @@ async fn anthropic_draining_band_soft_sinks_new_sessions_blocks_new_past_limit_a
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
@@ -1709,6 +1732,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
             codex_quota: CodexQuotaPolicy {
                 new_session_ratio: 0.0,
                 daily_session_limit: 0,
+                daily_image_limit: 0,
                 limit_5h: 1.0,
                 limit_7d: 1.0,
                 account_max_concurrency: 0,
@@ -1777,6 +1801,7 @@ async fn web_quota_config_and_slot_override_replace_hardcoded_85_and_90_threshol
                 node_key: CompactString::const_new("codex_vm:c_t9"),
                 quota_util_5h_pct: Some(0.0),
                 quota_util_7d_pct: Some(91.0),
+                quota_reset_7d_at_ms: Some(Some(t0_ms + 3_600_000)),
                 ..Default::default()
             },
             NodeTelemetryUpdate {
@@ -2089,6 +2114,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 3,
             max_sessions: 10,
             max_primary_sessions: None,
@@ -2168,6 +2194,7 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("header")),
         parent_session_id: None,
@@ -2262,18 +2289,21 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     let policy = CodexQuotaPolicy {
         new_session_ratio: 0.0,
         daily_session_limit: 0,
+        daily_image_limit: 0,
         limit_5h: 0.90,
         limit_7d: 0.95,
         account_max_concurrency: 0,
     };
     let mut node = codex_node("c_ov", None, None);
     node.quota_override = Some(scheduler_proto::NodeQuotaOverride {
+        fable_plan_eligible: None,
         limit_5h: Some(0.60),
         limit_7d: Some(0.95),
         block_on_5h: Some(true),
         block_on_7d: Some(true),
         weekly_split: None,
         daily_session_limit: None,
+        daily_image_limit: None,
     });
     let pool = pool_with(node.clone());
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
@@ -2306,6 +2336,7 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
         protocol: CompactString::const_new("openai"),
         machine_id: None,
         session_id: CompactString::const_new("s_ov"),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -2337,12 +2368,14 @@ fn codex_vm_honors_per_node_quota_override_limits_and_block_flags() {
     rt.apply_telemetry_synced(&NodeTelemetryUpdate {
         node_key: NodeKey::from("codex_vm:c_ov"),
         quota_override: Some(Some(scheduler_proto::NodeQuotaOverride {
+            fable_plan_eligible: None,
             limit_5h: Some(0.60),
             limit_7d: Some(0.95),
             block_on_5h: Some(false),
             block_on_7d: Some(true),
             weekly_split: None,
             daily_session_limit: None,
+            daily_image_limit: None,
         })),
         ..Default::default()
     });
@@ -2378,6 +2411,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,
@@ -2444,6 +2478,7 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("metadata")),
         parent_session_id: None,
@@ -2532,6 +2567,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         sub_weight: 10,
         supported_models: vec![],
         capacity: NodeCapacityConfig {
+            sticky_overflow: 0,
             max_concurrency: 4,
             max_sessions: 4,
             max_primary_sessions: None,
@@ -2609,6 +2645,7 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         protocol: CompactString::const_new("anthropic"),
         machine_id: None,
         session_id: CompactString::from(sid),
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("metadata")),
         parent_session_id: None,
@@ -2678,6 +2715,7 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
         codex_quota: CodexQuotaPolicy {
             new_session_ratio: 0.9,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: 1.0,
             limit_7d: 1.0,
             account_max_concurrency: 0,
@@ -2740,6 +2778,7 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
             &req,
             &nodes,
             None,
+            None,
             1000,
             pin,
             pin,
@@ -2768,6 +2807,97 @@ fn codex_new_session_gate_respects_own_pin_and_hard_stop() {
         let (ok, no) = filter_members_for(&snap, &snap.raw.pools[0], &req, &nodes, now, None, None);
         assert_eq!(ok.len(), want, "now={now} {no:?}");
     }
+}
+
+#[tokio::test]
+async fn codex_spent_week_blocks_pinned_tests_and_images_until_reset() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        BootstrapRequest, ConfigSyncRequest, RestrictReason, Role, ScheduleError,
+        TelemetryBatchRequest, TelemetrySource,
+    };
+
+    let now = 1_780_400_000_000;
+    let clock = Arc::new(ManualClock::new(now));
+    let engine = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    let mut node = codex_node("weekly", None, None);
+    node.account_session_key = Some("openai:weekly".into());
+    let key = node.node_key.clone();
+    let config = |version| ConfigSnapshot {
+        config_version: version,
+        pools: vec![pool_with(node.clone())],
+        nodes: vec![node.clone()],
+        codex_grant_versions: [(key.clone(), version)].into(),
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: config(1),
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: key.clone(),
+            quota_util_7d_pct: Some(100.0),
+            quota_reset_7d_at_ms: Some(Some(now + 60_000)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let live = &engine.live_snapshot().nodes[0];
+    assert!(
+        live.restrict_reasons
+            .contains(&RestrictReason::Quota7dExhausted)
+    );
+    assert_eq!(live.restriction_until_ms, Some(now + 60_000));
+
+    let mut req = make_req("gpt-5.4", ModelFamily::Openai);
+    req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+    req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+    req.no_queue = true;
+    engine.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: config(2),
+    });
+    engine.update_telemetry_from_at(
+        TelemetrySource::DataPlane,
+        TelemetryBatchRequest {
+            source: TelemetrySource::DataPlane,
+            nodes: vec![NodeTelemetryUpdate {
+                node_key: key.clone(),
+                quota_official_probe: Some(true),
+                quota_sampled_at_ms: Some(now),
+                quota_util_5h_pct: Some(5.0),
+                quota_reset_7d_at_ms: Some(Some(now + 90_000)),
+                ..Default::default()
+            }],
+        },
+        now,
+        &engine.config_snapshot().codex_grant(&key).unwrap(),
+    );
+    assert_eq!(
+        engine.live_snapshot().nodes[0].restriction_until_ms,
+        Some(now + 60_000)
+    );
+    assert!(matches!(
+        engine.acquire(req.clone()).await,
+        Err(ScheduleError::PoolExhausted { .. })
+    ));
+    req.protocol = "openai.images".into();
+    assert!(matches!(
+        engine.acquire(req.clone()).await,
+        Err(ScheduleError::PoolExhausted { .. })
+    ));
+    req.protocol = "openai.responses".into();
+    req.is_admin_diagnostic = true;
+    req.pin_node_key = Some(key);
+    assert!(matches!(
+        engine.acquire(req.clone()).await,
+        Err(ScheduleError::NodeBusy { .. })
+    ));
+
+    clock.advance_ms(60_000);
+    assert!(!engine.live_snapshot().nodes[0].restricted);
+    engine.acquire(req).await.unwrap();
 }
 
 #[tokio::test]
@@ -2876,7 +3006,30 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
         .await
         .unwrap();
     finish(&same, resume.lease_id, true);
+    // #4716: a Codex child thread is charged to its root, so a full account still
+    // admits it while the root continues there, and it never adds a daily row.
+    let mut child = request("alpha", "shared-child", "subagent");
+    child.parent_session_id = Some("shared".into());
+    let child = same.acquire(child).await.unwrap();
+    finish(&same, child.lease_id, true);
     assert!(drain(&same).is_empty());
+    // A child whose declared root the server cannot verify is an ordinary new session.
+    let orphan = || {
+        let mut req = request("alpha", "orphan-child", "subagent");
+        req.parent_session_id = Some("unknown-root".into());
+        req
+    };
+    assert!(same.acquire(orphan()).await.is_err());
+    let spare = boot("two", "openai:c", day + 1000, vec![], 1);
+    let counted = spare.acquire(orphan()).await.unwrap();
+    finish(&spare, counted.lease_id, true);
+    let orphan_rows = drain(&spare);
+    assert_eq!(orphan_rows.len(), 1);
+    // After a cold restore that child continues on its own entry on the full account.
+    let restored = boot("two", "openai:c", day + 2000, orphan_rows, 1);
+    let resumed = restored.acquire(orphan()).await.unwrap();
+    finish(&restored, resumed.lease_id, true);
+    assert!(drain(&restored).is_empty());
     let other = boot("two", "openai:b", day + 1000, rows.clone(), 1);
     assert!(
         other
@@ -2928,6 +3081,203 @@ async fn codex_daily_gate_scopes_counts_and_restores_committed_sessions() {
         .unwrap();
     finish(&off, new.lease_id, true);
     assert!(drain(&off).is_empty());
+}
+
+#[tokio::test]
+async fn only_codex_subagents_share_an_online_parents_daily_entry() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{
+        AnthropicQuotaPolicy, BootstrapRequest, CommitRequest, DrainRequest, ExcludeReason,
+        NodeQuotaOverride, ReleaseOutcome, ReleaseRequest, Role, ScheduleError,
+    };
+
+    let mut results = Vec::new();
+    for (family, source) in [
+        (ModelFamily::Claude, "subagent"),
+        (ModelFamily::Openai, "explicit"),
+        (ModelFamily::Openai, "subagent"),
+    ] {
+        let (mut node, model) = if family == ModelFamily::Claude {
+            let mut node = claude_node("one");
+            node.plan_tier = Some("max".into());
+            node.quota_override = Some(NodeQuotaOverride {
+                daily_session_limit: Some(2),
+                ..Default::default()
+            });
+            (node, "claude-sonnet-4-6")
+        } else {
+            let mut node = codex_node("one", None, None);
+            node.account_session_key = Some("openai:a".into());
+            (node, "gpt-5.1-codex")
+        };
+        node.capacity.max_concurrency = 8;
+        node.capacity.max_sessions = 8;
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.quota.daily_session_gate.enabled = true;
+        policy.quota.daily_session_gate.reset_timezone = "UTC".into();
+        let engine = SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::new(ManualClock::new(1_765_065_600_000)),
+        );
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![node.clone()],
+                pools: vec![pool_with(node)],
+                anthropic_quota: Some(policy),
+                codex_quota: CodexQuotaPolicy {
+                    daily_session_limit: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let request = |sid: &str, source: &str| {
+            let mut req = make_req(model, family);
+            req.request_id = format!("r-{sid}").into();
+            req.session_id = sid.into();
+            req.session_id_source = Some(source.into());
+            req.api_key_scope.api_key_id = "alpha".into();
+            req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+            req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+            req.no_queue = true;
+            req
+        };
+        // Keep P online while Q enters with one daily slot still free.
+        let root = engine.acquire(request("P", "explicit")).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: root.lease_id,
+        });
+        let mut child = request("Q", source);
+        child.parent_session_id = Some("P".into());
+        let child = engine.acquire(child).await.unwrap();
+        engine.commit(CommitRequest {
+            lease_id: child.lease_id.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: child.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        let rows = engine
+            .drain_persistence(DrainRequest {
+                max_items: 100,
+                ack_batch_id: None,
+                ack_only: false,
+            })
+            .unwrap()
+            .daily_session_creations;
+        let third_allowed = match engine.acquire(request("R", "explicit")).await {
+            Ok(_) => true,
+            Err(ScheduleError::PoolExhausted { explain, .. }) => {
+                assert!(explain.excluded.iter().any(|e| {
+                    e.reason == ExcludeReason::NewSessionBlocked
+                        && e.detail == "daily_session_limit"
+                }));
+                false
+            }
+            Err(err) => panic!("unexpected rejection for {family:?}/{source}: {err:?}"),
+        };
+        results.push((family, source, rows.len(), third_allowed));
+    }
+    assert_eq!(
+        results,
+        [
+            (ModelFamily::Claude, "subagent", 2, false),
+            (ModelFamily::Openai, "explicit", 2, false),
+            (ModelFamily::Openai, "subagent", 1, true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn codex_child_of_an_online_root_without_daily_entry_is_admitted_on_a_full_account() {
+    use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
+    use scheduler_proto::{BootstrapRequest, CommitRequest, ConfigSyncRequest, DrainRequest, Role};
+    let snapshot = |version: u64, limit: u32| {
+        let mut node = codex_node("one", None, None);
+        node.account_session_key = Some("openai:a".into());
+        node.capacity.max_concurrency = 8;
+        node.capacity.max_sessions = 8;
+        ConfigSnapshot {
+            config_version: version,
+            nodes: vec![node.clone()],
+            pools: vec![pool_with(node)],
+            codex_quota: CodexQuotaPolicy {
+                daily_session_limit: limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let engine = SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        Arc::new(ManualClock::new(1_765_065_600_000)),
+    );
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: "ep1".into(),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snapshot(1, 0),
+        ..Default::default()
+    });
+    let request = |sid: &str, parent: Option<&str>| {
+        let mut req = make_req("gpt-5.1-codex", ModelFamily::Openai);
+        req.request_id = format!("r-{sid}").into();
+        req.session_id = sid.into();
+        req.session_id_source = Some(
+            if parent.is_some() {
+                "subagent"
+            } else {
+                "explicit"
+            }
+            .into(),
+        );
+        req.parent_session_id = parent.map(Into::into);
+        req.api_key_scope.api_key_id = "alpha".into();
+        req.api_key_scope.allowed_pool_ids = vec![req.origin_pool_id.clone()];
+        req.api_key_scope.default_pool_id = Some(req.origin_pool_id.clone());
+        req.no_queue = true;
+        req
+    };
+    // The root started while the limit was off, so it has no daily entry; it stays online.
+    let root = engine.acquire(request("root", None)).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: root.lease_id,
+    });
+    assert!(
+        engine
+            .sync_config(ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: snapshot(2, 1),
+            })
+            .applied
+    );
+    let other = engine.acquire(request("other", None)).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: other.lease_id,
+    });
+    assert!(engine.acquire(request("fresh", None)).await.is_err());
+    let child = engine
+        .acquire(request("root-child", Some("root")))
+        .await
+        .unwrap();
+    engine.commit(CommitRequest {
+        lease_id: child.lease_id,
+    });
+    let rows = engine
+        .drain_persistence(DrainRequest {
+            max_items: 100,
+            ack_batch_id: None,
+            ack_only: false,
+        })
+        .unwrap()
+        .daily_session_creations;
+    assert_eq!(rows.len(), 1);
 }
 
 #[test]

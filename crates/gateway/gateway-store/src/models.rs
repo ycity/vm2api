@@ -1,3 +1,4 @@
+use crate::endpoint_proxy::ProxyUnavailable;
 use compact_str::CompactString;
 use scheduler_proto::{NodeKey, PoolBindingMode, PoolId};
 use serde::{Deserialize, Serialize};
@@ -17,12 +18,28 @@ pub const UNOWNED_DENY_SENTINEL: &str = "__unowned_deny__";
 /// preventing `allowed_node_keys = []` from widening to "allow all nodes in pool".
 pub const NO_ELIGIBLE_NODE_SENTINEL: &str = "__no_eligible_node__";
 
+/// JS trim misses NEXT LINE and Rust trim misses BOM. Historical key owners can contain both.
+pub fn canonical_key_owner(owner: &str) -> &str {
+    owner.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+pub fn is_reserved_key_owner(owner: &str) -> bool {
+    matches!(
+        canonical_key_owner(owner),
+        "" | PLATFORM_OWNER_SENTINEL | UNOWNED_DENY_SENTINEL | NO_ELIGIBLE_NODE_SENTINEL
+    )
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowQuotaState {
     pub limit: Option<f64>,
     pub used: f64,
     pub window_start: Option<String>,
 }
+
+/// Image-only binding mode that routes over every image-capable pool of the live snapshot,
+/// built-in virtual pools included, instead of a fixed set of bound pools.
+pub const IMAGE_ALL_RESOURCES: &str = "all_resources";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,10 +164,17 @@ impl ApiKeyAuthRecord {
         match self.key_mode {
             KeyMode::Standard => self.image_billing.is_none(),
             KeyMode::ImageOnly => {
-                self.policy_str("pool_binding_mode") == Some("strict_pool")
-                    && self
+                let bound = match self.policy_str("pool_binding_mode") {
+                    Some("strict_pool") => self
                         .policy_str("default_pool_id")
-                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id))
+                        .is_some_and(|id| self.allowed_pool_ids.iter().any(|p| p.as_str() == id)),
+                    Some(IMAGE_ALL_RESOURCES) => {
+                        self.policy_str("default_pool_id").is_none()
+                            && self.allowed_pool_ids.is_empty()
+                    }
+                    _ => false,
+                };
+                bound
                     && (1..=200).contains(&self.allowed_models.len())
                     && self.allowed_models.iter().all(|id| {
                         gateway_ir::resolve_image_model(id)
@@ -404,6 +428,13 @@ impl ApiKeyAuthRecord {
             return false;
         };
         crate::auth::parse_iso_to_ms(raw).is_some_and(|exp_ms| exp_ms <= now_ms)
+    }
+
+    /// Shared by unified inference and the action routes that bill separately.
+    pub fn needs_request_hold(&self) -> bool {
+        self.key_mode == KeyMode::Standard
+            && !crate::is_synthetic_auth_key_id(&self.id)
+            && self.effective_quota_requests() > 0
     }
 
     pub fn effective_quota_requests(&self) -> i64 {
@@ -690,10 +721,15 @@ impl RpmCheckResult {
 pub struct ConcurrencyPermit {
     pub key_id: CompactString,
     pub slot_token: CompactString,
+    pub(crate) quota_hint_clear: bool,
     on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl ConcurrencyPermit {
+    pub fn quota_hint_clear(&self) -> bool {
+        self.quota_hint_clear
+    }
+
     pub fn new(
         key_id: impl Into<CompactString>,
         slot_token: impl Into<CompactString>,
@@ -702,6 +738,7 @@ impl ConcurrencyPermit {
         Self {
             key_id: key_id.into(),
             slot_token: slot_token.into(),
+            quota_hint_clear: false,
             on_drop,
         }
     }
@@ -731,6 +768,15 @@ pub struct ModelStateRecord {
     pub cooldown_until_ms: Option<u64>,
     #[serde(default)]
     pub reason: Option<CompactString>,
+}
+
+/// Runtime OS family and guest home/work paths reported by the Gemini host (`POST /list`)
+/// for a `gemini_env:*` node (which has no `vms/*.json` record on disk).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GeminiEnvHostProfile {
+    pub slot_os_family: Option<CompactString>,
+    pub slot_guest_home: Option<String>,
+    pub slot_work_root: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -825,13 +871,11 @@ pub const CAP_PROMPT_SPEC_V1: &str = "prompt_spec_v1";
 /// CRAG `caller_cwd` capability (legacy `"caller_cwd"` or V6 passthrough `"caller_cwd_env_passthrough_v1"`).
 pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
-/// CRAG aligns `# Memory` (`system[3]`) to `caller_cwd` rather than legacy slot `effective_work_root`.
-pub const CAP_CALLER_CWD_MEMORY_ALIGN_V1: &str = "caller_cwd_memory_align_v1";
+pub use vm2_schedcfg::claude::{
+    CAP_CALLER_CWD_MEMORY_ALIGN_V1, CAP_CALLER_PATHS_VERBATIM_V1, CAP_REQUEST_CACHE_TTL_NONE,
+};
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
-/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only;
-/// dofastted/crag#119). Older kernels reject `"none"` with HTTP 400, so this gate is mandatory.
-pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -913,32 +957,46 @@ impl VmRuntimeRecord {
             || runtime.get(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1) == Some(&true)
     }
 
-    /// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in its record
-    /// or live per-node `runtime_capabilities` (safe to send `cache_ttl: "none"`).
-    /// Non-CRAG slots always return `false`.
+    // A rolling install can be ahead of the running worker. Even an empty worker list
+    // produces explicit false entries for these gates. Only an absent report falls back.
+    fn crag_worker_supports(&self, runtime: &BTreeMap<String, bool>, cap: &str) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        if runtime.is_empty() {
+            return self.has_kernel_capability(cap);
+        }
+        runtime.get(cap) == Some(&true)
+    }
+
+    /// Older CRAG workers reject `cache_ttl: "none"` with HTTP 400.
     pub fn supports_request_cache_ttl_none_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_REQUEST_CACHE_TTL_NONE)
-            || runtime.get(CAP_REQUEST_CACHE_TTL_NONE) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_REQUEST_CACHE_TTL_NONE)
     }
 
-    /// True when this CRAG slot advertises `caller_cwd_memory_align_v1` in its record or live
-    /// `runtime_capabilities`, meaning same-OS under-home requests already receive the caller's
+    /// True when same-OS under-home requests already receive the caller's
     /// exact `# Memory` path verbatim from CRAG and need no legacy memory reverse aliases.
     pub fn supports_caller_cwd_memory_align_with_runtime(
         &self,
         runtime: &BTreeMap<String, bool>,
     ) -> bool {
-        if !self.dataplane.eq_ignore_ascii_case("crag") {
-            return false;
-        }
-        self.has_kernel_capability(CAP_CALLER_CWD_MEMORY_ALIGN_V1)
-            || runtime.get(CAP_CALLER_CWD_MEMORY_ALIGN_V1) == Some(&true)
+        self.crag_worker_supports(runtime, CAP_CALLER_CWD_MEMORY_ALIGN_V1)
+    }
+
+    /// True only when the running CRAG worker itself reported `caller_paths_verbatim_v1` in its
+    /// live health (vm2api#4806). Unlike [`Self::crag_worker_supports`] there is no fallback to the
+    /// installed `kernel_capabilities`: an install can be ahead of the worker (#4718), and an old
+    /// worker still re-roots a cross-OS cwd itself, so an unknown worker is treated as old.
+    /// `runtime` must be the worker's fresh report (`NodeMutable::fresh_worker_capabilities`).
+    pub fn supports_caller_paths_verbatim_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        self.dataplane.eq_ignore_ascii_case("crag")
+            && runtime.get(CAP_CALLER_PATHS_VERBATIM_V1) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.
@@ -967,38 +1025,22 @@ impl VmRuntimeRecord {
                 || s.eq_ignore_ascii_case("unsupported")
         })
     }
-
-    /// Collect all model keys actively denied or cooling at `now_ms`.
-    pub fn denied_models_at(&self, now_ms: u64) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for (model, &until) in &self.model_denied_until {
-            if until > now_ms && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        for (model, st) in &self.model_states {
-            let active = st.cooldown_until_ms.is_some_and(|u| u > now_ms)
-                || st.status.eq_ignore_ascii_case("denied")
-                || st.status.eq_ignore_ascii_case("model_denied")
-                || st.status.eq_ignore_ascii_case("unsupported");
-            if active && !out.iter().any(|m| m.eq_ignore_ascii_case(model)) {
-                out.push(model.clone());
-            }
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiEndpointKeyRecord {
     pub id: CompactString,
     pub api_key: String,
+    /// Resolved exit address; `None` = direct unless `proxy_unavailable` is set.
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub disabled: bool,
     #[serde(default)]
     pub cooldown_until_ms: Option<u64>,
+    /// Set when the bound proxy cannot be used: the key is skipped, never sent directly.
+    #[serde(default)]
+    pub proxy_unavailable: Option<ProxyUnavailable>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1025,26 +1067,9 @@ pub struct ApiEndpointRecord {
     /// Full alias -> ordered list of upstream target model names (`api_endpoint_models`).
     #[serde(default)]
     pub model_aliases: BTreeMap<String, Vec<String>>,
-}
-
-impl ApiEndpointRecord {
-    /// Returns `api_key_entries` if populated, or synthesizes a legacy single-key entry from
-    /// `api_key`/`proxy_url` for backward-compatible callers and tests.
-    pub fn effective_key_entries(&self) -> Vec<ApiEndpointKeyRecord> {
-        if !self.api_key_entries.is_empty() {
-            return self.api_key_entries.clone();
-        }
-        if self.api_key.is_empty() {
-            return Vec::new();
-        }
-        vec![ApiEndpointKeyRecord {
-            id: CompactString::const_new("legacy"),
-            api_key: self.api_key.clone(),
-            proxy_url: self.proxy_url.clone(),
-            disabled: false,
-            cooldown_until_ms: None,
-        }]
-    }
+    /// Concurrent request and online session cap; `None` = the default.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 /// Resolve a credential-free egress exit identity for shared-IP `poison_tracker`.
@@ -1097,6 +1122,16 @@ pub struct RoutingSnapshot {
     pub version: u64,
     pub loaded_at_ms: u64,
     pub raw: serde_json::Value,
+}
+
+impl RoutingSnapshot {
+    /// Ingress has bounded the caller's body. The authenticated hop also carries the
+    /// gateway's serialized envelope, which can push an exact-limit body over the limit.
+    /// Omit an unset policy so standalone kernels retain their own defaults.
+    pub fn kernel_request_limit(&self, envelope_bytes: usize) -> Option<usize> {
+        let bytes = vm2_core::config::max_request_bytes(Some(&self.raw), 0.0) as usize;
+        (bytes > 0).then_some(bytes.max(envelope_bytes))
+    }
 }
 
 /// `usage_logs` row, including the immutable image settlement when present.
@@ -1309,6 +1344,9 @@ pub struct DrainStats {
     pub attempts_flushed: usize,
     pub debug_flushed: usize,
     pub errors: usize,
+    /// Queued and in-flight log entries (including merges) still unconfirmed at timeout.
+    #[serde(default)]
+    pub unconfirmed: usize,
     pub timed_out: bool,
 }
 
@@ -1508,6 +1546,18 @@ pub struct KeyRecentRequestsPage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn kernel_request_limit_allows_framing_for_an_exact_limit_request() {
+        let mut routing = RoutingSnapshot::default();
+        assert_eq!(routing.kernel_request_limit(1024), None);
+        for mib in [128usize, 8] {
+            routing.raw = json!({"failover":{"max_request_mib":mib}});
+            let bytes = mib << 20;
+            assert_eq!(routing.kernel_request_limit(1024), Some(bytes));
+            assert_eq!(routing.kernel_request_limit(bytes + 500), Some(bytes + 500));
+        }
+    }
 
     #[test]
     fn device_id_trust_defaults_to_trusted_and_relay_key_drops_device() {

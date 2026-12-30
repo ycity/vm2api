@@ -2,6 +2,7 @@ mod anti_avalanche;
 mod cooldown_sink_and_probe_one;
 mod fixtures;
 mod gemini_pool_and_quota;
+mod oauth_rotation;
 mod poison_auth_and_fable;
 mod queue_lease_and_idempotency;
 mod ranking_and_swrr;
@@ -314,8 +315,8 @@ async fn gemini_health_429_without_delay_cools_only_group() {
 }
 
 #[tokio::test]
-async fn gemini_generic_403_durable_ladder_recovers_without_unlock() {
-    gemini_pool_and_quota::gemini_generic_403_durable_ladder_recovers_without_unlock().await;
+async fn gemini_business_403_requests_one_recheck_without_penalty() {
+    gemini_pool_and_quota::gemini_business_403_requests_one_recheck_without_penalty().await;
 }
 
 #[tokio::test]
@@ -329,18 +330,8 @@ async fn gemini_unrest_keeps_operator_stop_until_explicit_enable() {
 }
 
 #[tokio::test]
-async fn gemini_review_inflight_success_respects_admin_stop() {
-    gemini_pool_and_quota::gemini_review_inflight_success_respects_admin_stop().await;
-}
-
-#[tokio::test]
 async fn gemini_explicit_reauth_outlives_inflight_success() {
     gemini_pool_and_quota::gemini_explicit_reauth_outlives_inflight_success().await;
-}
-
-#[tokio::test]
-async fn gemini_health_committed_success_recovers_telemetry_latch() {
-    gemini_pool_and_quota::gemini_health_committed_success_recovers_telemetry_latch().await;
 }
 
 #[tokio::test]
@@ -351,6 +342,12 @@ async fn gemini_health_conflict_escapes_sticky_slot() {
 #[tokio::test]
 async fn gemini_health_queue_wakes_and_measures_both_modes() {
     gemini_pool_and_quota::gemini_health_queue_wakes_and_measures_both_modes().await;
+}
+
+#[tokio::test]
+async fn gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until()
+ {
+    gemini_pool_and_quota::gemini_host_quota_exhausted_cools_immediately_persists_and_populates_attempt_cooldown_until().await;
 }
 
 #[tokio::test]
@@ -419,8 +416,8 @@ async fn sticky_hits_never_refund_swrr_to_last_picked_and_spread_fresh_sessions(
 }
 
 #[tokio::test]
-async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot() {
-    ranking_and_swrr::held_seats_prefer_free_accounts_enforce_tier_local_lru_and_report_live_snapshot().await;
+async fn idle_sessions_leave_accounts_free_and_keep_their_home() {
+    ranking_and_swrr::idle_sessions_leave_accounts_free_and_keep_their_home().await;
 }
 
 #[tokio::test]
@@ -560,8 +557,8 @@ async fn transient_ban_in_switch_enters_recovery_wait_on_single_node_pool() {
 }
 
 #[tokio::test]
-async fn transient_ban_recovery_window_respects_longer_node_cooldown() {
-    transient_ban_and_half_open::transient_ban_recovery_window_respects_longer_node_cooldown()
+async fn cooldown_beyond_recovery_window_waits_the_configured_queue_time() {
+    transient_ban_and_half_open::cooldown_beyond_recovery_window_waits_the_configured_queue_time()
         .await;
 }
 
@@ -572,8 +569,8 @@ async fn gemini_20_capacity_5_concurrent_transient_errors_never_lock_pool_and_re
 }
 
 #[tokio::test]
-async fn gemini_held_seats_idle_first_dispersion_and_continuing_node_keys() {
-    gemini_pool_and_quota::gemini_held_seats_idle_first_dispersion_and_continuing_node_keys().await;
+async fn gemini_idle_first_dispersion_and_continuing_node_keys() {
+    gemini_pool_and_quota::gemini_idle_first_dispersion_and_continuing_node_keys().await;
 }
 
 #[tokio::test]
@@ -632,4 +629,131 @@ async fn anti_avalanche_downgrades_a_wanted_cooldown_for_the_first_three_sinks()
 #[tokio::test]
 async fn bounded_break_cooldown_is_recovery_waitable_not_pool_exhausted() {
     anti_avalanche::bounded_break_cooldown_is_recovery_waitable_not_pool_exhausted().await;
+}
+
+#[test]
+fn auth_dead_from_an_attempt_started_before_rotation_does_not_lock() {
+    oauth_rotation::auth_dead_from_an_attempt_started_before_rotation_does_not_lock();
+}
+
+#[test]
+fn a_withheld_auth_dead_lock_still_applies_the_rest_of_the_update() {
+    oauth_rotation::a_withheld_auth_dead_lock_still_applies_the_rest_of_the_update();
+}
+
+#[test]
+fn auth_dead_from_an_attempt_started_at_or_after_rotation_locks() {
+    oauth_rotation::auth_dead_from_an_attempt_started_at_or_after_rotation_locks();
+}
+
+#[test]
+fn auth_dead_without_an_attempt_start_time_locks() {
+    oauth_rotation::auth_dead_without_an_attempt_start_time_locks();
+}
+
+#[test]
+fn auth_dead_without_a_reported_rotation_locks() {
+    oauth_rotation::auth_dead_without_a_reported_rotation_locks();
+}
+
+#[test]
+fn auth_dead_with_a_data_plane_rotation_time_locks() {
+    oauth_rotation::auth_dead_with_a_data_plane_rotation_time_locks();
+}
+
+#[test]
+fn auth_dead_with_a_rotation_time_in_the_future_locks() {
+    oauth_rotation::auth_dead_with_a_rotation_time_in_the_future_locks();
+}
+
+#[test]
+fn a_hard_reason_other_than_auth_dead_locks() {
+    oauth_rotation::a_hard_reason_other_than_auth_dead_locks();
+}
+
+#[test]
+fn a_control_plane_auth_dead_locks() {
+    oauth_rotation::a_control_plane_auth_dead_locks();
+}
+
+#[test]
+fn a_withheld_auth_dead_never_lifts_an_installed_lock() {
+    oauth_rotation::a_withheld_auth_dead_never_lifts_an_installed_lock();
+}
+
+#[test]
+fn auth_dead_on_the_current_credential_locks_while_a_stale_attempt_is_in_flight() {
+    oauth_rotation::auth_dead_on_the_current_credential_locks_while_a_stale_attempt_is_in_flight();
+}
+
+#[tokio::test]
+async fn release_401_from_a_lease_started_before_rotation_does_not_ban() {
+    oauth_rotation::release_401_from_a_lease_started_before_rotation_does_not_ban().await;
+}
+
+#[tokio::test]
+async fn release_401_from_a_lease_started_at_or_after_rotation_bans() {
+    oauth_rotation::release_401_from_a_lease_started_at_or_after_rotation_bans().await;
+}
+
+#[tokio::test]
+async fn release_401_without_a_reported_rotation_bans() {
+    oauth_rotation::release_401_without_a_reported_rotation_bans().await;
+}
+
+#[tokio::test]
+async fn release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_flight() {
+    oauth_rotation::release_401_on_the_current_credential_bans_while_a_stale_lease_is_in_flight()
+        .await;
+}
+
+#[tokio::test]
+async fn release_403_from_a_stale_lease_still_bans() {
+    oauth_rotation::release_403_from_a_stale_lease_still_bans().await;
+}
+
+#[tokio::test]
+async fn gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck() {
+    gemini_pool_and_quota::gemini_host_c_class_stepped_backoff_and_ab_quarantine_skips_recheck()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown() {
+    gemini_pool_and_quota::gemini_host_fleet_breaker_suppresses_quarantine_and_applies_short_transient_cooldown()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change() {
+    gemini_pool_and_quota::gemini_host_unbrick_via_credential_replaced_unrest_and_generation_change()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck() {
+    gemini_pool_and_quota::gemini_host_429_529_model_scoped_and_c_class_anti_avalanche_and_no_recheck()
+        .await;
+}
+
+#[tokio::test]
+async fn c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak() {
+    gemini_pool_and_quota::c_class_soft_failure_skips_quality_penalty_and_probe_one_skips_fb_streak()
+        .await;
+}
+
+#[tokio::test]
+async fn gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200() {
+    gemini_pool_and_quota::gemini_host_ban_suspected_cooldown_cleared_by_observe_health_200().await;
+}
+
+#[tokio::test]
+async fn gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped() {
+    gemini_pool_and_quota::gemini_host_observe_health_200_recovers_while_fleet_breaker_tripped()
+        .await;
+}
+
+#[tokio::test]
+async fn hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats() {
+    ranking_and_swrr::hot_added_node_seeds_swrr_to_peer_median_and_rotates_evenly_despite_occupied_seats().await;
 }

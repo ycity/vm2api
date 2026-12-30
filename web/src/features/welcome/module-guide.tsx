@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router'
 import type { ViewId } from '@/config/nav'
+import { DEFAULT_SETTINGS_TAB } from '@/features/settings/navigation'
 import { hasPanelView } from './steps'
 
 type GuideTo =
@@ -7,6 +8,7 @@ type GuideTo =
   | '/statistics'
   | '/logs'
   | '/cluster'
+  | '/machines'
   | '/vm'
   | '/import'
   | '/specs'
@@ -60,6 +62,13 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         view: 'cluster',
         to: '/cluster',
         summary: '多机节点和接入。',
+      },
+      {
+        title: '机器',
+        view: 'machines',
+        to: '/machines',
+        summary: '自己用的 Docker 容器和 KVM 虚拟机。放网站、装软件、跑程序。',
+        detail: '选个用途就能建。跑账号的槽位不在这里，在虚拟机页。',
       },
       {
         title: '虚拟机',
@@ -123,9 +132,9 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         title: 'API',
         view: 'api',
         to: '/api',
-        summary: '配置 Anthropic 与 OpenAI 的上游 API 渠道。',
+        summary: '用自己的 API Key 接 Anthropic、OpenAI 和 Gemini。',
         detail:
-          '保存地址、密钥和模型后，渠道选择 API 的客户端密钥从这里调用，不使用 OAuth 虚拟机。客户端密钥本身在密钥页。',
+          '第一次来会带着做完三步：填上游密钥、生成调用密钥、测试一次。一个渠道可以放多把上游密钥，每把单独选代理、单独测试。调用密钥本身在密钥页管理。',
       },
     ],
   },
@@ -137,8 +146,7 @@ const GROUPS: { title: string; items: GuideItem[] }[] = [
         view: 'settings',
         to: '/settings/$tab',
         summary:
-          '共享配置管理粘性、账号池、请求体上限、探测和通知。Claude 配额在 Anthropic，Gemini 配置和维护在 Google，GPT 配额在 OpenAI。',
-        detail: '个人自用把闸关掉并把闸线和并发拉满；中转站用出厂闸线。',
+          'Anthropic、OpenAI、Google 各有自己的调度、会话、脱敏和探测设置，改一家不影响另外两家。通知、日志、备份在系统里。',
       },
       {
         title: '内核',
@@ -165,7 +173,7 @@ function GuideTitle({ item }: { item: GuideItem }) {
     return (
       <Link
         to='/settings/$tab'
-        params={{ tab: 'sticky' }}
+        params={{ tab: DEFAULT_SETTINGS_TAB }}
         className={className}
       >
         {item.title}

@@ -1,8 +1,8 @@
 //! `POST /vms/:id/oauth/refresh` (panel-routes.mjs:10507-10708, Claude branch) over vm2-oauth's
 //! refresh single writer: `refreshWorkerCredentialForVm` (server.mjs:1408) is
-//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`] (per-slot serial + host lock +
-//! `kin-worker oauth refresh --attempt-guard`; the panel never writes the rotated grant itself), the
-//! vm.json mirror / revocation verdict go through the slot store on the slot queue.
+//! [`vm2_oauth::refresh::RefreshCoordinator::refresh_for_vm_with`]. The coordinator serializes
+//! each slot and holds the host lock while the in-process executor guards the exchange with
+//! the credential lock and attempt journal. The slot queue handles vm.json updates and revocation.
 
 use super::commit::{CommitCtx, persist_profile_hook};
 use super::{commit_ctx, err, ok, read_existing, seg4, vm_not_found};
@@ -20,6 +20,7 @@ use std::sync::Arc;
 use vm2_oauth::lifecycle::{CredentialEnded, LifecycleSink, TrackerCall};
 use vm2_oauth::mode::{is_api_key_mode, is_official_setup_token_mode, is_setup_token_mode};
 use vm2_oauth::refresh::{EnsureOptions, RefreshVmHooks, SlotRecordWriter, SlotRef, VmUpdate};
+use vm2_schedcfg::claude::resolve_account_session_key;
 use vm2_slot::json_bridge::from_serde;
 
 /// vm.json transforms of the refresh path, applied on the slot queue through the vm2-slot store.
@@ -181,10 +182,8 @@ pub async fn refresh_slot_for_admin(cx: &CommitCtx, id: &str, vm: &Value) -> Val
     let ok_ = truthy(data.get("ok"));
     if ok_ {
         rt.invalidate_live_credentials();
-        let account = path(Some(vm), &["claude", "account_uuid"])
-            .filter(|v| truthy(Some(v)))
-            .map(|v| string_or_empty(Some(v)))
-            .unwrap_or_else(|| id.to_owned());
+        let latest = read_existing(cx, id);
+        let account = resolve_account_session_key(latest.as_ref().unwrap_or(vm));
         rt.clear_auth_cooldowns(id, &account);
     } else if data.get("refresh_class") != Some(&json!("retryable")) {
         rt.invalidate_live_credentials();
@@ -320,10 +319,8 @@ pub async fn refresh(
     let ok_ = truthy(data.get("ok"));
     if ok_ {
         rt.invalidate_live_credentials();
-        let account = path(Some(&vm), &["claude", "account_uuid"])
-            .filter(|v| truthy(Some(v)))
-            .map(|v| string_or_empty(Some(v)))
-            .unwrap_or_else(|| id.clone());
+        let latest = read_existing(&cx, &id);
+        let account = resolve_account_session_key(latest.as_ref().unwrap_or(&vm));
         rt.clear_auth_cooldowns(&id, &account);
     } else if data.get("refresh_class") != Some(&json!("retryable")) {
         rt.invalidate_live_credentials();
@@ -345,7 +342,7 @@ pub async fn refresh(
 }
 
 #[cfg(test)]
-mod admin_refresh_tests {
+pub(crate) mod admin_refresh_tests {
     use super::*;
     use crate::handlers::slots::credw::port::{
         CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
@@ -592,13 +589,23 @@ mod admin_refresh_tests {
         }
     }
 
-    struct NoopRt;
+    #[derive(Default)]
+    pub(crate) struct NoopRt {
+        /// `bind_subscription` of every start.
+        pub(crate) binds: Mutex<Vec<bool>>,
+    }
     impl SlotRuntime for NoopRt {
-        fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+        fn start_ready<'a>(&'a self, _vm: &'a JsObject, opts: StartOpts) -> BoxFut<'a, Boot> {
+            self.binds.lock().unwrap().push(opts.bind_subscription);
             Box::pin(async { Boot::default() })
         }
         fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
-            Box::pin(async { Halt::default() })
+            Box::pin(async {
+                Halt {
+                    ok: true,
+                    ..Halt::default()
+                }
+            })
         }
         fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
             Box::pin(async { Reloaded::default() })
@@ -638,6 +645,9 @@ mod admin_refresh_tests {
             _owner: Option<&str>,
         ) -> Result<Option<ExitAudit>, ControlError> {
             Ok(None)
+        }
+        fn check_boot(&self, _vm_id: &str, _owner: Option<&str>) -> Result<(), ControlError> {
+            Ok(())
         }
         fn create_exit(
             &self,
@@ -732,16 +742,23 @@ mod admin_refresh_tests {
         }
     }
 
-    fn make_ctx(dir: &std::path::Path, rt: Arc<StubCredRt>) -> CommitCtx {
+    pub(crate) fn test_lifecycle(dir: &std::path::Path) -> Arc<SlotLifecycle> {
+        test_lifecycle_on(dir, Arc::new(NoopRt::default()))
+    }
+
+    pub(crate) fn test_lifecycle_on(
+        dir: &std::path::Path,
+        runtime: Arc<NoopRt>,
+    ) -> Arc<SlotLifecycle> {
         let root_str = dir.to_string_lossy().to_string();
         let clock = Arc::new(SystemClock);
         let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
         let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
-        let lc = SlotLifecycle::new(Deps {
+        SlotLifecycle::new(Deps {
             project_root: root_str,
             store,
             trash,
-            runtime: Arc::new(NoopRt),
+            runtime,
             exit: Arc::new(NoopExit),
             mirror: Arc::new(NoopMirror),
             events: Arc::new(NoopSlotEvents),
@@ -754,7 +771,11 @@ mod admin_refresh_tests {
             env: SlotEnv::empty(),
             recover_settle_ms: 0,
             cluster: None,
-        });
+        })
+    }
+
+    fn make_ctx(dir: &std::path::Path, rt: Arc<StubCredRt>) -> CommitCtx {
+        let lc = test_lifecycle(dir);
         let oauth = Arc::new(RefreshCoordinator::new(
             dir,
             Arc::new(WorkerExecutor::new(dir)),
@@ -766,6 +787,53 @@ mod admin_refresh_tests {
             clock: Arc::new(|| 1_700_000_000_000),
             import_retry_ms: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn clear_drops_a_chatgpt_sign_in_file_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-siwc-clear-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let slot_dir = dir.join("vms").join("vm-c-01");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let cx = make_ctx(&dir, Arc::new(StubCredRt::with_codex(Ok(json!({})))));
+        let vm = json!({
+            "id": "vm-c-01",
+            "platform": "openai",
+            "codex": {
+                "installation_id": "iid",
+                "siwc": { "subject": "user-1", "email": "a@example.invalid" },
+            },
+        });
+        let summary = crate::handlers::slots::summary::summarize_vm(&vm, 0.0);
+        assert_eq!(summary["credential_mode"], json!("siwc"));
+        assert_eq!(summary["siwc"]["subject"], json!("user-1"));
+        assert_eq!(summary["email"], json!("a@example.invalid"));
+        assert_eq!(summary["has_token"], json!(false));
+        assert_eq!(summary["has_refresh"], json!(false));
+        let JsValue::Object(record) = vm2_slot::json_bridge::from_serde(&vm) else {
+            unreachable!()
+        };
+        cx.lc.deps.store.write("vm-c-01", &record).unwrap();
+        let file = slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE);
+        std::fs::write(&file, "{}").unwrap();
+
+        let res = super::super::clear::clear_locked(&cx, "vm-c-01", false, None, "admin").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!file.exists());
+        let after = cx.read("vm-c-01").unwrap();
+        assert_eq!(after["codex"].get("siwc"), None);
+        assert_eq!(after["codex"]["installation_id"], json!("iid"));
+        assert_eq!(after["unschedulable"]["reason"], json!("no_credential"));
+        let summary = crate::handlers::slots::summary::summarize_vm(&after, 0.0);
+        assert_eq!(summary["credential_mode"], json!("oauth"));
+        assert_eq!(summary.get("siwc"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

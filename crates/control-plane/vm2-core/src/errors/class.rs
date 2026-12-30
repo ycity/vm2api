@@ -44,6 +44,7 @@ pub const CODE_MAP: &[(&str, &str)] = &[
     ("api_key_model_not_allowed", "request"),
     ("claude_code_only", "request"),
     ("client_blocked", "request"),
+    ("client_version_outdated", "request"),
     ("third_party_client", "request"),
     ("invalid_json", "request"),
     ("body_too_large", "request"),
@@ -78,6 +79,7 @@ pub const CODE_MAP: &[(&str, &str)] = &[
     ("pool_rate_limited", "rate_limit"),
     ("fable_requires_max", "rate_limit"),
     ("daily_session_limit", "rate_limit"),
+    ("hourly_session_limit", "rate_limit"),
     ("user_concurrency_limit", "quota"),
     ("account_pool_exhausted", "unavailable"),
     ("api_pool_exhausted", "unavailable"),
@@ -193,6 +195,7 @@ const SLA_OK_EXTRA: &[&str] = &[
     "quota_7d_safety",
     "quota_guard_request_too_large",
     "daily_session_limit",
+    "hourly_session_limit",
     "api_key_quota_exhausted",
     "concurrency_limit",
     "api_key_concurrency_limit",
@@ -209,11 +212,15 @@ const SLA_OK_EXTRA: &[&str] = &[
     "api_key_model_not_allowed",
     "claude_code_only",
     "client_blocked",
+    "client_version_outdated",
     "third_party_client",
     "pool_overloaded",
     "pool_wait_queue_full",
     "pool_queue_timeout",
     "pool_overload_cooldown",
+    // Codex media: the tool ran and refused what it was asked to do. `mcp_error` stays out: the
+    // kernel turns every upstream JSON-RPC error into one code, real outages included.
+    "mcp_tool_error",
 ];
 
 /// `SLA_OK_ERROR_CODES` in Set insertion order.
@@ -807,5 +814,30 @@ mod tests {
         for bad in ["rejected", "incomplete", "exhausted", "error", ""] {
             assert!(!is_ok_final_state(bad), "{bad} must not be ok final_state");
         }
+    }
+
+    #[test]
+    fn a_media_tool_refusing_its_arguments_is_an_error_but_not_an_outage() {
+        let sla_ok = sla_ok_error_codes();
+        for (code, ok) in [
+            ("mcp_error", false),
+            ("mcp_tool_error", true),
+            ("upstream_invalid_body", false),
+            ("upstream_error", false),
+            ("client_version_outdated", true),
+        ] {
+            assert_eq!(sla_ok.contains(&code), ok, "{code}");
+            assert!(is_error_row(Some(
+                &json!({ "status": 502, "error_code": code })
+            )));
+        }
+        let classified = classify_request_error(Some(&json!({
+            "status": 403,
+            "error_code": "client_version_outdated",
+            "error_message": "outdated client",
+        })))
+        .expect("classified");
+        assert_eq!(classified["error_class"], "request");
+        assert_eq!(classified["error_owner"], "client");
     }
 }

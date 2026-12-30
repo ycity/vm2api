@@ -68,6 +68,10 @@ impl JevModelLister for NoModelLister {
 #[async_trait]
 pub trait ScopeVms: Send + Sync {
     async fn vms_with_quota(&self) -> Vec<Value>;
+    /// Gemini environments of the host (they have no slot file).
+    async fn gemini_envs(&self) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 pub struct NoScopeVms;
@@ -188,56 +192,6 @@ impl P5Deps {
             distill_factory: None,
             evidence: None,
         }
-    }
-
-    pub fn with_jev(mut self, jev: Arc<dyn JevRuntime>) -> Self {
-        self.jev = Some(jev);
-        self
-    }
-
-    pub fn with_jev_models(mut self, v: Arc<dyn JevModelLister>) -> Self {
-        self.jev_models = v;
-        self
-    }
-
-    pub fn with_scope_vms(mut self, v: Arc<dyn ScopeVms>) -> Self {
-        self.scope_vms = v;
-        self
-    }
-
-    pub fn with_config_root(mut self, v: PathBuf) -> Self {
-        self.config_root = v;
-        self
-    }
-
-    pub fn with_backup(mut self, v: Arc<crate::backup::BackupService>) -> Self {
-        self.backup = Some(v);
-        self
-    }
-
-    pub fn with_routing(mut self, v: Arc<crate::routing::RoutingRuntime>) -> Self {
-        self.routing = Some(v);
-        self
-    }
-
-    pub fn with_notify(mut self, v: Arc<crate::notify::NotifyService>) -> Self {
-        self.notify = Some(v);
-        self
-    }
-
-    pub fn with_distill_factory(mut self, v: vm2_review::distill::DistillRules) -> Self {
-        self.distill_factory = Some(v);
-        self
-    }
-
-    pub fn with_evidence(mut self, v: Arc<EvidenceStore>) -> Self {
-        self.evidence = Some(v);
-        self
-    }
-
-    pub fn with_refusal_env_flag(mut self, v: Option<String>) -> Self {
-        self.refusal_env_flag = v;
-        self
     }
 }
 

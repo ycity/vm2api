@@ -13,21 +13,18 @@ import {
 import {
   availabilityStateOf,
   claudeTier,
-  isRestrictedSchedule,
-  mainPoolCounts,
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
-import { Button } from '@/components/ui/button'
-import { PlatformChip } from '@/components/platform-chip'
 import {
+  leftPct,
   vmWindows,
-  zoneOf,
+  matchesZone,
+  vmListState,
   type VmZoneFilter,
 } from '@/features/vm/vm-rack-model'
-
-export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
+import type { VmPlatform } from './vm-platform'
 
 export type VmSortKey =
   'slot' | 'name' | 'expiry' | 'today' | 'cache' | 'remain' | 'status' | 'total'
@@ -40,7 +37,7 @@ function statusRank(vm: Vm): number {
   if (availabilityStateOf(vm) === 'unavailable') {
     return vmCredDead(vm) ? 3 : 2
   }
-  const restrictedPenalty = isRestrictedSchedule(vm) ? 1 : 0
+  const restrictedPenalty = vmListState(vm) === 'restricted' ? 1 : 0
   const level = Number(vm.schedule_level)
   const tierOffset =
     Number.isInteger(level) && level >= 1 && level <= 10
@@ -73,7 +70,7 @@ export function sortVms(
     const now = Date.now()
     for (const vm of vms) {
       const used = vmWindows(vm, now).find((w) => w.key === '5h')?.pct
-      if (used != null) remain.set(vm, 100 - used)
+      if (used != null) remain.set(vm, leftPct(used))
     }
   }
   const val = (vm: Vm): number | string => {
@@ -106,8 +103,8 @@ export function sortVms(
       if (da !== db) return da ? 1 : -1
       if (da && db) return deadCmp(a, b)
     } else {
-      const ra = isRestrictedSchedule(a)
-      const rb = isRestrictedSchedule(b)
+      const ra = vmListState(a) === 'restricted'
+      const rb = vmListState(b) === 'restricted'
       if (ra !== rb) return ra ? 1 : -1
     }
     if (key === 'expiry') {
@@ -145,74 +142,12 @@ export function sortVms(
  * 等级与凭证类型仍参与全文搜索（可以直接搜 "Max" / "OAuth"）。
  * `kind` 切 Claude / GPT 凭证面，默认全部。
  */
-export type VmKindFilter = 'all' | 'claude' | 'gpt' | 'gemini'
+export type VmKindFilter = 'all' | VmPlatform
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
   if (kind === 'all') return true
   if (vm.gemini) return kind === 'gemini'
   return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
-}
-
-export function KindFilterChips({
-  vms,
-  kind,
-  onChange,
-  showGemini = false,
-}: {
-  vms: Vm[]
-  kind: VmKindFilter
-  onChange: (kind: VmKindFilter) => void
-  showGemini?: boolean
-}) {
-  const pools = mainPoolCounts(vms)
-  const formatPoolTip = (name: string, stat: (typeof pools)['anthropic']) =>
-    `${name} 池：可用 ${stat.available}${stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''} / 总计 ${stat.total}（不可用 ${stat.unavailable}）`
-  const chips = [
-    [
-      'claude',
-      'claude',
-      'Anthropic',
-      pools.anthropic,
-      formatPoolTip('Anthropic', pools.anthropic),
-    ],
-    [
-      'gpt',
-      'codex',
-      'OpenAI',
-      pools.openai,
-      formatPoolTip('OpenAI', pools.openai),
-    ],
-    [
-      'gemini',
-      'gemini',
-      'Google',
-      pools.google,
-      formatPoolTip('Google', pools.google),
-    ],
-  ] as const
-  return (
-    <>
-      {chips
-        .filter(([key]) => key !== 'gemini' || showGemini)
-        .map(([key, chipKind, poolTitle, stat, tip]) => (
-          <Button
-            key={key}
-            size='sm'
-            variant={kind === key ? 'default' : 'outline'}
-            aria-pressed={kind === key}
-            aria-label={`筛选 ${poolTitle} 池`}
-            title={tip}
-            className='cursor-pointer gap-1.5 transition-colors duration-200'
-            onClick={() => onChange(kind === key ? 'all' : key)}
-          >
-            <PlatformChip kind={chipKind} />
-            <span className='tabular-nums'>
-              {stat.available}/{stat.total}
-            </span>
-          </Button>
-        ))}
-    </>
-  )
 }
 
 export function filterVms(
@@ -224,7 +159,7 @@ export function filterVms(
   const needle = q.trim().toLowerCase()
   return vms.filter((vm) => {
     if (!matchesKind(vm, kind)) return false
-    if (filter !== 'all' && zoneOf(vm) !== filter) return false
+    if (!matchesZone(vm, filter)) return false
     if (!needle) return true
     const hay = [
       slotCodeOf(vm),

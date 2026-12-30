@@ -40,10 +40,6 @@ use vm2_slot::lifecycle::{
 /// 503 of a step whose owner has not been attached yet (startup race only).
 pub const SLOT_RUNTIME_UNWIRED: &str = crate::cp_wire::slots::SLOT_RUNTIME_UNWIRED;
 
-fn now_ms() -> i64 {
-    vm2_jscompat::time::now_millis() as i64
-}
-
 fn val(o: &JsObject) -> Value {
     to_serde(&JsValue::Object(o.clone()))
 }
@@ -200,15 +196,10 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         // SAFETY: getuid / getgid have no preconditions.
         running_as_root: unsafe { libc::getuid() } == 0,
         gid: unsafe { libc::getgid() },
-        seccomp_dir: {
-            let primary = project_root.join("legacy/node/src/lib/vm");
-            let fallback = project_root.join("src/lib/vm");
-            if primary.exists() || !fallback.exists() {
-                primary.to_string_lossy().into_owned()
-            } else {
-                fallback.to_string_lossy().into_owned()
-            }
-        },
+        seccomp_dir: project_root
+            .join("crates/control-plane/vm2-slot/data/slotdrv")
+            .to_string_lossy()
+            .into_owned(),
         linux: cfg!(target_os = "linux"),
         apparmor_enabled: read(concat!("/sys/module", "/apparmor/parameters/enabled")).trim()
             == "Y",
@@ -227,9 +218,7 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
         lxcfs_files: ["cpuinfo", "meminfo", "stat", "uptime"]
             .iter()
             .all(|f| exists(&format!("{}/{f}", concat!("/var/lib", "/lxcfs/proc")))),
-        // vm2-slot D22: `kin-worker` is not staged for local slots any more, so it does not make
-        // the guest-bin mount on its own (Node: `fs.existsSync(WORKER_BIN)`).
-        worker_bin: false,
+        sys_dmi_id: Path::new(vm2_slot::spec::SYS_DMI_ID).is_dir(),
         kernel_bin: !kernel_bin.is_empty() && exists(&kernel_bin),
         oauth_helper: project_root.join("bin/kin-oauth-auth").exists(),
     }
@@ -246,11 +235,13 @@ impl HostPlane {
     ) -> Value {
         let lic = self.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
+        let routing = vm2_slot::json_bridge::from_serde(&(self.routing)());
         let ctx = vm2_hostports::materialize::LayoutCtx {
             project_root: &self.project_root,
             wrap: &self.wrap,
             package: &self.package,
             check_license: &check,
+            routing: &routing,
         };
         vm2_hostports::materialize::materialize_dataplane(&ctx, vm, dataplane, uid, gid)
     }
@@ -376,7 +367,7 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     }
 }
 
-async fn ensure_codex_via_supervisor(
+pub(crate) async fn ensure_codex_via_supervisor(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
     routing: &Value,
@@ -394,6 +385,12 @@ async fn ensure_codex_via_supervisor(
                 "pid": handle.pid,
                 "abi_version": handle.abi_version,
             }
+        }),
+        Err(err) if err == "node_egress_unavailable" => json!({
+            "ok": false,
+            "code": err,
+            "error": crate::codex_supervisor::NODE_EGRESS_MESSAGE,
+            "engine": "codex",
         }),
         Err(err) => json!({
             "ok": false,
@@ -949,6 +946,18 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
+    fn release_stopped_seat<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let Some(host) = self.host.get() else {
+                return;
+            };
+            let id = s(&val(vm), "id");
+            if let Err(e) = host.subscription.release_stopped_seat(&id).await {
+                tracing::warn!(target: "crag-subscription", vm = %id, code = %e.code, "stopped slot seat not released yet");
+            }
+        })
+    }
+
     /// `diagnoseSlotServices`: the container and the kernel's authenticated `/health`.
     fn diagnose<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
         Box::pin(async move {
@@ -1075,7 +1084,11 @@ impl SlotRuntime for EngineSlotRuntime {
         .unwrap_or("")
         .to_owned();
         let r = host.license.check_license(&v, &dp, true);
-        if r.get("ok") == Some(&Value::Bool(false)) {
+        // A slot whose seat was released by its stop takes one again in the start admission.
+        let rebinds = r["code"]
+            .as_str()
+            .is_some_and(|c| host.subscription.rebinds_on_start(&s(&v, "id"), c));
+        if r.get("ok") == Some(&Value::Bool(false)) && !rebinds {
             return Err(StepError::new(
                 r["status"].as_u64().map_or(409, |n| n as u16),
                 r["code"].as_str().unwrap_or("crag_license_required"),
@@ -1144,6 +1157,10 @@ impl SlotRuntime for EngineSlotRuntime {
         })
     }
 
+    fn maintain(&self) -> Option<&dyn vm2_slot::lifecycle::ports::MaintainPort> {
+        self.local.get().map(|_| self as _)
+    }
+
     fn validate_machine(&self, vm: &JsObject) -> Result<(), StepError> {
         let js = JsValue::Object(vm.clone());
         if vm2_slot::kind::is_kvm_runtime(&js) || vm2_slot::kind::is_host_runtime(&js) {
@@ -1153,11 +1170,6 @@ impl SlotRuntime for EngineSlotRuntime {
             .map(|_| ())
             .map_err(|e| StepError::new(400, "invalid_machine", &e.to_string()))
     }
-}
-
-#[allow(dead_code)]
-fn _now() -> i64 {
-    now_ms()
 }
 
 /// `vmNodeId(vm) !== null` (placement.mjs:55: any truthy `node_id`, numbers and blank strings

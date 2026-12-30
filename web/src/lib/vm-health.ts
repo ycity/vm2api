@@ -45,21 +45,26 @@ function cleanBucket(b: unknown): HealthBucket {
   ]
 }
 
+export function healthBuckets(
+  raw: ReadonlyArray<unknown> | null | undefined,
+  length = 48
+): HealthBucket[] {
+  const buckets = Array.isArray(raw) ? raw.map(cleanBucket) : []
+  return buckets.length >= length
+    ? buckets.slice(-length)
+    : [
+        ...Array.from({ length: length - buckets.length }, (): HealthBucket => [
+          0, 0,
+        ]),
+        ...buckets,
+      ]
+}
+
 export function healthSummary(
   raw: ReadonlyArray<unknown> | null | undefined,
   length = 48
 ): HealthSummary {
-  const buckets = Array.isArray(raw) ? raw.map(cleanBucket) : []
-  const padded: HealthBucket[] =
-    buckets.length >= length
-      ? buckets.slice(-length)
-      : [
-          ...Array.from(
-            { length: length - buckets.length },
-            (): HealthBucket => [0, 0]
-          ),
-          ...buckets,
-        ]
+  const padded = healthBuckets(raw, length)
   let ok = 0
   let err = 0
   let active = 0
@@ -91,19 +96,4 @@ export const SLOT_LABEL: Record<SlotState, string> = {
 export function fmtHealthPct(pct: number | null): string {
   if (pct == null) return '—'
   return pct >= 99.95 ? '100%' : `${pct.toFixed(1)}%`
-}
-
-export const SLOT_BG: Record<SlotState, string> = {
-  ok: 'var(--status-ok-solid)',
-  slow: 'var(--status-caution-solid)',
-  down: 'var(--status-bad-solid)',
-  none: 'var(--muted)',
-}
-
-export const HEALTH_FG: Record<HealthTone, string> = {
-  ok: 'text-[color:var(--status-ok)]',
-  caution: 'text-[color:var(--status-caution)]',
-  warn: 'text-[color:var(--status-warn)]',
-  bad: 'text-[color:var(--status-bad)]',
-  none: 'text-[color:var(--text-tertiary)]',
 }

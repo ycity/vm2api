@@ -3,7 +3,7 @@ use crate::error::StoreError;
 use crate::models::{ApiKeyAuthRecord, KeyMode, WindowQuotaState};
 use compact_str::CompactString;
 use scheduler_proto::PoolId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct AppliedBillingBatch {
@@ -40,7 +40,13 @@ fn positive_limit(v: f64) -> Option<f64> {
     }
 }
 
-const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
+// Inside the lateral SELECT, unqualified policy columns resolve against api_keys
+// first. Only a missing column binds to the outer legacy row. A present NULL
+// key_mode must still fail validation. Avoid converting the entire key to JSON.
+macro_rules! load_api_key_sql {
+    ($predicate:literal) => {
+        concat!(
+            r#"SELECT
     k.id,
     COALESCE(k.key_hash, ''),
     k.user_id,
@@ -83,70 +89,46 @@ const LOAD_API_KEY_PG_BY_HASH_SQL: &str = r#"SELECT
     k.key_suffix,
     k.created_at,
     k.last_used_at,
-    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
-    CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
- FROM api_keys k
+    COALESCE(k.policy_trust, 'trusted'), k.policy_mode,
+    k.policy_billing, k.policy_xmin::text, k.policy_access, k.policy_platforms,
+    to_regclass('api_key_pool_bindings') IS NOT NULL AS has_bindings,
+    EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('scheduler_pools')
+            AND attname = 'jev_profile' AND NOT attisdropped) AS has_jev_profile
+ FROM (VALUES ('trusted'::text, 'standard'::text, NULL::jsonb, NULL::text, NULL::jsonb))
+      AS legacy(device_id_trust, key_mode, image_billing, access_mode, platforms)
+ CROSS JOIN LATERAL (
+    SELECT k.*, k.xmin AS policy_xmin, device_id_trust AS policy_trust, key_mode AS policy_mode,
+           to_jsonb(image_billing) #>> '{}' AS policy_billing, access_mode AS policy_access,
+           to_jsonb(platforms) #>> '{}' AS policy_platforms
+    FROM api_keys k
+ ) k
  LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
  LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.key_hash = $1 AND k.deleted_at IS NULL
- LIMIT 1"#;
+ WHERE "#,
+            $predicate,
+            " AND k.deleted_at IS NULL LIMIT 1"
+        )
+    };
+}
 
-const LOAD_API_KEY_PG_BY_ID_SQL: &str = r#"SELECT
-    k.id,
-    COALESCE(k.key_hash, ''),
-    k.user_id,
-    COALESCE(k.status, 'active'),
-    COALESCE(k.allowed_vms, '[]'),
-    k.vm_pool_id,
-    COALESCE(k.allowed_models, '[]'),
-    COALESCE(k.quota, 0.0)::double precision,
-    COALESCE(k.quota_used, 0.0)::double precision,
-    COALESCE(k.rate_limit_5h, 0.0)::double precision,
-    COALESCE(k.usage_5h, 0.0)::double precision,
-    k.window_5h_start,
-    COALESCE(k.rate_limit_1d, 0.0)::double precision,
-    COALESCE(k.usage_1d, 0.0)::double precision,
-    k.window_1d_start,
-    COALESCE(k.rate_limit_7d, 0.0)::double precision,
-    COALESCE(k.usage_7d, 0.0)::double precision,
-    k.window_7d_start,
-    COALESCE(k.max_concurrency, 0)::integer,
-    COALESCE(k.category, 'oauth'),
-    COALESCE(k.group_type, 'all'),
-    COALESCE(k.group_id, 1)::bigint,
-    k.expires_at,
-    COALESCE(k.quota_requests, 0)::bigint,
-    COALESCE(k.quota_requests_used, 0)::bigint,
-    COALESCE(k.rpm, 0)::integer,
-    u.status AS owner_status,
-    u.role AS owner_role,
-    COALESCE(g.rate_multiplier, 1.0)::double precision AS group_rate_multiplier,
-    k.owner_id,
-    COALESCE(k.permission_tier, 'platform'),
-    k.default_pool_id,
-    COALESCE(k.pool_binding_mode, 'legacy_scope'),
-    COALESCE(k.allowed_endpoints, '[]'),
-    COALESCE(k.allowed_gemini_envs, '[]'),
-    k.api_endpoint_id,
-    COALESCE(u.concurrency, 0)::integer,
-    k.name,
-    k.key_prefix,
-    k.key_suffix,
-    k.created_at,
-    k.last_used_at,
-    COALESCE(to_jsonb(k) ->> 'device_id_trust', 'trusted'),
-    CASE WHEN to_jsonb(k) ? 'key_mode' THEN to_jsonb(k) ->> 'key_mode' ELSE 'standard' END,
-    to_jsonb(k) ->> 'image_billing', k.xmin::text
- FROM api_keys k
- LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
- LEFT JOIN groups g ON g.id = COALESCE(k.group_id, 1) AND g.deleted_at IS NULL
- WHERE k.id = $1 AND k.deleted_at IS NULL
- LIMIT 1"#;
+const LOAD_API_KEY_PG_BY_HASH_SQL: &str = load_api_key_sql!("k.key_hash IN ($1, 'scope:' || $1)");
+const LOAD_API_KEY_PG_BY_ID_SQL: &str = load_api_key_sql!("k.id = $1");
 
 const LOAD_API_KEY_POOLS_PG_SQL: &str = "SELECT pool_id, COALESCE(is_default, 0)::integer FROM api_key_pool_bindings WHERE api_key_id = $1 ORDER BY is_default DESC, pool_id";
 const LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL: &str =
     "SELECT id, jev_profile FROM scheduler_pools WHERE id = ANY($1)";
+
+// Keep the original binding order. Include legacy/default candidates as
+// profile-only rows, never as grants. Only use this on schemas with both
+// relations and only for unscoped standard keys.
+const BINDINGS_AND_PROFILES: &str = "
+    SELECT b.pool_id, b.is_default, b.bound, p.jev_profile
+    FROM (
+        SELECT pool_id, COALESCE(is_default,0)::integer AS is_default, true AS bound
+        FROM api_key_pool_bindings WHERE api_key_id=$1
+        UNION ALL SELECT unnest($2::text[]), 0, false
+    ) b LEFT JOIN scheduler_pools p ON p.id=b.pool_id
+    ORDER BY b.bound DESC, b.is_default DESC, b.pool_id";
 
 pub(super) async fn load_api_key_pg(
     pool: &deadpool_postgres::Pool,
@@ -157,7 +139,14 @@ pub(super) async fn load_api_key_pg(
         .get()
         .await
         .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    load_api_key_pg_with_client(&client, lookup, by_id).await
+    let read = load_api_key_pg_with_client(&client, lookup, by_id);
+    match tokio::time::timeout(crate::db::LOCKED_QUERY_TIMEOUT, read).await {
+        Ok(record) => record,
+        Err(_) => {
+            crate::db::abandon(client);
+            Err(StoreError::Database("api key read timed out".into()))
+        }
+    }
 }
 
 pub(super) async fn load_api_key_pg_with_client(
@@ -200,6 +189,23 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let id: String = row.get(0);
     let key_hash: String = row.get(1);
+    let access_mode: Option<String> = row.get(46);
+    let platforms = row
+        .get::<_, Option<String>>(47)
+        .map(|raw| serde_json::from_str::<Vec<String>>(&raw).map_err(|_| invalid_policy()))
+        .transpose()?;
+    let scoped = access_mode.is_some();
+    let protected = key_hash.starts_with("scope:");
+    let key_hash = match (key_hash.strip_prefix("scope:"), scoped, platforms.is_some()) {
+        (Some(hash), true, true) if key_mode == KeyMode::Standard => hash.to_owned(),
+        (None, true, true)
+            if key_mode == KeyMode::Standard && access_mode.as_deref() == Some("all") =>
+        {
+            key_hash
+        }
+        (None, false, false) => key_hash,
+        _ => return Err(invalid_policy()),
+    };
     let status: String = row.get(3);
     let allowed_vms_raw: String = row.get(4);
     let vm_pool_id: Option<String> = row.get(5);
@@ -227,8 +233,15 @@ pub(super) async fn load_api_key_pg_with_client(
     let rate_multiplier: f64 = row.get(28);
     let key_owner_id: Option<String> = row
         .get::<_, Option<String>>(29)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::canonical_key_owner(&s).to_owned());
+    // An explicit malformed tenant must never become a platform key through trimming.
+    if key_owner_id
+        .as_deref()
+        .is_some_and(crate::is_reserved_key_owner)
+    {
+        return Err(invalid_policy());
+    }
     let raw_permission_tier: String = row.get(30);
     let permission_tier = if key_owner_id.is_some() && raw_permission_tier == "platform" {
         "tenant".to_owned()
@@ -270,8 +283,6 @@ pub(super) async fn load_api_key_pg_with_client(
         .get::<_, Option<String>>(41)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    // Read through `to_jsonb` so a gateway that starts before migration 036 has run
-    // (blue-green / rolling mount) still authenticates and treats every key as trusted.
     let device_id_trust: String = row
         .get::<_, Option<String>>(42)
         .map(|s| s.trim().to_ascii_lowercase())
@@ -291,25 +302,51 @@ pub(super) async fn load_api_key_pg_with_client(
 
     let mut allowed_pool_ids: Vec<PoolId> = Vec::new();
     let mut default_binding_pool_id: Option<String> = None;
+    let joined = !scoped
+        && key_mode == KeyMode::Standard
+        && row.get::<_, bool>("has_bindings")
+        && row.get::<_, bool>("has_jev_profile");
+    let mut profiles = BTreeMap::new();
     // A concurrent key+bindings commit must never combine two policy generations.
     let bindings = async {
-        if key_mode == KeyMode::ImageOnly {
+        if key_mode == KeyMode::ImageOnly || scoped {
             let version: String = row.get(45);
             let sql = "SELECT b.pool_id, b.is_default::integer FROM api_key_pool_bindings b JOIN api_keys k ON k.id=b.api_key_id WHERE k.id=$1 AND k.xmin::text=$2 ORDER BY b.pool_id";
             let stmt = client.prepare_cached(sql).await?;
             return client.query(&stmt, &[&id, &version]).await;
         }
+        // A missing optional relation aborts the entire reconciliation transaction,
+        // even if Rust ignores the error and proceeds to read billing_applied_ops.
+        if !row.get::<_, bool>("has_bindings") {
+            return Ok(Vec::new());
+        }
+        if joined {
+            let fallback: Vec<_> = db_default_pool_id.iter().chain(vm_pool_id.iter())
+                .map(|id|id.trim()).filter(|id|!id.is_empty()).collect();
+            let stmt = client.prepare_cached(BINDINGS_AND_PROFILES).await?;
+            return client.query(&stmt, &[&id,&fallback]).await;
+        }
         let stmt = client.prepare_cached(LOAD_API_KEY_POOLS_PG_SQL).await?;
         client.query(&stmt, &[&id]).await
     }.await;
     match bindings {
-        Err(_) if key_mode == KeyMode::ImageOnly => return Err(invalid_policy()),
-        Err(_) => {} // legacy schemas can predate the bindings table
+        Err(_) if key_mode == KeyMode::ImageOnly || scoped => return Err(invalid_policy()),
+        Err(e) => return Err(StoreError::Database(e.to_string())),
         Ok(pool_rows) => {
             for pr in pool_rows {
                 let pid: String = pr.try_get(0).map_err(|_| invalid_policy())?;
                 let is_def: i32 = pr.try_get(1).map_err(|_| invalid_policy())?;
-                if key_mode == KeyMode::ImageOnly
+                if joined {
+                    profiles.insert(
+                        pid.clone(),
+                        pr.try_get::<_, Option<String>>(3)
+                            .map_err(|_| invalid_policy())?,
+                    );
+                    if !pr.get::<_, bool>(2) {
+                        continue;
+                    }
+                }
+                if (key_mode == KeyMode::ImageOnly || scoped)
                     && (pid.trim().is_empty()
                         || pid.starts_with("__virtual_")
                         || !matches!(is_def, 0 | 1)
@@ -326,27 +363,40 @@ pub(super) async fn load_api_key_pg_with_client(
             }
         }
     }
-    if key_mode == KeyMode::ImageOnly
-        && (db_default_pool_id.is_none() || db_default_pool_id != default_binding_pool_id)
+    if scoped
+        && !protected
+        && (pool_binding_mode != "legacy_scope"
+            || db_default_pool_id.is_some()
+            || !allowed_pool_ids.is_empty())
     {
         return Err(invalid_policy());
     }
-    let effective_vm_pool_id =
-        if key_mode == KeyMode::ImageOnly || group_type.trim().eq_ignore_ascii_case("gemini") {
-            None
-        } else {
-            vm_pool_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
+    if key_mode == KeyMode::ImageOnly
+        && ((db_default_pool_id.is_none()
+            && pool_binding_mode != crate::models::IMAGE_ALL_RESOURCES)
+            || db_default_pool_id != default_binding_pool_id)
+    {
+        return Err(invalid_policy());
+    }
+    let effective_vm_pool_id = if scoped
+        || key_mode == KeyMode::ImageOnly
+        || group_type.trim().eq_ignore_ascii_case("gemini")
+    {
+        None
+    } else {
+        vm_pool_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     if allowed_pool_ids.is_empty() {
         if let Some(pid) = &effective_vm_pool_id {
             allowed_pool_ids.push(CompactString::from(pid.as_str()));
         }
     }
     let default_pool_id = db_default_pool_id
+        .filter(|id| !scoped || allowed_pool_ids.iter().any(|p| p.as_str() == id))
         .or(default_binding_pool_id)
         .or(effective_vm_pool_id);
 
@@ -362,31 +412,37 @@ pub(super) async fn load_api_key_pg_with_client(
         }
     }
     let mut pool_jev_profiles = serde_json::Map::new();
-    if !candidate_pool_ids.is_empty() {
-        if let Ok(sp_stmt) = client
+    if !joined && !candidate_pool_ids.is_empty() && row.get::<_, bool>("has_jev_profile") {
+        let sp_stmt = client
             .prepare_cached(LOAD_SCHEDULER_POOL_JEV_PROFILES_PG_SQL)
             .await
-        {
-            if let Ok(sp_rows) = client.query(&sp_stmt, &[&candidate_pool_ids]).await {
-                for sr in sp_rows {
-                    let pid: String = sr.get(0);
-                    let prof: Option<String> = sr.get(1);
-                    let pid_trimmed = pid.trim();
-                    if let Some(norm) = prof
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| {
-                            matches!(
-                                s.as_str(),
-                                "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
-                            )
-                        })
-                    {
-                        if !pid_trimmed.is_empty() {
-                            pool_jev_profiles
-                                .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
-                        }
-                    }
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        let sp_rows = client
+            .query(&sp_stmt, &[&candidate_pool_ids])
+            .await
+            .map_err(|e| StoreError::Database(e.to_string()))?;
+        for sr in sp_rows {
+            let pid: String = sr.get(0);
+            let prof: Option<String> = sr.get(1);
+            profiles.insert(pid, prof);
+        }
+    }
+    for pid in &candidate_pool_ids {
+        if let Some(prof) = profiles.get(pid) {
+            let pid_trimmed = pid.trim();
+            if let Some(norm) = prof
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "inherit_global" | "enforce" | "downgrade_only" | "bypass_trusted"
+                    )
+                })
+            {
+                if !pid_trimmed.is_empty() {
+                    pool_jev_profiles
+                        .insert(pid_trimmed.to_owned(), serde_json::Value::String(norm));
                 }
             }
         }
@@ -398,6 +454,8 @@ pub(super) async fn load_api_key_pg_with_client(
         .map(str::to_owned);
 
     let tier_policy = serde_json::json!({
+        "access_mode": access_mode,
+        "platforms": platforms,
         "category": category,
         "group_type": group_type,
         "group_id": group_id,
@@ -604,7 +662,8 @@ pub(super) async fn ensure_billing_ops_table_pg(
     }
     client
         .batch_execute(
-            "DO $$
+            "SET LOCAL statement_timeout='2500ms';
+             DO $$
              BEGIN
                CREATE TABLE IF NOT EXISTS billing_applied_ops (
                  op_id TEXT PRIMARY KEY,
@@ -612,7 +671,13 @@ pub(super) async fn ensure_billing_ops_table_pg(
                  applied_at TEXT NOT NULL
                );
              EXCEPTION
-               WHEN duplicate_table OR unique_violation THEN NULL;
+               -- Concurrent cold starts can collide on the table's implicit
+               -- row type before PostgreSQL detects the duplicate relation.
+               WHEN duplicate_table OR duplicate_object OR unique_violation THEN
+                 IF to_regclass('billing_applied_ops') IS NULL THEN
+                   RAISE;
+                 END IF;
+                 PERFORM op_id, api_key_id, applied_at FROM billing_applied_ops LIMIT 0;
              END $$;",
         )
         .await
@@ -621,16 +686,256 @@ pub(super) async fn ensure_billing_ops_table_pg(
     Ok(())
 }
 
+// Unproven while a commit is running or after it failed. Only a confirmed
+// commit proves the client again, so an unproven one is never passed on.
+pub(super) struct BillingCheckout {
+    client: Option<deadpool_postgres::Client>,
+    proven: bool,
+    waited: std::time::Duration,
+    writer: Option<std::sync::Arc<super::request_quota::Lane>>,
+}
+
+impl BillingCheckout {
+    pub(super) async fn get(
+        pool: &deadpool_postgres::Pool,
+        writer: Option<std::sync::Arc<super::request_quota::Lane>>,
+    ) -> Result<Self, StoreError> {
+        let start = std::time::Instant::now();
+        let (client, donated) = match &writer {
+            Some(lane) => lane.checkout_settlement(pool).await?,
+            None => (
+                pool.get()
+                    .await
+                    .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?,
+                false,
+            ),
+        };
+        Ok(Self {
+            client: Some(client),
+            proven: true,
+            waited: start.elapsed(),
+            writer: writer.filter(|_| !donated),
+        })
+    }
+
+    // The journal and the accounting transaction share one client in turn.
+    fn begin(&mut self) -> Result<&mut deadpool_postgres::Client, CommitError> {
+        self.proven = false;
+        self.client.as_mut().ok_or_else(|| {
+            CommitError::Retry(StoreError::Database("billing checkout already used".into()))
+        })
+    }
+
+    /// After a cancelled commit PG may still be busy with it. Close the
+    /// connection instead of handing it to the next borrower.
+    pub(super) fn discard(self) {
+        if let Some(client) = self.client {
+            crate::db::abandon(client);
+        }
+    }
+
+    /// Read the committed keys on the client which committed them, then hand
+    /// it on. A second pool queue here would delay overlay retirement and send
+    /// more authentications through PG while the pool is already busy.
+    pub(super) async fn refresh(
+        mut self,
+        pool: &deadpool_postgres::Pool,
+        key_ids: &[String],
+    ) -> AppliedBillingBatch {
+        let usable = self.client.take().filter(|c| self.proven && !c.is_closed());
+        let Some(client) = usable else {
+            return refresh_api_keys_pg(pool, key_ids).await;
+        };
+        let (applied, client) = refresh_with_client(client, key_ids).await;
+        let Some(client) = client else {
+            return applied;
+        };
+        if client.is_closed() && !applied.refresh_failed_ids.is_empty() {
+            // The bill is durable. Only this read is repeated elsewhere.
+            drop(client);
+            return refresh_api_keys_pg(pool, key_ids).await;
+        }
+        self.client = Some(client);
+        self.release();
+        applied
+    }
+
+    /// Offer the client to a same-key waiter, or return it to the pool.
+    pub(super) fn release(mut self) {
+        if !self.proven {
+            return;
+        }
+        if let (Some(client), Some(writer)) = (self.client.take(), self.writer.take()) {
+            writer.offer_committed(client);
+        }
+    }
+}
+
+/// Why nothing of a batch was charged.
+#[derive(Debug)]
+pub(super) enum CommitError {
+    /// PG named a data or constraint problem and rolled back. One operation
+    /// may be the cause for all of them, so the batch can be halved.
+    Refused(StoreError),
+    /// A lock or statement timeout, rolled back. Somebody else holds a key, so
+    /// halving helps only between keys.
+    Busy(StoreError),
+    /// These operations, or their stored evidence, can never be charged as they
+    /// are. The rest of the batch is fine without them.
+    Invalid(Vec<String>),
+    /// Any other error PG named, with its SQLSTATE, and rolled back. It may pass
+    /// by itself. If it stays the same, treat it as `Refused`.
+    Reported(String, StoreError),
+    /// No connection, a deadlock, an unknown COMMIT, or a server which is
+    /// closing or out of resources. No operation is at fault: repeat the same ids.
+    Retry(StoreError),
+}
+
+impl From<tokio_postgres::Error> for CommitError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        let state = err.code().map(|code| code.code().to_owned());
+        let err = StoreError::Database(err.to_string());
+        let Some(code) = state else {
+            return Self::Retry(err);
+        };
+        match (code.as_str(), code.get(..2).unwrap_or_default()) {
+            ("55P03" | "57014", _) => Self::Busy(err),
+            (_, "22" | "23") => Self::Refused(err),
+            // The server, its schema or the session is at fault, never one operation.
+            // 25 has the read-only server after a failover and transaction timeouts.
+            (_, "08" | "0A" | "25" | "26" | "40" | "42" | "53" | "57" | "58") => Self::Retry(err),
+            _ => Self::Reported(code, err),
+        }
+    }
+}
+
+impl From<CommitError> for StoreError {
+    fn from(err: CommitError) -> Self {
+        match err {
+            CommitError::Refused(err)
+            | CommitError::Busy(err)
+            | CommitError::Reported(_, err)
+            | CommitError::Retry(err) => err,
+            CommitError::Invalid(ops) => {
+                Self::Database(format!("invalid billing operations: {ops:?}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Committed {
+    pub(super) keys: Vec<String>,
+    /// Reserved operations with neither a usable hold nor a ledger entry.
+    pub(super) unresolved: Vec<String>,
+}
+
+/// Checked before an operation may share a batch, and again on stored evidence.
+pub(super) fn valid_operation(op: &str, delta: &AccumulatedBillingDelta) -> bool {
+    !delta.key_id.is_empty()
+        && !delta.key_id.contains('\0')
+        && !op.contains('\0')
+        && delta.cost_usd.is_finite()
+        && (!op.starts_with("req:") || (delta.requests == 1 && delta.quota_requests_used == 1))
+}
+
+/// Commit terminal evidence on its own and return every operation whose hold
+/// carries evidence. A failed accounting transaction must not erase its own
+/// replay source, and concurrent replays cannot replace it.
+pub(super) async fn journal_billing_ops_pg(
+    ops: &[(String, AccumulatedBillingDelta)],
+    checkout: &mut BillingCheckout,
+) -> Result<HashSet<String>, CommitError> {
+    let invalid: Vec<String> = ops
+        .iter()
+        .filter(|(op, delta)| !delta.is_empty() && !valid_operation(op, delta))
+        .map(|(op, _)| op.clone())
+        .collect();
+    if !invalid.is_empty() {
+        return Err(CommitError::Invalid(invalid));
+    }
+    let mut reserved: BTreeMap<&str, &AccumulatedBillingDelta> = BTreeMap::new();
+    for (op, delta) in ops {
+        if op.starts_with("req:") && !delta.is_empty() {
+            reserved.entry(op).or_insert(delta);
+        }
+    }
+    if reserved.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut op_ids = Vec::with_capacity(reserved.len());
+    let mut key_ids = Vec::with_capacity(reserved.len());
+    let mut payloads = Vec::with_capacity(reserved.len());
+    for (&op, delta) in &reserved {
+        op_ids.push(op);
+        key_ids.push(delta.key_id.as_str());
+        payloads.push(
+            serde_json::to_string(delta).map_err(|e| CommitError::Retry(StoreError::Serde(e)))?,
+        );
+    }
+    let journal = checkout.begin()?.transaction().await?;
+    let setup = journal.batch_execute(
+        "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
+         SET LOCAL statement_timeout='3s'",
+    );
+    let write = async {
+        // Holds are always locked in op_id order, here and in the accounting.
+        let stmt = journal
+            .prepare_cached(
+                "WITH due AS MATERIALIZED (
+                    SELECT h.op_id,o.payload FROM request_quota_holds h
+                    JOIN unnest($1::text[],$2::text[],$3::text[]) AS o(op_id,key_id,payload)
+                      ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                    WHERE h.prepare_until IS NULL AND h.terminal_delta IS NULL
+                    ORDER BY h.op_id FOR UPDATE OF h
+                 ) UPDATE request_quota_holds h SET terminal_delta=due.payload,
+                     recover_after=clock_timestamp()+interval '5 seconds'
+                   FROM due WHERE h.op_id=due.op_id
+                   RETURNING h.op_id, h.api_key_id, h.terminal_delta IS NOT NULL",
+            )
+            .await?;
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids, &payloads];
+        // Only a complete set of newly journaled pairs proves the whole batch.
+        // Await the write first: a lock timeout must never queue another command.
+        let updated = journal.query(&stmt, params).await?;
+        if updated.len() == reserved.len()
+            && updated.iter().all(|row| {
+                row.get::<_, bool>(2)
+                    && reserved
+                        .get(row.get::<_, &str>(0))
+                        .is_some_and(|d| d.key_id == row.get::<_, &str>(1))
+            })
+        {
+            return Ok(updated);
+        }
+        // Evidence from an earlier attempt with an unknown COMMIT counts too.
+        let recorded = journal
+            .prepare_cached(
+                "SELECT h.op_id FROM request_quota_holds h
+                 JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                   ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                 WHERE h.terminal_delta IS NOT NULL",
+            )
+            .await?;
+        let held: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&op_ids, &key_ids];
+        journal.query(&recorded, held).await
+    };
+    let (_, rows) = tokio::try_join!(biased; setup, write)?;
+    journal.commit().await?;
+    checkout.proven = true;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+}
+
+/// Consume the journaled holds, write the ledger and debit the keys in one
+/// transaction. [`journal_billing_ops_pg`] must have committed before.
 pub(super) async fn commit_billing_ops_pg(
     pool: &deadpool_postgres::Pool,
     ops: &[(String, AccumulatedBillingDelta)],
     now_iso_str: &str,
     strong_commit: bool,
     table_ready: &AtomicBool,
-) -> Result<Vec<String>, StoreError> {
-    if ops.is_empty() {
-        return Ok(Vec::new());
-    }
+    checkout: Option<&mut BillingCheckout>,
+) -> Result<Committed, CommitError> {
     // Deduplicate by op_id in sorted order so each op_id appears at most once in `incoming`
     // and `billing_applied_ops` row locks are acquired deterministically.
     let mut deduped: BTreeMap<String, AccumulatedBillingDelta> = BTreeMap::new();
@@ -643,14 +948,112 @@ pub(super) async fn commit_billing_ops_pg(
             .or_insert_with(|| entry.clone());
     }
     if deduped.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Committed::default());
     }
 
-    let mut client = pool
-        .get()
+    // A release racing settlement must have one winner. Consume only the exact
+    // (op, key) pairs still held, in the same transaction as the op ledger,
+    // usage counters and money. A replay after release cannot debit the key.
+    let (reserved_ops, reserved_keys): (Vec<String>, Vec<String>) = deduped
+        .iter()
+        .filter(|(op, _)| op.starts_with("req:"))
+        .map(|(op, delta)| (op.clone(), delta.key_id.clone()))
+        .unzip();
+    let mut own = None;
+    let checkout = match checkout {
+        Some(checkout) => checkout,
+        None => own.insert(
+            BillingCheckout::get(pool, None)
+                .await
+                .map_err(CommitError::Retry)?,
+        ),
+    };
+    let waited = checkout.waited;
+    let client = checkout.begin()?;
+    ensure_billing_ops_table_pg(client, table_ready)
         .await
-        .map_err(|e| StoreError::Database(format!("pg pool get failed: {e}")))?;
-    ensure_billing_ops_table_pg(&client, table_ready).await?;
+        .map_err(CommitError::Retry)?;
+
+    tracing::debug!(target:"gateway_dispatch::settlement_pool", wait_us=waited.as_micros() as u64, size=deduped.len());
+    let tx = client.transaction().await?;
+    // One locked key must not hold up a whole batch for long.
+    let setup = tx.batch_execute(if strong_commit || !reserved_ops.is_empty() {
+        "SET LOCAL synchronous_commit=on; SET LOCAL lock_timeout='1s';
+         SET LOCAL statement_timeout='3s'"
+    } else {
+        "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='3s'"
+    });
+    // Prepare the accounting statements before locking any terminal rows.
+    // Keep the journal's separate synchronous commit as the replay boundary.
+    let prepare = tx.prepare_cached(APPLY_BILLING_OPS_PG_SQL);
+    // The accounting UPDATE itself guarantees no lock order.
+    let lock = tx.prepare_cached(
+        "SELECT 1 FROM api_keys WHERE id=ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE",
+    );
+    let consume = async {
+        if reserved_ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stmt = tx
+            .prepare_cached(
+                "WITH due AS MATERIALIZED (
+                    SELECT h.op_id FROM request_quota_holds h
+                    JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                      ON h.op_id=o.op_id AND h.api_key_id=o.key_id
+                    WHERE h.terminal_delta IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM api_keys k WHERE k.id=h.api_key_id AND k.deleted_at IS NULL)
+                    ORDER BY h.op_id FOR UPDATE OF h
+                 ) DELETE FROM request_quota_holds h USING due WHERE h.op_id=due.op_id
+                   RETURNING h.op_id,h.terminal_delta",
+            )
+            .await?;
+        tx.query(&stmt, &[&reserved_ops, &reserved_keys]).await
+    };
+    let (_, apply, lock, consumed) = tokio::try_join!(biased; setup, prepare, lock, consume)?;
+    let mut unresolved = Vec::new();
+    let mut accepted = HashSet::new();
+    let mut invalid = Vec::new();
+    for row in consumed {
+        let op: String = row.get(0);
+        let durable = serde_json::from_str::<AccumulatedBillingDelta>(row.get(1))
+            .ok()
+            .filter(|d| valid_operation(&op, d) && d.key_id == deduped[&op].key_id);
+        match durable {
+            Some(durable) => {
+                accepted.insert(op.clone());
+                deduped.insert(op, durable);
+            }
+            None => invalid.push(op),
+        }
+    }
+    if !invalid.is_empty() {
+        // Rolls back. The bad evidence stays with its hold for inspection.
+        return Err(CommitError::Invalid(invalid));
+    }
+    if accepted.len() < reserved_ops.len() {
+        // Another settlement deletes the hold and writes the ledger in one
+        // commit. The DELETE above waited for it, so this later snapshot
+        // tells a duplicate from an operation which was never charged.
+        let stmt = tx
+            .prepare_cached(
+                "SELECT a.op_id FROM billing_applied_ops a
+                 JOIN unnest($1::text[],$2::text[]) AS o(op_id,key_id)
+                   ON a.op_id=o.op_id AND a.api_key_id=o.key_id",
+            )
+            .await?;
+        let charged: HashSet<String> = tx
+            .query(&stmt, &[&reserved_ops, &reserved_keys])
+            .await?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        unresolved = reserved_ops
+            .iter()
+            .filter(|op| !accepted.contains(*op) && !charged.contains(*op))
+            .cloned()
+            .collect();
+    }
+    deduped.retain(|op, _| !op.starts_with("req:") || accepted.contains(op));
 
     let n = deduped.len();
     let mut op_ids = Vec::with_capacity(n);
@@ -680,99 +1083,126 @@ pub(super) async fn commit_billing_ops_pg(
                 .unwrap_or_else(|| now_iso_str.to_string()),
         );
     }
+    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+        &now_iso_str,
+        &op_ids,
+        &ids,
+        &requests,
+        &quota_requests_used,
+        &tokens_in,
+        &tokens_out,
+        &cache_read_tokens,
+        &cache_creation_tokens,
+        &costs,
+        &last_used_ats,
+    ];
 
-    let rows = if strong_commit {
-        let tx = client
-            .transaction()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let stmt = tx
-            .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[
-                    &now_iso_str,
-                    &op_ids,
-                    &ids,
-                    &requests,
-                    &quota_requests_used,
-                    &tokens_in,
-                    &tokens_out,
-                    &cache_read_tokens,
-                    &cache_creation_tokens,
-                    &costs,
-                    &last_used_ats,
-                ],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        rows
-    } else {
-        let stmt = client
-            .prepare_cached(APPLY_BILLING_OPS_PG_SQL)
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?;
-        client
-            .query(
-                &stmt,
-                &[
-                    &now_iso_str,
-                    &op_ids,
-                    &ids,
-                    &requests,
-                    &quota_requests_used,
-                    &tokens_in,
-                    &tokens_out,
-                    &cache_read_tokens,
-                    &cache_creation_tokens,
-                    &costs,
-                    &last_used_ats,
-                ],
-            )
-            .await
-            .map_err(|e| StoreError::Database(e.to_string()))?
+    // Only send the accounting statement once every key lock succeeded.
+    let started = std::time::Instant::now();
+    let keys: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&ids];
+    tx.query(&lock, keys).await?;
+    let rows = tx.query(&apply, params).await?;
+    let updated = std::time::Instant::now();
+    let debited: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
+    let unpaid: Vec<String> = {
+        let known: HashSet<&str> = debited.iter().map(String::as_str).collect();
+        op_ids
+            .iter()
+            .zip(&ids)
+            .filter(|(op, key)| accepted.contains(*op) && !known.contains(key.as_str()))
+            .map(|(op, _)| op.clone())
+            .collect()
     };
+    if !unpaid.is_empty() {
+        // Rolls back. A consumed hold without a debit would lose the charge.
+        tracing::error!(?unpaid, "consumed holds did not debit their keys");
+        return Err(CommitError::Invalid(unpaid));
+    }
+    tx.commit().await?;
+    tracing::debug!(target:"gateway_dispatch::settlement_pg", update_us=(updated-started).as_micros() as u64,commit_us=updated.elapsed().as_micros() as u64);
 
-    Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    // Only a confirmed accounting commit may service the key refresh and a
+    // same-key waiter. An ambiguous commit or the journal alone never does.
+    checkout.proven = true;
+    Ok(Committed {
+        keys: debited,
+        unresolved,
+    })
 }
 
 pub(super) async fn refresh_api_keys_pg(
     pool: &deadpool_postgres::Pool,
     key_ids: &[String],
 ) -> AppliedBillingBatch {
-    let mut refreshed = Vec::with_capacity(key_ids.len());
-    let mut refresh_failed_ids = Vec::new();
-    let client = match pool.get().await {
-        Ok(c) => c,
+    match pool.get().await {
+        Ok(client) => refresh_with_client(client, key_ids).await.0,
         Err(err) => {
             tracing::warn!(
                 error = %err,
                 "post-commit api_key pool checkout failed; billing batch already committed"
             );
-            return AppliedBillingBatch {
-                refreshed,
+            AppliedBillingBatch {
+                refreshed: Vec::new(),
                 refresh_failed_ids: key_ids.to_vec(),
-            };
+            }
         }
-    };
+    }
+}
+
+/// Begins or ends the transaction which carries the limit for PG. COMMIT also
+/// ends a transaction which has failed.
+async fn run(client: &deadpool_postgres::Client, sql: &str) -> Result<(), StoreError> {
+    client
+        .batch_execute(sql)
+        .await
+        .map_err(|e| StoreError::Database(e.to_string()))
+}
+
+/// One limit for all keys. After it, or after a panic, the client is closed and
+/// not returned: the pool would hand on its open transaction.
+/// Keys which were read in time still count: a key without a known hash makes
+/// the caller drop the cached records of every key.
+async fn refresh_with_client(
+    client: deadpool_postgres::Client,
+    key_ids: &[String],
+) -> (AppliedBillingBatch, Option<deadpool_postgres::Client>) {
+    let deadline = tokio::time::Instant::now() + crate::db::LOCKED_QUERY_TIMEOUT;
+    let begin = format!("BEGIN; {}", crate::db::LIMIT_STATEMENT_SQL);
+    let mut begun = false;
+    let mut client = Some(crate::db::InUse::new(client));
+    let mut refreshed = Vec::with_capacity(key_ids.len());
+    let mut refresh_failed_ids = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(key_ids.len());
     for id in key_ids {
         if !seen.insert(id.as_str()) {
             continue;
         }
-        match load_api_key_pg_with_client(&client, id, true).await {
-            Ok(Some(rec)) => refreshed.push(rec),
-            Ok(None) => {}
-            Err(err) => {
+        let Some(open) = client.as_deref() else {
+            refresh_failed_ids.push(id.clone());
+            continue;
+        };
+        let read = async {
+            let limit = async {
+                if begun {
+                    return Ok(());
+                }
+                run(open, &begin).await
+            };
+            // Sent together, so the limit costs no round trip of its own.
+            let load = load_api_key_pg_with_client(open, id, true);
+            let read = tokio::try_join!(biased; limit, load);
+            if read.is_err() {
+                // PG refuses everything else in a failed transaction.
+                run(open, "COMMIT").await?;
+            }
+            read.map(|((), record)| record)
+        };
+        let read = tokio::time::timeout_at(deadline, read).await;
+        begun = matches!(read, Ok(Ok(_)));
+        match read {
+            Ok(Ok(Some(rec))) => refreshed.push(rec),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
                 tracing::warn!(
                     key_id = %id,
                     error = %err,
@@ -780,10 +1210,27 @@ pub(super) async fn refresh_api_keys_pg(
                 );
                 refresh_failed_ids.push(id.clone());
             }
+            Err(_) => {
+                tracing::warn!(
+                    keys = key_ids.len(),
+                    refreshed = refreshed.len(),
+                    "post-commit api_key refresh timed out; billing batch already committed"
+                );
+                drop(client.take());
+                refresh_failed_ids.push(id.clone());
+            }
         }
     }
-    AppliedBillingBatch {
+    if begun && let Some(open) = client.as_deref() {
+        let ended = tokio::time::timeout_at(deadline, run(open, "COMMIT")).await;
+        if !matches!(ended, Ok(Ok(()))) {
+            // Every key is read. Only the connection is in doubt.
+            drop(client.take());
+        }
+    }
+    let applied = AppliedBillingBatch {
         refreshed,
         refresh_failed_ids,
-    }
+    };
+    (applied, client.map(crate::db::InUse::release))
 }

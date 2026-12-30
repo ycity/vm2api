@@ -36,7 +36,6 @@ pub use gateway_store::migrations::{
 };
 
 pub const MIGRATION_LOCK_KEY: &str = "vm2api_schema_migrations_v1";
-pub const DEFAULT_LOCK_TIMEOUT_MS: i64 = 3_000;
 pub const DEFAULT_MAX_LOCK_RETRIES: u32 = 5;
 pub const DEFAULT_LOCK_RETRY_DELAY_MS: u64 = 400;
 const ADVISORY_LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -467,6 +466,17 @@ async fn run_locked(
             "CREATE TABLE IF NOT EXISTS schema_migrations (\n        version TEXT PRIMARY KEY,\n        name TEXT,\n        checksum TEXT,\n        applied_at TEXT\n      )",
         )
         .await?;
+    // An ordinary numbered migration runs too late: the old version is already in the map.
+    if files
+        .iter()
+        .any(|f| f.name == "058_proxies_retired_for.sql")
+    {
+        client
+            .batch_execute(include_str!(
+                "../../../../migrations/compat/proxy_history.sql"
+            ))
+            .await?;
+    }
     let applied = read_ledger(client).await?;
 
     let mut results = Vec::new();
@@ -642,58 +652,58 @@ async fn apply_notx(
     res
 }
 
-/// Read-only verification (no DDL): which files are pending and whether stored checksums match.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct VerifyReport {
-    pub verified: usize,
-    pub pending: Vec<String>,
-    pub non_canonical: Vec<String>,
-}
-
-/// Standby check: wait for the same advisory lock as [`apply_migrations`] (so a leader or Node
-/// migrating right now finishes first), read the ledger, release. Fails on a checksum mismatch or
-/// a registered checksum that does not match the embedded set; never writes.
-pub async fn verify_migrations(
-    config: &StoreConfig,
-    opts: &MigrateOptions,
-) -> Result<VerifyReport> {
-    let files = load_migrations(&opts.source)?;
-    let client = connect_with_retry(config, opts).await?;
-    let key = lock_key_for(&client, opts.lock_scope).await?;
-    acquire_advisory_lock(&client, &key).await?;
-    let result = verify_locked(&client, files).await;
-    release_advisory_lock(&client, &key).await;
-    result
-}
-
-async fn verify_locked(
-    client: &tokio_postgres::Client,
-    files: Vec<MigrationFile>,
-) -> Result<VerifyReport> {
-    let exists: bool = client
-        .query_one("SELECT to_regclass('schema_migrations') IS NOT NULL", &[])
-        .await?
-        .get(0);
-    let mut report = VerifyReport::default();
-    if !exists {
-        report.pending = files.into_iter().map(|f| f.name).collect();
-        return Ok(report);
+#[tokio::test]
+async fn gateway_verifies_full_scheduler_ledger() {
+    let Some(url) = gateway_store::test_pg_url() else {
+        return;
+    };
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../migrations");
+    let files = embedded_migrations().unwrap();
+    assert_eq!(files, list_migration_files(&dir).unwrap());
+    let opts = MigrateOptions {
+        lock_scope: LockScope::Schema,
+        ..Default::default()
+    };
+    // dev shipped 055 while 050–054 were reserved for the seat branch.
+    let dev: Vec<_> = files
+        .iter()
+        .filter(|file| file.version.as_str() <= "049" || file.version == "055")
+        .cloned()
+        .collect();
+    let prefixes = std::iter::once(0)
+        .chain(41..=files.len())
+        .map(|n| &files[..n])
+        .chain(std::iter::once(dev.as_slice()));
+    for (prefix, initial) in prefixes.enumerate() {
+        let schema = format!("seat_{}_{}", std::process::id(), prefix);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; SET search_path TO {schema}"
+            ))
+            .await
+            .unwrap();
+        run_locked(&client, initial, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let added = run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let repeated = run_locked(&client, &files, &opts, &SystemClock)
+            .await
+            .unwrap();
+        let result = gateway_store::verify_pg_schema_migrations(&client, &dir, false).await;
+        client
+            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+            .await
+            .unwrap();
+        assert_eq!(added.len(), files.len() - initial.len());
+        assert!(repeated.is_empty());
+        let report = result.unwrap();
+        assert_eq!(report.verified, files.len());
+        assert!(report.pending_files.is_empty());
     }
-    let applied = read_ledger(client).await?;
-    for f in files {
-        let sums = migration_checksums(&f.sql);
-        match applied.get(&f.version) {
-            None => report.pending.push(f.name),
-            Some(stored) => {
-                if !stored.is_empty() && !sums.variants.contains(stored) {
-                    return Err(checksum_mismatch(&f, stored, &sums.canonical));
-                }
-                if stored != &sums.canonical {
-                    report.non_canonical.push(f.name);
-                }
-                report.verified += 1;
-            }
-        }
-    }
-    Ok(report)
 }

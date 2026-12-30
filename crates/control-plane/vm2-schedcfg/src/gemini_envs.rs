@@ -4,9 +4,7 @@
 //! prefs. Only the fields those two readers (and the drift check) use are produced, in Node's
 //! order, plus the identity fields; a slot-registry identity is not consulted (no registry in
 //! vm2d's Gemini path yet, see DIFFERENCES.md TOPO-05). `turn_egress_digest` (:4059, sha256 of the
-//! bound egress IP) is not produced: no scheduler-runtime reader. A JS `undefined` property
-//! (`proxy_id`, a deterministic pref fault without `unschedulable_reason`) is an absent key, the
-//! way `JSON.stringify` drops it.
+//! bound egress IP) is not produced: no scheduler-runtime reader.
 
 use crate::js::{Js, coalesce, is_nullish, or, prop, to_js_string, truthy};
 use serde_json::{Map, Value, json};
@@ -20,30 +18,23 @@ static MODEL: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"^[a-z0-9][a-z0-9._-]{0,99}$").unwrap_or_else(|e| panic!("model re: {e}"))
 });
 
-/// `DEFAULT_CONCURRENCY` (:159).
-const DEFAULT_CONCURRENCY: f64 = 20.0;
 /// `MAX_CONCURRENCY` (:158).
 const MAX_CONCURRENCY: f64 = 64.0;
 /// `DEFAULT_GEMINI_WEIGHT` (gemini/slot-prefs.mjs:19).
 const DEFAULT_GEMINI_WEIGHT: i64 = 10;
 /// `GEMINI_HARD_DOWN_STATUSES` (:3916).
 const HARD_DOWN: &[&str] = &["stopped", "dead", "error", "disabled"];
-/// `GEMINI_BLOCKING_ACCOUNT_ERROR_CODES` (gemini/slot-prefs.mjs:122).
-const BLOCKING_ACCOUNT_ERROR_CODES: &[&str] = &[
-    "gemini_oauth_client_mismatch",
-    "gemini_oauth_required",
-    "gemini_auth_failed",
-];
 
-/// `normalizeConcurrency(value, fallback)` (:439): a safe integer in 1..=64.
-fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>) -> f64 {
-    let ok = |x: f64| x.fract() == 0.0 && (1.0..=MAX_CONCURRENCY).contains(&x) && x.abs() < 9.0e15;
+fn normalize_concurrency(v: Js<'_>, fallback: Option<f64>, max: f64) -> f64 {
+    let ok = |x: f64| x.fract() == 0.0 && (1.0..=max).contains(&x) && x.abs() < 9.0e15;
     if let Some(x) = v.and_then(Value::as_f64).filter(|x| ok(*x)) {
         return x;
     }
     match fallback {
         Some(f) if ok(f) => f,
-        _ => DEFAULT_CONCURRENCY,
+        _ => vm2_core::routing::capacity::STANDARD["gemini_starter"]["max_concurrency"]
+            .as_f64()
+            .expect("standard concurrency"),
     }
 }
 
@@ -69,7 +60,13 @@ fn pick(src: &Value, keys: &[(&str, &str)]) -> Value {
 /// Map source of `model_catalog` has no JSON form (an array `model_catalog` only).
 pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
     let mut head = Map::new();
-    for k in ["state", "eligibility"] {
+    if let Some(reset) = prop(account, "reset_7d") {
+        head.insert("reset_7d".into(), reset.clone());
+    }
+    if let Some(reset) = prop(prop(account, "quota"), "reset_at") {
+        head.insert("quota".into(), json!({"reset_at":reset}));
+    }
+    for k in ["state", "eligibility", "plan", "plan_id"] {
         if let Some(s @ Value::String(v)) = prop(account, k)
             && !v.is_empty()
         {
@@ -118,11 +115,24 @@ pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
                 }
                 Value::Object(m)
             };
-            if let Some(Value::Array(ws)) = g.get("windows") {
-                json!({ "windows": ws.iter().filter(|w| truthy(Some(w))).map(|w| win(w, "id", "period", "window")).collect::<Vec<_>>() })
+            // A dedicated bucket can have a generic id. Keep the group discriminator
+            // when normalizing the host's flat buckets into nested windows.
+            let (mut group, windows) = if let Some(Value::Array(ws)) = g.get("windows") {
+                (
+                    pick(g, &[("name", "name")]),
+                    ws.iter()
+                        .filter(|w| truthy(Some(w)))
+                        .map(|w| win(w, "id", "period", "window"))
+                        .collect(),
+                )
             } else {
-                json!({ "windows": [win(g, "id", "period", "window")] })
-            }
+                (
+                    pick(g, &[("name", "group")]),
+                    vec![win(g, "id", "period", "window")],
+                )
+            };
+            group["windows"] = Value::Array(windows);
+            group
         })
         .collect();
     let catalog: Vec<Value> = list(prop(account, "model_catalog"))
@@ -145,101 +155,6 @@ pub fn project_gemini_quota_account(account: Js<'_>) -> Value {
     Value::Object(head)
 }
 
-/// `geminiAccountBlockingErrorReason(account)` (gemini/slot-prefs.mjs:133).
-fn account_blocking_error_reason(account: &Value) -> Option<&'static str> {
-    match account.get("state").and_then(Value::as_str) {
-        Some("reauth_required") => Some("reauth_required"),
-        Some("error") => {
-            let code = account
-                .get("error_code")
-                .and_then(Value::as_str)
-                .map(|s| js_trim(s).to_lowercase())
-                .unwrap_or_default();
-            if !BLOCKING_ACCOUNT_ERROR_CODES.contains(&code.as_str()) {
-                None
-            } else if code == "gemini_oauth_client_mismatch" {
-                Some("oauth_client_mismatch")
-            } else {
-                Some("reauth_required")
-            }
-        }
-        _ => None,
-    }
-}
-
-/// `geminiAccountBlockingFault(environment)` (:3957).
-fn account_blocking_fault(env: &Value) -> Option<&'static str> {
-    let account = env.get("account").filter(|a| a.is_object())?;
-    if account.get("state").and_then(Value::as_str) == Some("reauth_required") {
-        return Some("reauth_required");
-    }
-    let blocking_err = account_blocking_error_reason(account);
-    let elig = account
-        .get("eligibility")
-        .and_then(Value::as_str)
-        .map(|s| js_trim(s).to_lowercase())
-        .unwrap_or_default();
-    let blocking = elig == "verification_required"
-        || elig == "ineligible"
-        || elig == "location_unsupported"
-        || account.get("ineligible") == Some(&Value::Bool(true));
-    if blocking_err.is_none() && !blocking {
-        return None;
-    }
-    let last = env.get("last_inference");
-    if prop(last, "state").and_then(Value::as_str) == Some("completed")
-        && truthy(prop(last, "finished_at"))
-        && truthy(account.get("checked_at"))
-    {
-        let parse = |v: Js<'_>| {
-            vm2_core::jscompat_local::time::date_parse(&to_js_string(v)).unwrap_or(f64::NAN)
-        };
-        let checked = parse(account.get("checked_at"));
-        let finished = parse(prop(last, "finished_at"));
-        if checked.is_finite() && finished.is_finite() && finished >= checked {
-            return None;
-        }
-    }
-    if blocking_err.is_some() {
-        return blocking_err;
-    }
-    Some(match elig.as_str() {
-        "verification_required" => "verification_required",
-        "location_unsupported" => "location_unsupported",
-        _ => "account_ineligible",
-    })
-}
-
-/// The post-login onboarding gate of a host environment view: `None` when the environment has
-/// no `onboarding` object (every environment authorized before onboarding existed) or its
-/// onboarding completed; otherwise `onboarding_in_progress` (`pending` / `running`) or
-/// `onboarding_failed`.
-pub fn onboarding_gate(env: &Value) -> Option<&'static str> {
-    let ob = env.get("onboarding").filter(|o| o.is_object())?;
-    match ob.get("status").and_then(Value::as_str) {
-        Some("completed") => None,
-        Some("failed") => Some("onboarding_failed"),
-        _ => Some("onboarding_in_progress"),
-    }
-}
-
-/// `hasDeterministicUnschedulable(pref)` (:3983); `pref` is already `None` when falsy.
-fn has_deterministic_unschedulable(pref: Js<'_>) -> bool {
-    let u = prop(pref, "unschedulable");
-    if is_nullish(u) {
-        return false;
-    }
-    // `pref.unschedulable_reason || pref.unschedulable?.reason`, then `String(reason || '')`.
-    let r = or(prop(pref, "unschedulable_reason"), prop(u, "reason"));
-    let s = if truthy(r) {
-        to_js_string(r)
-    } else {
-        String::new()
-    };
-    !crate::telemetry::is_transient_gemini_reason(&s)
-}
-
-/// `a ?? b ?? fallback` (a nullish link falls through, including the last).
 fn nullish_or(chain: &[Js<'_>], fallback: Value) -> Value {
     chain
         .iter()
@@ -342,8 +257,12 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             (Some(_), None) => true,
             (None, _) => false,
         };
+        // API key environments have no inference path any more: they are projected as disabled
+        // and without models, so they cannot be picked, pinned or narrow other environments.
+        let retired = auth_method == "api_key";
         let models: Vec<Value> = list(env.get("models"))
             .into_iter()
+            .filter(|_| !retired)
             .filter(|m| m.as_str().is_some_and(|s| MODEL.is_match(s)))
             .collect();
         let status = env
@@ -351,50 +270,31 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             .and_then(Value::as_str)
             .map(|s| js_trim(s).to_lowercase())
             .unwrap_or_default();
-        let disabled = env.get("disabled") == Some(&Value::Bool(true))
-            || env.get("auth_state").and_then(Value::as_str) == Some("disabled");
-        let hard_down = disabled || HARD_DOWN.contains(&status.as_str());
-        let oauth_issue = auth_method == "oauth" && ctx.oauth_runtime_issue;
-        let fault = account_blocking_fault(env);
-        let gate = onboarding_gate(env);
-        let healthy = !hard_down
-            && !oauth_issue
-            && fault.is_none()
-            && gate.is_none()
-            && env.get("auth_state").and_then(Value::as_str) == Some("authorized")
-            && env.get("oauth_imported") != Some(&Value::Bool(true))
-            && env.get("models_discovered") == Some(&Value::Bool(true))
-            && !models.is_empty();
+        let disabled = retired || !crate::gemini::env_enabled(env);
+        // Only operator and host prerequisites belong here. An empty model list
+        // would otherwise be a wildcard. The engine applies credential health.
         let auth_state = env.get("auth_state");
-        let health_reason: Value = if disabled {
+        let reason = if retired {
+            json!("api_key_retired")
+        } else if disabled {
             json!("disabled")
-        } else if hard_down {
+        } else if HARD_DOWN.contains(&status.as_str()) {
             json!(format!("env_{status}"))
-        } else if oauth_issue {
-            json!("oauth_runtime_issue")
-        } else if let Some(f) = fault {
-            json!(f)
-        } else if let Some(g) = gate {
-            json!(g)
-        } else if healthy {
-            Value::Null
-        } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
-            json!(format!("auth_{}", to_js_string(auth_state)))
         } else if env.get("oauth_imported") == Some(&Value::Bool(true)) {
             json!("oauth_imported")
-        } else {
+        } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
+            json!(format!("auth_{}", to_js_string(auth_state)))
+        } else if prop(pref_ref, "schedulable") == Some(&Value::Bool(false)) {
+            json!("manual_off")
+        } else if auth_method == "oauth" && ctx.oauth_runtime_issue {
+            json!("oauth_runtime_issue")
+        } else if !truthy(auth_state)
+            || env.get("models_discovered") != Some(&Value::Bool(true))
+            || models.is_empty()
+        {
             json!("env_not_ready")
-        };
-        let det = has_deterministic_unschedulable(pref_ref);
-        let pref_off = prop(pref_ref, "schedulable") == Some(&Value::Bool(false));
-        let schedulable = healthy && (pref_ref.is_none() || (!pref_off && !det));
-        // `pref?.unschedulable_reason` may be `undefined` (absent key).
-        let reason: Option<Value> = if det {
-            prop(pref_ref, "unschedulable_reason").cloned()
-        } else if pref_off {
-            Some(json!("manual_off"))
         } else {
-            Some(health_reason.clone())
+            Value::Null
         };
         let first = |a: &[Js<'_>]| -> Value {
             a.iter()
@@ -418,6 +318,14 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
         ]);
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
+        for key in ["reset_7d", "quota_reset_at", "reset_at"] {
+            if let Some(reset) = env.get(key) {
+                m.insert(key.into(), reset.clone());
+            }
+        }
+        if let Some(generation) = env.get("credential_generation") {
+            m.insert("credential_generation".into(), generation.clone());
+        }
         if let Some(p) = env.get("proxy_id") {
             m.insert("proxy_id".into(), p.clone());
         }
@@ -489,6 +397,7 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             crate::js::n(normalize_concurrency(
                 env.get("max_concurrency"),
                 default_conc,
+                MAX_CONCURRENCY,
             )),
         );
         m.insert(
@@ -496,7 +405,19 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             crate::js::n(normalize_concurrency(
                 env.get("max_sessions"),
                 default_sessions,
+                256.0,
             )),
+        );
+        // Old hosts always projected the global session value; only concurrency was editable.
+        m.insert(
+            "concurrency_override".into(),
+            env.get("concurrency_override")
+                .cloned()
+                .unwrap_or_else(|| json!(env["max_concurrency"].is_number())),
+        );
+        m.insert(
+            "max_sessions_override".into(),
+            json!(env["max_sessions_override"] == true),
         );
         m.insert("models".into(), Value::Array(models));
         m.insert(
@@ -504,13 +425,8 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             project_gemini_quota_account(env.get("account")),
         );
         m.insert("enabled".into(), json!(!disabled));
-        m.insert("healthy".into(), json!(healthy));
-        m.insert("health_reason".into(), health_reason);
-        m.insert("runtime_unschedulable_reason".into(), Value::Null);
-        m.insert("schedulable".into(), json!(schedulable));
-        if let Some(r) = reason {
-            m.insert("unschedulable_reason".into(), r);
-        }
+        m.insert("schedulable".into(), json!(reason.is_null()));
+        m.insert("unschedulable_reason".into(), reason);
         m.insert("proxy_ready".into(), json!(proxy_ready));
         m.insert("license_ok".into(), json!(lic));
         for k in ["kernel_busy", "memory_pressure", "circuit_open"] {
@@ -524,74 +440,16 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
                 m.insert(k.into(), crate::js::n(x));
             }
         }
-        let cached = Value::Object(m);
-        out.push(overlay_prefs(cached, pref_ref));
+        if let Some(w) = prop(pref_ref, "weight").filter(|w| !w.is_null()) {
+            m.insert("weight".into(), w.clone());
+        }
+        out.push(Value::Object(m));
     }
     out
 }
 
-/// The `listEnvironments()` overlay (:4732) for one cached environment (no slot registry).
-fn overlay_prefs(env: Value, pref: Js<'_>) -> Value {
-    let Some(pref) = pref else {
-        return env;
-    };
-    let e = Some(&env);
-    let det = has_deterministic_unschedulable(Some(pref));
-    let runtime_reason = prop(e, "runtime_unschedulable_reason").filter(|r| truthy(Some(r)));
-    let base_healthy = prop(e, "healthy") != Some(&Value::Bool(false))
-        && prop(e, "enabled") != Some(&Value::Bool(false))
-        && runtime_reason.is_none();
-    let pref_off = prop(Some(pref), "schedulable") == Some(&Value::Bool(false));
-    let schedulable = base_healthy && !pref_off && !det;
-    // `pref.unschedulable_reason` may be `undefined` (absent key).
-    let reason: Option<Value> = if det {
-        prop(Some(pref), "unschedulable_reason").cloned()
-    } else if pref_off {
-        Some(json!("manual_off"))
-    } else if let Some(r) = runtime_reason {
-        Some(r.clone())
-    } else if prop(e, "enabled") == Some(&Value::Bool(false)) {
-        Some(json!("disabled"))
-    } else if prop(e, "healthy") == Some(&Value::Bool(false)) {
-        Some(
-            [prop(e, "health_reason"), prop(e, "unschedulable_reason")]
-                .into_iter()
-                .find(|v| truthy(*v))
-                .flatten()
-                .cloned()
-                .unwrap_or(json!("env_not_ready")),
-        )
-    } else if prop(e, "schedulable") == Some(&Value::Bool(false)) {
-        Some(
-            prop(e, "unschedulable_reason")
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-                .unwrap_or(json!("schedulable_false")),
-        )
-    } else {
-        Some(Value::Null)
-    };
-    let mut m = match env {
-        Value::Object(m) => m,
-        other => return other,
-    };
-    if let Some(w) = prop(Some(pref), "weight").filter(|w| !w.is_null()) {
-        m.insert("weight".into(), w.clone());
-    }
-    m.insert("schedulable".into(), json!(schedulable));
-    match reason {
-        Some(r) => {
-            m.insert("unschedulable_reason".into(), r);
-        }
-        None => {
-            m.shift_remove("unschedulable_reason");
-        }
-    }
-    Value::Object(m)
-}
-
 #[cfg(test)]
-mod onboarding_gate_tests {
+mod gemini_env_tests {
     use super::*;
 
     fn project(envs: &[Value]) -> Vec<Value> {
@@ -626,42 +484,84 @@ mod onboarding_gate_tests {
     }
 
     #[test]
+    fn projection_preserves_shared_weekly_priority_over_dedicated_and_short_windows() {
+        let now = 1_800_000_000_000u64;
+        let weekly = now + 84 * 3_600_000;
+        let mut raw = env("grouped", None);
+        raw["account"]["quota_groups"] = json!([
+            {"name":"Claude", "windows":[{"id":"other-weekly", "reset_at":now+3_600_000}]},
+            {"group":"Gemini", "id":"shared-weekly", "reset_at":weekly}
+        ]);
+        let mut direct = env("explicit", None);
+        direct["account"]["reset_7d"] = json!(weekly);
+        direct["account"]["quotas"] = json!([{"model":"gemini-3-flash", "reset_at":now+3_600_000}]);
+        let levels = project(&[raw, direct])
+            .iter()
+            .map(|e| crate::tier::gemini_schedule_level_at(Some(e), None, None, now as f64, true).0)
+            .collect::<Vec<_>>();
+        assert_eq!(levels, [4.0, 4.0]);
+    }
+
+    #[test]
+    fn authorized_environment_without_proxy_fails_proxy_admission() {
+        let mut unbound = env("gemini-unbound", None);
+        unbound["proxy_id"] = Value::Null;
+        let projected = project(&[unbound]);
+        assert_eq!(projected[0]["enabled"], true);
+        let telemetry = crate::telemetry::gemini_update(&projected[0], None).unwrap();
+        assert_eq!(telemetry["proxy_ready"], false);
+    }
+
+    #[test]
     fn legacy_authorized_environment_without_onboarding_stays_schedulable() {
-        let out = project(&[env("gemini-legacy", None)]);
-        assert_eq!(out[0]["healthy"], json!(true));
+        let mut unverified = env("gemini-unverified", None);
+        unverified["auth_state"] = json!("unverified");
+        let out = project(&[env("gemini-legacy", None), unverified]);
+        assert!(out[0].get("healthy").is_none());
         assert_eq!(out[0]["schedulable"], json!(true));
-        assert_eq!(onboarding_gate(&env("x", None)), None);
+        let telemetry = crate::telemetry::gemini_update(&out[1], None).unwrap();
+        assert_eq!(telemetry["schedulable"], false);
+        assert_eq!(telemetry["unschedulable_reason"], "auth_unverified");
     }
 
     #[test]
-    fn pending_running_and_failed_onboarding_gate_scheduling() {
-        for (status, reason) in [
-            ("pending", "onboarding_in_progress"),
-            ("running", "onboarding_in_progress"),
-            ("failed", "onboarding_failed"),
-        ] {
-            let out = project(&[env("gemini-new", Some(json!({ "status": status })))]);
-            assert_eq!(out[0]["healthy"], json!(false), "{status}");
-            assert_eq!(out[0]["schedulable"], json!(false), "{status}");
-            assert_eq!(out[0]["health_reason"], json!(reason), "{status}");
-            assert_eq!(out[0]["unschedulable_reason"], json!(reason), "{status}");
-        }
+    fn api_key_environment_is_disabled_and_does_not_narrow_oauth_models() {
+        let oauth = env("g-oauth", None);
+        let mut key = env("g-key", None);
+        key["auth_method"] = json!("api_key");
+        key["models"] = json!(["gemini-3-flash", "gemini-only-on-key"]);
+        let out = project(&[oauth, key]);
+        assert_eq!(out[1]["schedulable"], false);
+        assert_eq!(out[1]["unschedulable_reason"], "api_key_retired");
+        let snapshot = crate::build_config_snapshot(&crate::TopologyInput {
+            gemini_envs: out,
+            ..Default::default()
+        })
+        .snapshot;
+        let node = |key: &str| {
+            snapshot["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .find(|n| n["node_key"] == key)
+                .expect("node")
+        };
+        assert_eq!(node("gemini_env:g-key")["enabled"], false);
+        assert_eq!(node("gemini_env:g-oauth")["enabled"], true);
+        assert!(node("gemini_env:g-oauth").get("model_allowlist").is_none());
     }
 
     #[test]
-    fn completed_onboarding_releases_the_gate() {
-        let out = project(&[env("gemini-done", Some(json!({ "status": "completed" })))]);
-        assert_eq!(out[0]["healthy"], json!(true));
-        assert_eq!(out[0]["schedulable"], json!(true));
-    }
-
-    #[test]
-    fn telemetry_update_reports_the_gate_reason() {
-        let out = project(&[env("gemini-new", Some(json!({ "status": "failed" })))]);
-        let update = crate::telemetry::gemini_update(&out[0], &|_: &str| false, None)
-            .expect("telemetry update");
-        assert_eq!(update["schedulable"], json!(false));
-        assert_eq!(update["unschedulable_reason"], json!("onboarding_failed"));
+    fn onboarding_and_account_metadata_are_not_admission_verdicts() {
+        let mut env = env("g1", Some(json!({"status":"failed"})));
+        env["account"] = json!({"state":"reauth_required","eligibility":"ineligible"});
+        let mut projected = project(&[env]);
+        assert_eq!(projected[0]["schedulable"], true);
+        projected[0]["healthy"] = json!(false);
+        projected[0]["health_reason"] = json!("account_ineligible");
+        let telemetry = crate::telemetry::gemini_update(&projected[0], None).unwrap();
+        assert_eq!(telemetry["schedulable"], true);
+        assert!(telemetry["unschedulable_reason"].is_null());
     }
 
     #[test]

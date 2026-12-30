@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type {
   OpenAiDegradedConfig,
   PluginDetail,
   PluginRunRecord,
-  PluginSlotState,
+  ProbeQuestion,
 } from '@/types/panel-plugins'
+import { isClaudeTranslation } from '@/types/panel-plugins'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -19,11 +19,12 @@ import {
   Save,
   Server,
   ShieldAlert,
-  Unlock,
+  Timer,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { fmtAgo, fmtExpiresAt } from '@/lib/format'
+import { fmtAgo, fmtExpiresAt, fmtIn } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { useNow } from '@/hooks/use-now'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -33,6 +34,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -45,9 +47,16 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
+import { Segmented } from '@/components/choice-tiles'
 import { PageHeader } from '@/components/page-header'
 import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
+import { ClaudeTranslationPanel } from './claude-translation'
+import { DegradedProxyPool } from './degraded-proxy-pool'
+import { DubiasFingerprintPanel } from './dubias-panel'
+import { PelicanBicyclePanel } from './pelican-panel'
+import { ProbeAudioPanel } from './probe-audio'
 import {
   pluginDetailQueryOptions,
   pluginsListQueryOptions,
@@ -55,6 +64,20 @@ import {
   runPlugin,
   updatePlugin,
 } from './queries'
+import { SlotList } from './slot-list'
+import {
+  INTERVAL_PRESETS,
+  MAX_INTERVAL_SEC,
+  MIN_INTERVAL_SEC,
+  SLOT_FILTERS,
+  countSlotGroups,
+  filterSlots,
+  fmtIntervalSec,
+  intervalChoice,
+  intervalError,
+  type IntervalChoice,
+  type SlotFilter,
+} from './slot-view'
 
 function PluginsPageSkeleton() {
   return (
@@ -66,79 +89,12 @@ function PluginsPageSkeleton() {
   )
 }
 
-function DegradationStatusPill({ slot }: { slot: PluginSlotState }) {
-  if (slot.status === 'degraded') {
-    return (
-      <span
-        data-slot-degradation='degraded'
-        className='inline-flex items-center gap-1 rounded-full border border-[color:color-mix(in_oklch,var(--status-bad)_35%,transparent)] bg-[color:var(--status-bad-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[color:var(--status-bad)]'
-      >
-        degraded
-      </span>
-    )
-  }
-  if (slot.status === 'normal') {
-    return (
-      <span
-        data-slot-degradation='normal'
-        className='inline-flex items-center gap-1 rounded-full border border-[color:color-mix(in_oklch,var(--status-ok)_35%,transparent)] bg-[color:var(--status-ok-bg)] px-2 py-0.5 font-mono text-xs font-semibold text-[color:var(--status-ok)]'
-      >
-        normal
-      </span>
-    )
-  }
-  return (
-    <span
-      data-slot-degradation='unknown'
-      className='inline-flex items-center rounded-full border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-xs text-muted-foreground'
-    >
-      未探测
-    </span>
-  )
-}
-
-function detectionSourceLabel(source?: string | null): string | null {
-  switch (source) {
-    case 'passive':
-      return '被动流量'
-    case 'audio_probe':
-      return '音频探针'
-    case 'manual_recover':
-      return '手动恢复'
-    default:
-      return source || null
-  }
-}
-
-function formatSignalChips(slot: PluginSlotState): string[] {
-  const sig = slot.last_signals
-  if (!sig) return []
-  const out: string[] = []
-  if (sig.safety_buffering_enabled === true) {
-    out.push('safety_buffering=true')
-  } else if (sig.safety_buffering_enabled === false) {
-    out.push('safety_buffering=false')
-  } else if (
-    slot.detection_source === 'passive' &&
-    'safety_buffering_enabled' in sig
-  ) {
-    out.push('safety_buffering=缺失')
-  }
-  if (typeof sig.observed_top_p === 'number') {
-    out.push(`top_p=${sig.observed_top_p}`)
-  }
-  if (sig.transport) {
-    out.push(sig.transport)
-  }
-  return out
-}
-
 function triggerLabel(kind: string): string {
   switch (kind) {
     case 'scheduled':
       return '定时'
     case 'manual':
-      return '手动全量'
+      return '手动批量'
     case 'single':
       return '单槽探测'
     default:
@@ -146,24 +102,17 @@ function triggerLabel(kind: string): string {
   }
 }
 
-function formatProxyLabel(slot: PluginSlotState): string {
-  if (!slot.proxy_host) return slot.proxy_id || '未绑定'
-  const base = slot.proxy_port
-    ? `${slot.proxy_host}:${slot.proxy_port}`
-    : slot.proxy_host
-  return slot.proxy_label ? `${base} (${slot.proxy_label})` : base
-}
-
 type ConfigDraft = {
   interval_sec: string
   model: string
   degraded_threshold: string
   max_busy_retries: string
-  auto_promote_enabled: boolean
-  auto_promote_level: string
   auto_switch_proxy: boolean
   passive_detect_enabled: boolean
   restrict_on_degraded: boolean
+  test_question_on_normal: boolean
+  useCustomQuestion: boolean
+  question: ProbeQuestion
 }
 
 function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
@@ -172,19 +121,25 @@ function configToDraft(cfg: OpenAiDegradedConfig): ConfigDraft {
     model: cfg.model,
     degraded_threshold: String(cfg.degraded_threshold),
     max_busy_retries: String(cfg.max_busy_retries),
-    auto_promote_enabled: cfg.auto_promote_enabled,
-    auto_promote_level: String(cfg.auto_promote_level),
     auto_switch_proxy: cfg.auto_switch_proxy,
     passive_detect_enabled: cfg.passive_detect_enabled ?? true,
     restrict_on_degraded: cfg.restrict_on_degraded ?? true,
+    test_question_on_normal: cfg.test_question_on_normal ?? false,
+    useCustomQuestion: Boolean(cfg.custom_question),
+    question: cfg.custom_question ?? { name: '', prompt: '', answer: '' },
   }
 }
 
 function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   const qc = useQueryClient()
+  const now = useNow(30_000)
   const [draft, setDraft] = useState<ConfigDraft>(() =>
     configToDraft(plugin.config)
   )
+  const [customOpen, setCustomOpen] = useState(
+    () => intervalChoice(plugin.config.interval_sec) === 'custom'
+  )
+  const [slotFilter, setSlotFilter] = useState<SlotFilter>('all')
   const [probingVmId, setProbingVmId] = useState<string | null>(null)
   const [recoveringVmId, setRecoveringVmId] = useState<string | null>(null)
 
@@ -223,6 +178,38 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     },
   })
 
+  const intervalMutation = useMutation({
+    mutationFn: (interval_sec: number) =>
+      updatePlugin(plugin.id, { config: { interval_sec } }),
+    onSuccess: (updated) => {
+      qc.setQueryData(['panel', 'plugins', plugin.id, 50], updated)
+      invalidateAll()
+      toast.success(
+        `定时间隔已改为 ${fmtIntervalSec(updated.config.interval_sec)}`
+      )
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || '保存定时间隔失败')
+    },
+  })
+
+  const scheduledProbeMutation = useMutation({
+    mutationFn: (scheduled_probe_enabled: boolean) =>
+      updatePlugin(plugin.id, { config: { scheduled_probe_enabled } }),
+    onSuccess: (updated) => {
+      qc.setQueryData(['panel', 'plugins', plugin.id, 50], updated)
+      invalidateAll()
+      toast.success(
+        (updated.config.scheduled_probe_enabled ?? true)
+          ? '定时检测已开启'
+          : '定时检测已关闭（被动检测和手动测试仍可用）'
+      )
+    },
+    onError: (err: Error) => {
+      toast.error(err.message || '切换定时检测状态失败')
+    },
+  })
+
   const runMutation = useMutation({
     mutationFn: (vmId?: string) => runPlugin(plugin.id, vmId),
     onMutate: (vmId) => {
@@ -231,8 +218,14 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     onSuccess: (res) => {
       invalidateAll()
       const r = res.run
+      if (r.total === 0) {
+        toast.info(
+          '没有需要检测的账号：运行中的账号都正常且未受限。正常账号可单独测试'
+        )
+        return
+      }
       toast.success(
-        `探测完成：共 ${r.total}，normal ${r.normal_count}，degraded ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
+        `探测完成：共 ${r.total}，正常 ${r.normal_count}，降智信号 ${r.degraded_count}，错误 ${r.error_count}${r.switched_count > 0 ? `，切代理 ${r.switched_count}` : ''}`
       )
     },
     onError: (err: Error) => {
@@ -260,29 +253,43 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
     },
   })
 
-  const handleSaveConfig = () => {
-    const interval_sec = Number(draft.interval_sec)
-    const degraded_threshold = Number(draft.degraded_threshold)
-    const max_busy_retries = Number(draft.max_busy_retries)
-    const auto_promote_level = Number(draft.auto_promote_level)
-    if (
-      !Number.isInteger(interval_sec) ||
-      interval_sec < 60 ||
-      interval_sec > 86400
-    ) {
-      toast.error('检测间隔必须为 60 到 86400 秒之间的整数')
+  const savedChoice = intervalChoice(plugin.config.interval_sec)
+  const selectedChoice: IntervalChoice = customOpen ? 'custom' : savedChoice
+  const customErr = customOpen ? intervalError(draft.interval_sec) : null
+
+  const handleIntervalChoice = (next: IntervalChoice) => {
+    if (next === 'custom') {
+      setCustomOpen(true)
       return
     }
+    setCustomOpen(false)
+    setDraft((d) => ({ ...d, interval_sec: next }))
+    if (Number(next) !== plugin.config.interval_sec) {
+      intervalMutation.mutate(Number(next))
+    }
+  }
+
+  const handleSaveCustomInterval = () => {
+    if (customErr) {
+      toast.error(`自定义间隔：${customErr}`)
+      return
+    }
+    intervalMutation.mutate(Number(draft.interval_sec))
+  }
+
+  const handleSaveConfig = () => {
+    const degraded_threshold = Number(draft.degraded_threshold)
+    const max_busy_retries = Number(draft.max_busy_retries)
     if (!draft.model.trim()) {
       toast.error('探测模型不能为空')
       return
     }
     if (
       !Number.isInteger(degraded_threshold) ||
-      degraded_threshold < 1 ||
+      degraded_threshold < 3 ||
       degraded_threshold > 20
     ) {
-      toast.error('连续降级切代理阈值必须为 1 到 20 之间的整数')
+      toast.error('降智信号阈值必须为 3 到 20 之间的整数')
       return
     }
     if (
@@ -293,21 +300,23 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
       toast.error('繁忙重试次数必须为 0 到 10 之间的整数')
       return
     }
-    if (
-      !Number.isInteger(auto_promote_level) ||
-      auto_promote_level < 1 ||
-      auto_promote_level > 10
-    ) {
-      toast.error('正常提升等级必须为 1 到 10 之间的整数')
+    const custom_question = draft.useCustomQuestion
+      ? {
+          name: draft.question.name.trim(),
+          prompt: draft.question.prompt.trim(),
+          answer: draft.question.answer.trim(),
+        }
+      : null
+    if (custom_question && Object.values(custom_question).some((v) => !v)) {
+      toast.error('请填写题名、题干和预期答案')
       return
     }
     saveConfigMutation.mutate({
-      interval_sec,
+      test_question_on_normal: draft.test_question_on_normal,
+      custom_question,
       model: draft.model.trim(),
       degraded_threshold,
       max_busy_retries,
-      auto_promote_enabled: draft.auto_promote_enabled,
-      auto_promote_level,
       auto_switch_proxy: draft.auto_switch_proxy,
       passive_detect_enabled: draft.passive_detect_enabled,
       restrict_on_degraded: draft.restrict_on_degraded,
@@ -315,10 +324,17 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   }
 
   const handleResetDefaults = () => {
-    setDraft(configToDraft(plugin.default_config))
+    const def = configToDraft(plugin.default_config)
+    setDraft((d) => ({ ...def, interval_sec: d.interval_sec }))
   }
 
   const isBusy = plugin.running || runMutation.isPending
+  const scheduledProbeEnabled = plugin.config.scheduled_probe_enabled ?? true
+  const threshold = plugin.config.degraded_threshold
+  const groupCounts = countSlotGroups(plugin.slots)
+  const visibleSlots = filterSlots(plugin.slots, slotFilter)
+  const targetCount = plugin.scheduled_target_count ?? 0
+  const nextRunAt = plugin.next_scheduled_run_at ?? null
 
   return (
     <div className='space-y-4'>
@@ -334,13 +350,13 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
               <Badge variant='secondary' className='font-mono text-[11px]'>
                 v{plugin.version}
               </Badge>
-              {plugin.config.passive_detect_enabled ? (
+              {plugin.enabled && plugin.config.passive_detect_enabled ? (
                 <Badge className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'>
                   实时被动检测已开
                 </Badge>
               ) : null}
               {plugin.running ? (
-                <Badge className='bg-amber-500/15 text-amber-600 dark:text-amber-300'>
+                <Badge className='bg-amber-500/15 text-amber-700 dark:text-amber-300'>
                   运行中
                 </Badge>
               ) : null}
@@ -354,7 +370,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 htmlFor='plugin-enabled-switch'
                 className='cursor-pointer text-xs text-muted-foreground'
               >
-                {plugin.enabled ? '已启用定时探针' : '定时探针已停用'}
+                {plugin.enabled ? '插件已启用' : '插件已停用'}
               </Label>
               <Switch
                 id='plugin-enabled-switch'
@@ -366,10 +382,16 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <Button
               size='sm'
               onClick={() => runMutation.mutate(undefined)}
-              disabled={isBusy}
+              disabled={isBusy || !plugin.enabled}
+              loading={probingVmId === '__all__'}
+              title={
+                plugin.enabled
+                  ? '测试降级、受限和未探测的运行中槽位；正常槽位请单独测试'
+                  : '插件已停用，请先启用后再执行探测'
+              }
             >
               <Play className='size-3.5' />
-              {probingVmId === '__all__' ? '探测中...' : '立即运行'}
+              手动批量测试
             </Button>
             <Button size='sm' variant='outline' onClick={invalidateAll}>
               <RefreshCw className='size-3.5' />
@@ -378,7 +400,162 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
           </div>
         </CardHeader>
 
-        <CardContent>
+        <CardContent className='space-y-4'>
+          <section
+            aria-labelledby='sched-heading'
+            className='space-y-3 rounded-lg border bg-muted/20 p-3 sm:p-4'
+            data-slot='schedule-panel'
+          >
+            <div className='flex flex-wrap items-start justify-between gap-2'>
+              <div className='space-y-0.5'>
+                <h3
+                  id='sched-heading'
+                  className='flex items-center gap-1.5 text-sm font-medium'
+                >
+                  <Timer
+                    className='size-4 text-muted-foreground'
+                    aria-hidden='true'
+                  />
+                  定时检测间隔
+                </h3>
+                <p className='text-xs text-muted-foreground'>
+                  {scheduledProbeEnabled
+                    ? '定时和批量检测只测降级、受限和未探测的账号；正常账号请单独测试。'
+                    : '已关闭定时探测，仅保留实时被动流量检测和手动测试；重新开启后按下方间隔继续运行。'}
+                </p>
+              </div>
+              <div className='flex flex-wrap items-center gap-x-4 gap-y-2'>
+                <dl className='flex flex-wrap gap-x-4 gap-y-1 text-xs'>
+                  <div className='flex items-center gap-1'>
+                    <dt className='text-muted-foreground'>下次定时</dt>
+                    <dd
+                      className='font-medium tabular-nums'
+                      data-slot='next-scheduled-run'
+                      title={
+                        scheduledProbeEnabled && nextRunAt
+                          ? fmtExpiresAt(nextRunAt)
+                          : undefined
+                      }
+                    >
+                      {!plugin.enabled
+                        ? '已停用'
+                        : !scheduledProbeEnabled
+                          ? '已关闭'
+                          : nextRunAt
+                            ? fmtIn(nextRunAt, now)
+                            : '—'}
+                    </dd>
+                  </div>
+                  <div className='flex items-center gap-1'>
+                    <dt className='text-muted-foreground'>本轮将检测</dt>
+                    <dd
+                      className='font-medium tabular-nums'
+                      data-slot='scheduled-target-count'
+                    >
+                      {targetCount} 个
+                    </dd>
+                  </div>
+                </dl>
+                <div className='flex items-center gap-2 rounded-md border bg-background px-2.5 py-1'>
+                  <Label
+                    htmlFor='scheduled-probe-switch'
+                    className='cursor-pointer text-xs text-muted-foreground'
+                  >
+                    {scheduledProbeEnabled ? '定时检测已开' : '定时检测已关'}
+                  </Label>
+                  <Switch
+                    id='scheduled-probe-switch'
+                    checked={scheduledProbeEnabled}
+                    disabled={scheduledProbeMutation.isPending}
+                    onCheckedChange={(checked) =>
+                      scheduledProbeMutation.mutate(checked)
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+            <div className='flex flex-wrap items-center gap-2'>
+              <Segmented<IntervalChoice>
+                label='定时检测间隔'
+                value={selectedChoice}
+                onChange={handleIntervalChoice}
+                disabled={!scheduledProbeEnabled || intervalMutation.isPending}
+                itemClassName='h-11 xl:h-7'
+                options={[
+                  ...INTERVAL_PRESETS.map((p) => ({
+                    value: p.value as IntervalChoice,
+                    label: p.label,
+                  })),
+                  { value: 'custom', label: '自定义' },
+                ]}
+              />
+              {intervalMutation.isPending ? (
+                <span
+                  className='text-xs text-muted-foreground'
+                  aria-live='polite'
+                >
+                  保存中…
+                </span>
+              ) : null}
+            </div>
+            <Collapsible open={customOpen} onOpenChange={setCustomOpen}>
+              <CollapsibleContent className='pt-1'>
+                <div className='flex flex-wrap items-start gap-2'>
+                  <div className='space-y-1'>
+                    <Label htmlFor='cfg-interval' className='text-xs'>
+                      自定义间隔（秒）
+                    </Label>
+                    <Input
+                      id='cfg-interval'
+                      type='number'
+                      inputMode='numeric'
+                      min={MIN_INTERVAL_SEC}
+                      max={MAX_INTERVAL_SEC}
+                      className='h-8 w-36'
+                      value={draft.interval_sec}
+                      disabled={
+                        !scheduledProbeEnabled || intervalMutation.isPending
+                      }
+                      aria-invalid={customErr ? true : undefined}
+                      aria-describedby='cfg-interval-hint'
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          interval_sec: e.target.value,
+                        }))
+                      }
+                    />
+                    <p
+                      id='cfg-interval-hint'
+                      className={cn(
+                        'text-[11px]',
+                        customErr ? 'text-destructive' : 'text-muted-foreground'
+                      )}
+                    >
+                      {customErr ??
+                        `范围 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 秒，当前 ${fmtIntervalSec(plugin.config.interval_sec)}`}
+                    </p>
+                  </div>
+                  <Button
+                    size='sm'
+                    variant='outline'
+                    className='mt-5'
+                    onClick={handleSaveCustomInterval}
+                    disabled={
+                      !scheduledProbeEnabled ||
+                      !!customErr ||
+                      Number(draft.interval_sec) === plugin.config.interval_sec
+                    }
+                    loading={intervalMutation.isPending}
+                  >
+                    <Save className='size-3.5' />
+                    应用
+                  </Button>
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
+          </section>
+
           <div className='grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6'>
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
@@ -396,39 +573,52 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <CheckCircle2 className='size-3.5 text-[color:var(--status-ok)]' />
-                normal
+                正常
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-ok)] tabular-nums'>
-                {plugin.stats.normal}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-ok)] tabular-nums'
+                data-stat='normal'
+              >
+                {groupCounts.normal}
               </div>
             </div>
 
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <AlertTriangle className='size-3.5 text-[color:var(--status-bad)]' />
-                degraded
+                降级
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-bad)] tabular-nums'>
-                {plugin.stats.degraded}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-bad)] tabular-nums'
+                data-stat='degraded'
+                title='不含受限账号；受限账号单独计入「受限」'
+              >
+                {groupCounts.degraded}
               </div>
             </div>
 
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <ShieldAlert className='size-3.5 text-[color:var(--status-warn)]' />
-                受限槽位
+                受限
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-warn)] tabular-nums'>
-                {plugin.stats.restricted ?? 0}
+              <div
+                className='mt-1 font-mono text-lg font-semibold text-[color:var(--status-warn)] tabular-nums'
+                data-stat='restricted'
+              >
+                {groupCounts.restricted}
               </div>
             </div>
 
             <div className='rounded-lg border px-3 py-2'>
               <div className='text-xs text-muted-foreground'>
-                未探测 / 瞬时错误
+                模型未探测 / 瞬时错误
               </div>
-              <div className='mt-1 font-mono text-lg font-semibold tabular-nums'>
-                {plugin.stats.unknown}
+              <div
+                className='mt-1 font-mono text-lg font-semibold tabular-nums'
+                data-stat='unknown'
+              >
+                {groupCounts.unknown}
                 {plugin.stats.with_error > 0 ? (
                   <span className='ml-1.5 text-xs font-normal text-[color:var(--status-warn)]'>
                     ({plugin.stats.with_error} 错)
@@ -440,7 +630,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             <div className='rounded-lg border px-3 py-2'>
               <div className='flex items-center gap-1.5 text-xs text-muted-foreground'>
                 <Clock className='size-3.5' />
-                上次全量运行
+                上次批量运行
               </div>
               <div
                 className='mt-1 truncate text-sm font-medium'
@@ -463,189 +653,91 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
             槽位探测状态 ({plugin.slots.length})
           </TabsTrigger>
           <TabsTrigger value='config'>插件配置</TabsTrigger>
+          <TabsTrigger value='audio'>检测音频</TabsTrigger>
           <TabsTrigger value='runs'>
             运行历史 ({plugin.runs.length})
           </TabsTrigger>
         </TabsList>
 
         <TabsContent value='slots'>
-          <Card>
-            <CardHeader className='pb-3'>
-              <CardTitle className='text-sm'>OpenAI / Codex 槽位状态</CardTitle>
-              <CardDescription>
-                结合上游实时流量指纹（x-codex-safety-buffering / top_p）与静音
-                0.1s 16kHz WAV 音频探针识别降级；连续达阈值置入受限状态后，常规
-                API Key 自动跳过，测试与生图密钥不受影响，可随时手动恢复。
-              </CardDescription>
+          <Card className='gap-4 overflow-hidden pb-0'>
+            <CardHeader className='gap-3'>
+              <div className='space-y-1'>
+                <CardTitle className='text-sm'>
+                  OpenAI / Codex 槽位状态
+                </CardTitle>
+                <CardDescription className='text-xs leading-5'>
+                  业务响应、音频和答题共用计数，连续命中 {threshold}{' '}
+                  次降智信号才判为降级。降级或受限账号须在同一轮通过音频和答题才能自动恢复。
+                </CardDescription>
+              </div>
+              {plugin.slots.length > 0 ? (
+                <div
+                  role='group'
+                  aria-label='按状态筛选槽位'
+                  className='-mx-1 flex flex-wrap items-center gap-1'
+                >
+                  {SLOT_FILTERS.map((f) => {
+                    const on = slotFilter === f.value
+                    return (
+                      <button
+                        key={f.value}
+                        type='button'
+                        aria-pressed={on}
+                        data-slot-filter={f.value}
+                        onClick={() => setSlotFilter(f.value)}
+                        className={cn(
+                          'inline-flex h-11 min-w-11 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors outline-none xl:h-8',
+                          'hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring active:bg-accent',
+                          on
+                            ? 'border-select-border bg-select-surface font-medium text-select-fg'
+                            : 'border-transparent text-muted-foreground'
+                        )}
+                      >
+                        {f.label}
+                        <span className='tabular-nums'>
+                          {groupCounts[f.value]}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : null}
             </CardHeader>
             <CardContent className='p-0'>
               {plugin.slots.length === 0 ? (
                 <div className='px-6 py-8 text-center text-sm text-muted-foreground'>
                   当前没有 OpenAI / Codex 槽位
                 </div>
-              ) : (
-                <div className='overflow-x-auto'>
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>槽位</TableHead>
-                        <TableHead>代理</TableHead>
-                        <TableHead>调度等级</TableHead>
-                        <TableHead>降级状态</TableHead>
-                        <TableHead>连续降级</TableHead>
-                        <TableHead>最近探测详情 / 瞬时错误</TableHead>
-                        <TableHead>最近动作</TableHead>
-                        <TableHead>探测时间</TableHead>
-                        <TableHead className='text-right'>操作</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {plugin.slots.map((slot) => (
-                        <TableRow key={slot.vm_id}>
-                          <TableCell>
-                            <div className='flex flex-col'>
-                              <Link
-                                to='/vm/$id'
-                                params={{ id: slot.vm_id }}
-                                className='font-mono text-xs font-medium text-primary hover:underline'
-                              >
-                                {slot.vm_id}
-                                {slot.vm_name && slot.vm_name !== slot.vm_id
-                                  ? ` (${slot.vm_name})`
-                                  : ''}
-                              </Link>
-                              <span className='text-[11px] text-muted-foreground'>
-                                {slot.email || '-'} ·{' '}
-                                {slot.vm_status === 'running'
-                                  ? '运行'
-                                  : slot.vm_status}
-                              </span>
-                            </div>
-                          </TableCell>
-                          <TableCell className='font-mono text-xs'>
-                            {formatProxyLabel(slot)}
-                          </TableCell>
-                          <TableCell className='font-mono text-xs'>
-                            {slot.schedule_level != null
-                              ? `L${slot.schedule_level} (手)`
-                              : 'auto'}
-                          </TableCell>
-                          <TableCell>
-                            <div className='flex flex-wrap items-center gap-1'>
-                              <DegradationStatusPill slot={slot} />
-                              {slot.restricted ? (
-                                <span
-                                  data-slot-restricted='true'
-                                  className='inline-flex items-center rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'
-                                >
-                                  受限(待恢复)
-                                </span>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
-                            <span
-                              className={cn(
-                                slot.consecutive_degraded > 0 &&
-                                  'font-semibold text-[color:var(--status-bad)]'
-                              )}
-                            >
-                              {slot.consecutive_degraded}/
-                              {plugin.config.degraded_threshold}
-                            </span>
-                          </TableCell>
-                          <TableCell className='max-w-[280px]'>
-                            <div className='space-y-1 text-xs'>
-                              <div className='flex flex-wrap items-center gap-1'>
-                                {detectionSourceLabel(slot.detection_source) ? (
-                                  <Badge
-                                    variant='outline'
-                                    className='h-4 px-1.5 text-[10px]'
-                                  >
-                                    {detectionSourceLabel(
-                                      slot.detection_source
-                                    )}
-                                  </Badge>
-                                ) : null}
-                                {formatSignalChips(slot).map((chip) => (
-                                  <span
-                                    key={chip}
-                                    className='rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground'
-                                  >
-                                    {chip}
-                                  </span>
-                                ))}
-                              </div>
-                              <div
-                                className='truncate font-mono'
-                                title={slot.last_probe_detail || undefined}
-                              >
-                                {slot.last_probe_detail || '-'}
-                              </div>
-                              {slot.last_error ? (
-                                <div
-                                  className='truncate font-mono text-[11px] text-[color:var(--status-warn)]'
-                                  title={slot.last_error}
-                                >
-                                  错误: {slot.last_error}
-                                </div>
-                              ) : null}
-                            </div>
-                          </TableCell>
-                          <TableCell className='max-w-[220px] truncate font-mono text-xs text-muted-foreground'>
-                            <span title={slot.last_action || undefined}>
-                              {slot.last_action || '-'}
-                            </span>
-                          </TableCell>
-                          <TableCell
-                            className='text-xs text-muted-foreground'
-                            title={
-                              slot.last_probe_at
-                                ? fmtExpiresAt(slot.last_probe_at)
-                                : undefined
-                            }
-                          >
-                            {slot.last_probe_at
-                              ? fmtAgo(slot.last_probe_at)
-                              : '—'}
-                          </TableCell>
-                          <TableCell className='text-right'>
-                            <div className='flex justify-end gap-1.5'>
-                              {slot.restricted ||
-                              slot.status === 'degraded' ||
-                              slot.consecutive_degraded > 0 ? (
-                                <Button
-                                  size='sm'
-                                  variant='secondary'
-                                  className='h-7 px-2 text-xs'
-                                  disabled={recoveringVmId === slot.vm_id}
-                                  onClick={() =>
-                                    recoverMutation.mutate(slot.vm_id)
-                                  }
-                                >
-                                  <Unlock className='size-3' />
-                                  {recoveringVmId === slot.vm_id
-                                    ? '恢复中'
-                                    : '手动恢复'}
-                                </Button>
-                              ) : null}
-                              <Button
-                                size='sm'
-                                variant='outline'
-                                className='h-7 px-2 text-xs'
-                                disabled={isBusy}
-                                onClick={() => runMutation.mutate(slot.vm_id)}
-                              >
-                                <Play className='size-3' />
-                                {probingVmId === slot.vm_id ? '探测中' : '探测'}
-                              </Button>
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+              ) : visibleSlots.length === 0 ? (
+                <div
+                  className='px-6 py-8 text-center text-sm text-muted-foreground'
+                  data-slot='slots-filter-empty'
+                >
+                  没有处于「
+                  {SLOT_FILTERS.find((f) => f.value === slotFilter)?.label}
+                  」状态的槽位
+                  <Button
+                    size='sm'
+                    variant='link'
+                    className='ml-1 h-auto px-1'
+                    onClick={() => setSlotFilter('all')}
+                  >
+                    查看全部
+                  </Button>
                 </div>
+              ) : (
+                <SlotList
+                  slots={visibleSlots}
+                  config={plugin.config}
+                  enabled={plugin.enabled}
+                  now={now}
+                  isBusy={isBusy}
+                  probingVmId={probingVmId}
+                  recoveringVmId={recoveringVmId}
+                  onProbe={(id) => runMutation.mutate(id)}
+                  onRecover={(id) => recoverMutation.mutate(id)}
+                />
               )}
             </CardContent>
           </Card>
@@ -654,118 +746,176 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
         <TabsContent value='config'>
           <Card>
             <CardHeader>
-              <CardTitle className='text-sm'>探针与自动处置参数</CardTitle>
+              <CardTitle className='text-sm'>检测与处置参数</CardTitle>
               <CardDescription>
-                默认参数与定时脚本保持一致：每小时探测{' '}
-                <code>gpt-6.3-astra</code>，连续 3
-                次降级自动切换健康非本地代理并恢复 auto 等级。
+                定时开关和间隔在上方「定时检测间隔」直接切换即生效；这里的参数点「保存配置」后生效。
               </CardDescription>
             </CardHeader>
-            <CardContent className='space-y-4'>
-              <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
-                <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-interval'>检测间隔（秒）</Label>
-                  <Input
-                    id='cfg-interval'
-                    type='number'
-                    min={60}
-                    max={86400}
-                    value={draft.interval_sec}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, interval_sec: e.target.value }))
-                    }
-                  />
-                  <p className='text-[11px] text-muted-foreground'>
-                    默认 3600 秒（1 小时），范围 60–86400
-                  </p>
-                </div>
+            <CardContent className='space-y-5'>
+              <fieldset className='space-y-3'>
+                <legend className='text-sm font-medium'>定时检测</legend>
+                <p className='text-xs text-muted-foreground'>
+                  音频探针：向槽位发送「检测音频」页签里选中的音频。定时和手动检测只打降级、受限和未探测的运行中槽位，测到正常即退出。
+                </p>
+                <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='cfg-model'>探测模型</Label>
+                    <Input
+                      id='cfg-model'
+                      value={draft.model}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, model: e.target.value }))
+                      }
+                    />
+                    <p className='text-[11px] text-muted-foreground'>
+                      默认 {plugin.default_config.model}
+                    </p>
+                  </div>
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-model'>探测模型</Label>
-                  <Input
-                    id='cfg-model'
-                    value={draft.model}
-                    onChange={(e) =>
-                      setDraft((d) => ({ ...d, model: e.target.value }))
-                    }
-                  />
-                  <p className='text-[11px] text-muted-foreground'>
-                    默认 gpt-6.3-astra（发送 0.1s 静音 WAV + Reply OK）
-                  </p>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='cfg-retries'>音频探针最大重试次数</Label>
+                    <Input
+                      id='cfg-retries'
+                      type='number'
+                      inputMode='numeric'
+                      min={0}
+                      max={10}
+                      value={draft.max_busy_retries}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          max_busy_retries: e.target.value,
+                        }))
+                      }
+                    />
+                    <p className='text-[11px] text-muted-foreground'>
+                      默认 2
+                      次（429/502/503/504/node_busy/超时退避重试，不计入降智信号）
+                    </p>
+                  </div>
                 </div>
+              </fieldset>
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-threshold'>连续降级处置阈值</Label>
-                  <Input
-                    id='cfg-threshold'
-                    type='number'
-                    min={1}
-                    max={20}
-                    value={draft.degraded_threshold}
-                    onChange={(e) =>
+              <fieldset className='space-y-3 border-t pt-4'>
+                <legend className='text-sm font-medium'>
+                  音频通过后加测一道题
+                </legend>
+                <p className='text-xs text-muted-foreground'>
+                  降级或受限账号每次恢复都要加测。答错计一次降智信号，超时或响应异常保留原状态。业务请求只做被动检测。
+                </p>
+                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                  <div className='space-y-1'>
+                    <Label htmlFor='cfg-question-normal'>
+                      普通主动探测也加测
+                    </Label>
+                    <p className='text-xs text-muted-foreground'>
+                      默认关闭。开启后，未探测账号和单独测试的正常账号，音频通过后会多发一次文本请求。
+                    </p>
+                  </div>
+                  <Switch
+                    id='cfg-question-normal'
+                    checked={draft.test_question_on_normal}
+                    onCheckedChange={(checked) =>
                       setDraft((d) => ({
                         ...d,
-                        degraded_threshold: e.target.value,
+                        test_question_on_normal: checked,
                       }))
                     }
                   />
-                  <p className='text-[11px] text-muted-foreground'>
-                    默认 3 次连续降级后置入受限状态（及可选自动切代理）
-                  </p>
                 </div>
-
-                <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-retries'>瞬时繁忙最大重试次数</Label>
-                  <Input
-                    id='cfg-retries'
-                    type='number'
-                    min={0}
-                    max={10}
-                    value={draft.max_busy_retries}
-                    onChange={(e) =>
-                      setDraft((d) => ({
-                        ...d,
-                        max_busy_retries: e.target.value,
-                      }))
-                    }
-                  />
-                  <p className='text-[11px] text-muted-foreground'>
-                    默认 2 次（429/502/503/504/node_busy/超时退避重试）
-                  </p>
+                <div className='space-y-3 rounded-lg border px-3 py-2.5'>
+                  <div className='flex items-center justify-between gap-3'>
+                    <div className='space-y-1'>
+                      <Label htmlFor='cfg-question-custom'>
+                        用自定义题替换糖果题
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        {draft.useCustomQuestion
+                          ? '恢复与普通加测共用此题。仅发送题干和作答要求。最终答复去掉首尾空白后须与预期答案完全一致，区分大小写和标点。'
+                          : '恢复与普通加测均使用内置糖果题，最终答案为 21。'}
+                      </p>
+                    </div>
+                    <Switch
+                      id='cfg-question-custom'
+                      checked={draft.useCustomQuestion}
+                      onCheckedChange={(checked) =>
+                        setDraft((d) => ({ ...d, useCustomQuestion: checked }))
+                      }
+                    />
+                  </div>
+                  {draft.useCustomQuestion && (
+                    <div className='grid gap-3 sm:grid-cols-2'>
+                      <div className='space-y-1.5'>
+                        <Label htmlFor='cfg-question-name'>题名</Label>
+                        <Input
+                          id='cfg-question-name'
+                          placeholder='例如：叮咚鸡'
+                          maxLength={64}
+                          value={draft.question.name}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                name: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className='space-y-1.5'>
+                        <Label htmlFor='cfg-question-answer'>预期答案</Label>
+                        <Input
+                          id='cfg-question-answer'
+                          maxLength={256}
+                          value={draft.question.answer}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                answer: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                      <div className='space-y-1.5 sm:col-span-2'>
+                        <Label htmlFor='cfg-question-prompt'>题干</Label>
+                        <Textarea
+                          id='cfg-question-prompt'
+                          maxLength={4000}
+                          value={draft.question.prompt}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              question: {
+                                ...draft.question,
+                                prompt: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
+              </fieldset>
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='cfg-promote-level'>正常自动提升等级</Label>
-                  <Input
-                    id='cfg-promote-level'
-                    type='number'
-                    min={1}
-                    max={10}
-                    value={draft.auto_promote_level}
-                    disabled={!draft.auto_promote_enabled}
-                    onChange={(e) =>
-                      setDraft((d) => ({
-                        ...d,
-                        auto_promote_level: e.target.value,
-                      }))
-                    }
-                  />
-                  <p className='text-[11px] text-muted-foreground'>
-                    默认 10（探测正常时设置为手动等级 10）
-                  </p>
-                </div>
-              </div>
-
-              <div className='grid gap-3 border-t pt-4 sm:grid-cols-2'>
-                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
+              <fieldset className='space-y-3 border-t pt-4'>
+                <legend className='sr-only'>被动检测</legend>
+                <p aria-hidden='true' className='text-sm font-medium'>
+                  被动检测
+                </p>
+                <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
                   <div className='space-y-0.5'>
                     <Label htmlFor='cfg-passive-detect' className='text-sm'>
                       实时被动流量检测
                     </Label>
                     <p className='text-xs text-muted-foreground'>
                       从上游 Codex 响应头 x-codex-safety-buffering-enabled 与
-                      response.top_p 实时识别降级；sol 仅判响应头、luna
-                      直调不误判
+                      response.top_p
+                      识别降智信号（仅在插件启用时生效；停用插件后不会标记降级或限制调度）。被动检测正常时清零连续计数，降级或受限账号仍需双测恢复。
                     </p>
                   </div>
                   <Switch
@@ -779,76 +929,90 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                     }
                   />
                 </div>
+              </fieldset>
 
-                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
-                  <div className='space-y-0.5'>
-                    <Label htmlFor='cfg-restrict-degraded' className='text-sm'>
-                      连续降级置入受限状态
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      达阈值后置为受限（常规 API Key
-                      跳过直至手动恢复；测试/探针及绑定生图密钥仍可调用）
+              <fieldset className='space-y-3 border-t pt-4'>
+                <legend className='sr-only'>处置动作</legend>
+                <p aria-hidden='true' className='text-sm font-medium'>
+                  处置动作
+                </p>
+                <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='cfg-threshold'>降智信号阈值</Label>
+                    <Input
+                      id='cfg-threshold'
+                      type='number'
+                      inputMode='numeric'
+                      min={3}
+                      max={20}
+                      value={draft.degraded_threshold}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          degraded_threshold: e.target.value,
+                        }))
+                      }
+                    />
+                    <p className='text-[11px] text-muted-foreground'>
+                      3 到 20 次，默认 3
+                      次。连续命中达到阈值才判为降级，中途正常一次即清零。
                     </p>
                   </div>
-                  <Switch
-                    id='cfg-restrict-degraded'
-                    checked={draft.restrict_on_degraded}
-                    onCheckedChange={(checked) =>
-                      setDraft((d) => ({
-                        ...d,
-                        restrict_on_degraded: checked,
-                      }))
-                    }
-                  />
                 </div>
-
-                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
-                  <div className='space-y-0.5'>
-                    <Label htmlFor='cfg-auto-promote' className='text-sm'>
-                      正常自动提升调度等级
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      探针返回 200/response.completed 时自动将槽位
-                      schedule_level 设为目标等级
-                    </p>
+                <div className='grid gap-3 sm:grid-cols-2'>
+                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                    <div className='space-y-0.5'>
+                      <Label
+                        htmlFor='cfg-restrict-degraded'
+                        className='text-sm'
+                      >
+                        达阈值置入受限
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        常规密钥暂停调度，测试、探针和生图专属密钥仍可调用。双测通过后自动解除，也可手动恢复。
+                      </p>
+                    </div>
+                    <Switch
+                      id='cfg-restrict-degraded'
+                      checked={draft.restrict_on_degraded}
+                      onCheckedChange={(checked) =>
+                        setDraft((d) => ({
+                          ...d,
+                          restrict_on_degraded: checked,
+                        }))
+                      }
+                    />
                   </div>
-                  <Switch
-                    id='cfg-auto-promote'
-                    checked={draft.auto_promote_enabled}
-                    onCheckedChange={(checked) =>
-                      setDraft((d) => ({ ...d, auto_promote_enabled: checked }))
-                    }
-                  />
-                </div>
 
-                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
-                  <div className='space-y-0.5'>
-                    <Label htmlFor='cfg-auto-switch' className='text-sm'>
-                      连续降级自动切换代理
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      达到连续降级阈值时自动切至未尝试/负载最低的健康非本地代理，重置等级为
-                      auto 并刷新额度
-                    </p>
+                  <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5'>
+                    <div className='space-y-0.5'>
+                      <Label htmlFor='cfg-auto-switch' className='text-sm'>
+                        达阈值自动切换代理
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        切至未尝试/负载最低的健康非本地代理并刷新额度，调度权重不变
+                      </p>
+                    </div>
+                    <Switch
+                      id='cfg-auto-switch'
+                      checked={draft.auto_switch_proxy}
+                      onCheckedChange={(checked) =>
+                        setDraft((d) => ({ ...d, auto_switch_proxy: checked }))
+                      }
+                    />
                   </div>
-                  <Switch
-                    id='cfg-auto-switch'
-                    checked={draft.auto_switch_proxy}
-                    onCheckedChange={(checked) =>
-                      setDraft((d) => ({ ...d, auto_switch_proxy: checked }))
-                    }
-                  />
                 </div>
-              </div>
+                <DegradedProxyPool />
+              </fieldset>
 
               <div className='flex flex-wrap items-center gap-2 pt-2'>
                 <Button
                   size='sm'
                   onClick={handleSaveConfig}
-                  disabled={saveConfigMutation.isPending}
+                  loading={saveConfigMutation.isPending}
                 >
                   <Save className='size-3.5' />
-                  {saveConfigMutation.isPending ? '保存中...' : '保存配置'}
+                  保存配置
                 </Button>
                 <Button
                   size='sm'
@@ -863,12 +1027,16 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
           </Card>
         </TabsContent>
 
+        <TabsContent value='audio'>
+          <ProbeAudioPanel plugin={plugin} />
+        </TabsContent>
+
         <TabsContent value='runs'>
           <Card>
             <CardHeader className='pb-3'>
               <CardTitle className='text-sm'>最近运行记录</CardTitle>
               <CardDescription>
-                保留最近 168 次运行记录（定时、手动全量及单槽探测）。
+                保留最近 168 次运行记录（定时、手动批量及单槽探测）。
               </CardDescription>
             </CardHeader>
             <CardContent className='p-0'>
@@ -878,16 +1046,17 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                 </div>
               ) : (
                 <div className='overflow-x-auto'>
-                  <Table>
+                  <Table className='m-cards'>
                     <TableHeader>
                       <TableRow>
                         <TableHead>时间</TableHead>
                         <TableHead>触发方式</TableHead>
                         <TableHead>目标</TableHead>
                         <TableHead>总计</TableHead>
-                        <TableHead>normal</TableHead>
-                        <TableHead>degraded</TableHead>
+                        <TableHead>正常</TableHead>
+                        <TableHead>降智信号</TableHead>
                         <TableHead>瞬时错误</TableHead>
+                        <TableHead>探测详情</TableHead>
                         <TableHead>切代理</TableHead>
                         <TableHead>切换详情</TableHead>
                       </TableRow>
@@ -896,35 +1065,80 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
                       {plugin.runs.map((run: PluginRunRecord) => (
                         <TableRow key={run.id}>
                           <TableCell
+                            data-m='head'
                             className='text-xs whitespace-nowrap'
                             title={fmtExpiresAt(run.finished_at)}
                           >
                             {fmtAgo(run.finished_at)}
                           </TableCell>
-                          <TableCell>
+                          <TableCell data-m='end'>
                             <Badge variant='outline' className='text-[11px]'>
                               {triggerLabel(run.trigger_kind)}
                             </Badge>
                           </TableCell>
-                          <TableCell className='font-mono text-xs'>
-                            {run.vm_id || '全部运行中 OpenAI 槽'}
+                          <TableCell
+                            data-m='full'
+                            data-label='目标'
+                            className='font-mono text-xs'
+                          >
+                            {run.vm_id || '批量槽位'}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell
+                            data-label='总计'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {run.total}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-ok)] tabular-nums'>
+                          <TableCell
+                            data-label='正常'
+                            className='font-mono text-xs text-[color:var(--status-ok)] tabular-nums'
+                          >
                             {run.normal_count}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-bad)] tabular-nums'>
+                          <TableCell
+                            data-label='降智信号'
+                            className='font-mono text-xs text-[color:var(--status-bad)] tabular-nums'
+                          >
                             {run.degraded_count}
                           </TableCell>
-                          <TableCell className='font-mono text-xs text-[color:var(--status-warn)] tabular-nums'>
+                          <TableCell
+                            data-label='瞬时错误'
+                            className='font-mono text-xs text-[color:var(--status-warn)] tabular-nums'
+                          >
                             {run.error_count}
                           </TableCell>
-                          <TableCell className='font-mono text-xs tabular-nums'>
+                          <TableCell data-label='探测详情' className='text-xs'>
+                            {run.summary?.probes?.length ? (
+                              <details>
+                                <summary className='cursor-pointer'>
+                                  查看结果
+                                </summary>
+                                <ul className='mt-2 max-h-52 max-w-sm space-y-1 overflow-auto break-words whitespace-normal'>
+                                  {run.summary.probes.map((probe) => (
+                                    <li key={probe.vm_id}>
+                                      {probe.vm_id} ·{' '}
+                                      {probe.source === 'audio_probe' &&
+                                        '音频 '}
+                                      {probe.detail}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            ) : (
+                              '—'
+                            )}
+                          </TableCell>
+                          <TableCell
+                            data-label='切代理'
+                            className='font-mono text-xs tabular-nums'
+                          >
                             {run.switched_count}
                           </TableCell>
-                          <TableCell className='max-w-[280px] truncate font-mono text-xs text-muted-foreground'>
+                          <TableCell
+                            data-m='full'
+                            data-label='切换详情'
+                            className='max-w-[280px] truncate font-mono text-xs text-muted-foreground max-md:max-w-none'
+                          >
                             {run.summary?.switched?.length
                               ? run.summary.switched
                                   .map(
@@ -962,6 +1176,10 @@ export function PluginsPage() {
       <QueryGate
         loading={list.isLoading || (detail.isLoading && !detail.data)}
         error={list.error ?? detail.error}
+        onRetry={() => {
+          void list.refetch()
+          void detail.refetch()
+        }}
         skeleton={<PluginsPageSkeleton />}
       >
         <div className='space-y-4'>
@@ -981,7 +1199,17 @@ export function PluginsPage() {
             </div>
           ) : null}
 
-          {detail.data ? <OpenAiDegradedPanel plugin={detail.data} /> : null}
+          {detail.data ? (
+            isClaudeTranslation(detail.data) ? (
+              <ClaudeTranslationPanel plugin={detail.data} />
+            ) : detail.data.id === 'pelican-bicycle' ? (
+              <PelicanBicyclePanel plugin={detail.data} />
+            ) : detail.data.id === 'dubias-fingerprint' ? (
+              <DubiasFingerprintPanel plugin={detail.data} />
+            ) : (
+              <OpenAiDegradedPanel plugin={detail.data} />
+            )
+          ) : null}
         </div>
       </QueryGate>
     </PageHeader>

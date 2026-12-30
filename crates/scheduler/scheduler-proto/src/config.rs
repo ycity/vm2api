@@ -104,6 +104,10 @@ fn default_session_ttl_seconds() -> u64 {
     86_400 // 24 hours
 }
 
+pub fn default_session_busy_wait_ms() -> u64 {
+    5_000 // 5s safe wait before spilling across accounts
+}
+
 fn default_unbound_idle_first_window_seconds() -> u64 {
     300 // 5 minutes
 }
@@ -121,6 +125,9 @@ pub struct CodexQuotaPolicy {
     /// Distinct stable sessions per Codex account and day. Zero disables accounting.
     #[serde(default)]
     pub daily_session_limit: u32,
+    /// Maximum generated images per Codex account and day. Zero disables the cap.
+    #[serde(default)]
+    pub daily_image_limit: u32,
     #[serde(default = "default_codex_quota_limit_5h")]
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
@@ -145,6 +152,7 @@ impl Default for CodexQuotaPolicy {
         Self {
             new_session_ratio: 0.0,
             daily_session_limit: 0,
+            daily_image_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
             account_max_concurrency: 0,
@@ -335,6 +343,9 @@ pub struct AnthropicDailySessionGatePolicy {
     /// Tier key (`default`, `pro`, `max_5x`, `max_20x`, `team`, `enterprise`) -> daily new session limit (`0` = unlimited).
     #[serde(default)]
     pub tier_limits: BTreeMap<CompactString, u32>,
+    /// Tier key -> new sessions allowed per rolling 60-minute window (`0` / absent = unlimited).
+    #[serde(default)]
+    pub hourly_tier_limits: BTreeMap<CompactString, u32>,
 }
 
 impl Default for AnthropicDailySessionGatePolicy {
@@ -343,6 +354,7 @@ impl Default for AnthropicDailySessionGatePolicy {
             enabled: false,
             reset_timezone: default_utc_timezone(),
             tier_limits: BTreeMap::new(),
+            hourly_tier_limits: BTreeMap::new(),
         }
     }
 }
@@ -367,7 +379,7 @@ pub struct AnthropicQuotaRules {
     pub critical_band: f64,
     #[serde(default = "default_large_cold_uncached_tokens")]
     pub large_cold_uncached_tokens: u64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub fable_requires_max: bool,
     /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
     /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
@@ -393,7 +405,7 @@ impl Default for AnthropicQuotaRules {
             guard_large_cold: true,
             critical_band: default_critical_band(),
             large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
-            fable_requires_max: false,
+            fable_requires_max: true,
             fable_7d_gate: false,
             weekly_split: AnthropicWeeklySplitPolicy::default(),
             daily_session_gate: AnthropicDailySessionGatePolicy::default(),
@@ -539,6 +551,9 @@ impl AnthropicQuotaPolicy {
 /// Per-node quota override layered over `AnthropicQuotaPolicy`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeQuotaOverride {
+    /// Derived from the Claude subscription and seat, independent of the quota tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fable_plan_eligible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_5h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +566,8 @@ pub struct NodeQuotaOverride {
     pub weekly_split: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_session_limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_image_limit: Option<u32>,
 }
 
 /// Per-node active working hours window (`start`/`end` in `"HH:MM"`).
@@ -602,6 +619,8 @@ impl CredentialHealthPolicy {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeminiTurnBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
     #[serde(default)]
     pub api_key: bool,
     #[serde(default)]
@@ -622,8 +641,14 @@ pub struct ConfigSnapshot {
     pub nodes: Vec<BackendNodeConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gemini_turn_bindings: BTreeMap<NodeKey, GeminiTurnBinding>,
+    /// Local topology owner could not obtain a usable host inventory. Never a grant.
+    #[serde(skip)]
+    pub gemini_inventory_unavailable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub codex_grant_versions: BTreeMap<NodeKey, u64>,
+    /// Local-only discriminator for different members of one ChatGPT workspace.
+    #[serde(skip)]
+    pub codex_member_hashes: BTreeMap<NodeKey, [u8; 32]>,
     #[serde(default)]
     pub codex_quota: CodexQuotaPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -711,12 +736,15 @@ pub struct PoolConfig {
     pub session_sticky_enabled: bool,
     #[serde(default = "default_session_ttl_seconds")]
     pub session_ttl_seconds: u64,
-    /// Locked D2 default: 0ms (spill immediately, no waiting).
-    #[serde(default)]
+    /// Safe default: 5000ms wait before spilling to another account.
+    #[serde(default = "default_session_busy_wait_ms")]
     pub session_busy_wait_ms: u64,
-    /// Locked D2 default: SpillImmediately.
+    /// Safe default: WaitThenSpill (avoids instant cross-pool session diffusion).
     #[serde(default)]
     pub session_overflow_policy: SessionOverflowPolicy,
+    /// Claude VM history admission. An absent override inherits routing.pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_foreign_session: Option<CompactString>,
     /// Window (seconds) during which another conversation's session stick marks
     /// a node as occupied for unbound requests (`0` disables idle-first).
     #[serde(default = "default_unbound_idle_first_window_seconds")]
@@ -745,10 +773,18 @@ pub struct PoolConfig {
     #[serde(default)]
     pub prompt_mask_mode: PromptMaskMode,
     #[serde(default)]
+    pub thinking_signature_replace_mode: ThinkingSignatureReplaceMode,
+    #[serde(default)]
     pub members: Vec<PoolMemberConfig>,
 }
 
 impl PoolConfig {
+    pub fn idle_window_ms(&self) -> u64 {
+        self.unbound_idle_first_window_seconds
+            .min(self.session_ttl_seconds)
+            .saturating_mul(1000)
+    }
+
     /// Resolve canonical main pool (`anthropic | openai | google`), auto-deriving
     /// from virtual pool ID or `provider_scope` when `main_pool` is omitted.
     pub fn resolved_main_pool(&self) -> Option<MainPoolKind> {
@@ -790,8 +826,9 @@ impl Default for PoolConfig {
             machine_ttl_seconds: default_machine_ttl_seconds(),
             session_sticky_enabled: true,
             session_ttl_seconds: default_session_ttl_seconds(),
-            session_busy_wait_ms: 0,
-            session_overflow_policy: SessionOverflowPolicy::SpillImmediately,
+            session_busy_wait_ms: default_session_busy_wait_ms(),
+            session_overflow_policy: SessionOverflowPolicy::WaitThenSpill,
+            reject_foreign_session: None,
             unbound_idle_first_window_seconds: default_unbound_idle_first_window_seconds(),
             system_prompt_mode: default_pool_prompt_mode(),
             system_prompt_preset: default_prompt_preset(),
@@ -802,6 +839,7 @@ impl Default for PoolConfig {
             allowed_models: Vec::new(),
             image_model_rules_invalid: false,
             prompt_mask_mode: PromptMaskMode::Inherit,
+            thinking_signature_replace_mode: ThinkingSignatureReplaceMode::Inherit,
             members: Vec::new(),
         }
     }
@@ -838,6 +876,9 @@ pub struct NodeCapacityConfig {
     pub max_subagents_per_session: Option<u32>,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    /// Requests that sessions returning to this node may run above its limits.
+    #[serde(default)]
+    pub sticky_overflow: u32,
 }
 
 impl Default for NodeCapacityConfig {
@@ -848,6 +889,7 @@ impl Default for NodeCapacityConfig {
             max_primary_sessions: None,
             max_subagents_per_session: None,
             max_rpm: None,
+            sticky_overflow: 0,
         }
     }
 }
@@ -919,6 +961,9 @@ impl BackendNodeConfig {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
     }
     pub fn effective_base_weight_tier(&self) -> u16 {
+        if self.node_type == NodeType::CodexVm {
+            return 1;
+        }
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,
             WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
@@ -929,27 +974,23 @@ impl BackendNodeConfig {
     /// Resolve effective base weight tier using live `quota_reset_7d_at_ms` when
     /// `weight_tier_mode == Auto7dReset`. Matches `automaticScheduleLevel()` in
     /// `src/lib/pool/credential-weight.mjs` (`7 - floor((reset - now) / 24h)` clamped to `1..=7`).
-    /// Falls back to pre-computed `auto_weight_tier` / `weight_tier` when no live reset is known.
+    /// Codex requires a dated weekly boundary even for legacy manual snapshots.
     pub fn effective_base_weight_tier_at(
         &self,
         live_reset_7d_at_ms: Option<u64>,
         now_ms: u64,
     ) -> u16 {
-        match self.weight_tier_mode {
-            WeightTierMode::Manual => self.weight_tier.clamp(1, 10),
-            WeightTierMode::Auto7dReset => {
-                if let Some(reset_ms) = live_reset_7d_at_ms.filter(|&ms| ms > 0) {
-                    if reset_ms > now_ms {
-                        let full_days_remaining = (reset_ms - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
-                        return 7u64.saturating_sub(full_days_remaining).clamp(1, 7) as u16;
-                    }
-                    return 1;
-                }
-                self.auto_weight_tier
-                    .unwrap_or(self.weight_tier)
-                    .clamp(1, 10)
-            }
+        if self.node_type != NodeType::CodexVm && self.weight_tier_mode == WeightTierMode::Manual {
+            return self.effective_base_weight_tier();
         }
+        let Some(reset) = live_reset_7d_at_ms.filter(|&ms| ms > 0) else {
+            return self.effective_base_weight_tier();
+        };
+        if reset <= now_ms {
+            return 1;
+        }
+        let full_days_remaining = (reset - now_ms) / AUTO_WEIGHT_TIER_DAY_MS;
+        7u64.saturating_sub(full_days_remaining).max(1) as u16
     }
 
     pub fn is_anthropic_prompt_eligible(&self) -> bool {
@@ -965,8 +1006,20 @@ impl BackendNodeConfig {
     }
 }
 
+/// A pass over an authorized pool. Mixed pools have separate account and channel passes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceRoute {
+    pub pool_id: PoolId,
+    pub node_keys: Vec<NodeKey>,
+    /// An administrator's preferred pool takes precedence over cross-pool affinity.
+    #[serde(default)]
+    pub preferred: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resource_routes: Vec<ResourceRoute>,
     #[serde(default)]
     pub api_key_id: CompactString,
     #[serde(default)]

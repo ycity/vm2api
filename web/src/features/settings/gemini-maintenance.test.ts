@@ -1,5 +1,10 @@
+import { execFileSync, spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  buildGeminiHostUpgradeCommand,
   classifyMaintenanceSubmitError,
   geminiCheckLabels,
   geminiMaintenanceCodeLabel,
@@ -21,6 +26,73 @@ const queryFn = maintenanceQueryOptions.queryFn as unknown as QueryFn
 afterEach(() => {
   vi.useRealTimers()
   apiMock.mockReset()
+})
+
+it.skipIf(process.platform === 'win32')(
+  'checks source before writing files and pins only image installs',
+  () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'gemini-sync-'))
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-C', dir, ...args])
+      const commit = () => {
+        git('add', 'VERSION', 'deploy', 'scripts')
+        git('commit', '--no-gpg-sign', '-qm', 'fixture')
+      }
+      const command = buildGeminiHostUpgradeCommand('2.0.238', dir)
+      expect(command).toContain(`--dir ${dir}`)
+      const run = () =>
+        spawnSync('bash', ['-c', `sudo() { "$@"; }\n${command}`], {
+          encoding: 'utf8',
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+        })
+      fs.mkdirSync(join(dir, 'deploy'))
+      fs.mkdirSync(join(dir, 'scripts'))
+      const installer = join(dir, 'deploy/install.sh')
+      const version = join(dir, 'VERSION')
+      const fetcher = join(dir, 'scripts/fetch-default-gemini.py')
+      fs.writeFileSync(
+        join(dir, 'curl'),
+        '#!/bin/sh\necho "echo downloaded" > "$4"\n',
+        { mode: 0o755 }
+      )
+      fs.writeFileSync(installer, 'echo "local $*"\n')
+      fs.writeFileSync(version, '2.0.231\n')
+      fs.writeFileSync(fetcher, 'old')
+      git('init', '-q')
+      expect(run().stderr).toContain('请先同步 v2.0.238 源码')
+      git('config', 'user.name', 'test')
+      git('config', 'user.email', 'test@example.org')
+      commit()
+      const refused = run()
+      expect(refused.status).toBe(1)
+      expect(refused.stderr).toContain('请先同步 v2.0.238 源码')
+      expect(fs.readFileSync(version, 'utf8')).toBe('2.0.231\n')
+      expect(fs.readFileSync(installer, 'utf8')).toBe('echo "local $*"\n')
+
+      fs.writeFileSync(version, '2.0.238\n')
+      expect(run().status).toBe(1)
+      fs.writeFileSync(fetcher, 'new')
+      commit()
+      expect(run().stdout.trim()).toBe(`local prepare-gemini --dir ${dir}`)
+      fs.writeFileSync(fetcher, 'old')
+      expect(run().status).toBe(1)
+      expect(fs.readFileSync(fetcher, 'utf8')).toBe('old')
+
+      fs.rmSync(join(dir, '.git'), { recursive: true })
+      fs.rmSync(version)
+      expect(run().stdout.trim()).toBe('downloaded')
+      expect(fs.readFileSync(version, 'utf8')).toBe('2.0.238\n')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+)
+
+it('lists only the tools the Python host actually requires', () => {
+  const label = geminiMaintenanceCodeLabel('gemini_oauth_tools_missing')
+  expect(label).toContain('bwrap')
+  expect(label).not.toMatch(/\bnode\b/)
 })
 
 describe('maintenanceQueryOptions', () => {
@@ -71,6 +143,44 @@ describe('maintenanceQueryOptions', () => {
 
   it('does not poll maintenance status in background tabs', () => {
     expect(maintenanceQueryOptions.refetchIntervalInBackground).toBe(false)
+  })
+})
+
+describe('host component sync', () => {
+  const answer = (host_sync: Record<string, unknown>) => ({
+    available: true,
+    job: null,
+    payload: { state: 'installed' },
+    host_sync,
+  })
+
+  it('never sends a version and accepts answers without a job', async () => {
+    apiMock.mockResolvedValue(answer({ state: 'syncing' }))
+    await startMaintenance({ action: 'sync_host' })
+    expect(apiMock).toHaveBeenLastCalledWith(
+      '/api/panel/gemini/maintenance/jobs',
+      { method: 'POST', body: '{"action":"sync_host"}' }
+    )
+
+    const update = { action: 'update_native', release_id: 'r1' } as const
+    await expect(startMaintenance(update)).rejects.toThrow()
+    apiMock.mockResolvedValue(answer({ state: 'syncing', queued_update: true }))
+    await expect(startMaintenance(update)).resolves.toBeTruthy()
+  })
+
+  it('keeps reading while something is still going to change', () => {
+    const interval = maintenanceQueryOptions.refetchInterval as unknown as (
+      query: unknown
+    ) => number | false
+    const every = (data: unknown) => interval({ state: { data } })
+    expect(every(answer({ state: 'syncing' }))).toBe(1500)
+    expect(every(answer({ state: 'current', queued_update: true }))).toBe(1500)
+    expect(every({ available: false, host_syncing: true })).toBe(1500)
+    expect(every(answer({ state: 'waiting_idle' }))).toBe(30_000)
+    expect(every(answer({ state: 'failed', gave_up: false }))).toBe(30_000)
+    expect(every(answer({ state: 'failed', gave_up: true }))).toBe(false)
+    expect(every(answer({ state: 'manual' }))).toBe(false)
+    expect(every(answer({ state: 'current' }))).toBe(false)
   })
 })
 

@@ -7,6 +7,7 @@ use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
     extract_client_ip, extract_device_id, flatten_headers_lowercase, localized_error_response,
+    pool_busy_response,
 };
 use axum::Json;
 use axum::extract::Request;
@@ -16,21 +17,27 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::{AttemptIdMap, WireProtocol};
-use gateway_risk::{PreDispatchDecision, PreDispatchInput};
+use gateway_platform::codex_oauth::CodexKeyScope;
+use gateway_risk::{
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, RiskApplicability,
+};
 use gateway_store::{
     ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
     QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, check_api_key_quota,
 };
 use gateway_upstream::{
     CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
-    ImageUsageInput, PricingChannelContext, UnifiedPricingInput, build_redactor_from_routing,
-    build_request_debug_row, compute_model_mismatch, emit_sideband_observability,
-    extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, resolve_request_log,
-    should_force_sync_flush_for_request, summarize_schedule_error,
+    ImageUsageInput, LeaseGuard, UnifiedCostBreakdown, UnifiedPricingInput,
+    build_redactor_from_routing, build_request_debug_row, compute_model_mismatch,
+    emit_sideband_observability, extract_upstream_error_type, format_utc_rfc3339_ms,
+    group_id_for_log, resolve_request_log, round8, should_force_sync_flush_for_request,
+    summarize_schedule_error,
 };
+use scheduler_core::admission::image_free_plan;
+use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, PoolBindingMode,
-    ScheduleError,
+    AcquireRequest, AcquireResponse, ApiKeyScope, BackendNodeConfig, ErrorClass, FailureReport,
+    ModelFamily, NodeKey, PoolBindingMode, ScheduleError,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -104,6 +111,7 @@ pub(crate) async fn read_decompressed_request_parts(
                 return Err(crate::proxy::body_read_error_response(
                     WireProtocol::OpenAiResponses,
                     e,
+                    body_limit,
                 ));
             }
             Err(_) => {
@@ -280,113 +288,251 @@ pub(super) fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_pre_dispatch_gate(
-    dp: &GatewayDataPlane,
-    api_key: &ApiKeyAuthRecord,
-    headers: &HeaderMap,
-    request_id: &CompactString,
-    protocol: &'static str,
-    model: &str,
-    default_pool: &str,
-    body: &Value,
-    image: Option<&ImageRoute>,
-) -> Result<(Option<CompactString>, Option<String>), Response> {
-    let codex = image.map_or(default_pool == "__virtual_codex__", |route| {
-        route.family == ModelFamily::Openai
-    });
-    let device_id = if codex {
-        CodexInboundIdentity::resolve(headers, body, None).device_id
-    } else {
-        extract_device_id(headers, None)
-    };
-    let client_ip = extract_client_ip(headers);
-    let session_id = header_trimmed(headers, "x-session-id")
-        .or_else(|| header_trimmed(headers, "session_id"))
-        .map(CompactString::from);
-    let resolved_pool_id = match (api_key.key_mode, image) {
-        (gateway_store::KeyMode::ImageOnly, Some(route)) if model == route.canonical_id => {
-            route.chosen_pool_id.clone()
-        }
-        (gateway_store::KeyMode::Standard, None) => api_key
-            .resolve_requested_pool_id(header_trimmed(headers, "x-vm2api-pool").as_deref())
-            .unwrap_or_else(|| CompactString::from(default_pool)),
-        _ => return Err(ImageRouteError::PolicyConflict.into_response()),
-    };
-    let pool_jev_profile = dp
-        .engine
-        .config_snapshot()
-        .get_pool(resolved_pool_id.as_str())
-        .map(|p| p.jev_profile);
-    let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
-    let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
-        gateway_risk::refusal_user_text(body)
-    } else {
-        (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
-    };
-    let pre_input = PreDispatchInput {
-        request_id: request_id.clone(),
-        protocol: CompactString::from(protocol),
-        model: CompactString::from(model),
-        api_key,
-        resolved_pool_id: Some(resolved_pool_id),
-        pool_jev_profile,
-        session_id,
-        device_id,
-        client_ip,
-        headers: flatten_headers_lowercase(headers),
-        refusal_text,
-        messages_tail_text: clamp_utf8_tail_8kb(action_text),
-        is_auto_mode_classifier: false,
-    };
-    match dp.pre_dispatch.evaluate(&pre_input).await {
-        Ok(PreDispatchDecision::Allow) => Ok((None, None)),
-        Ok(PreDispatchDecision::Downgrade {
-            pool_id,
-            model: downgrade_model,
-            reason,
-        }) => {
-            if let Some(route) = image {
-                route
-                    .check_downgrade(
-                        pool_id.as_ref().map(|p| p.as_pool_id().as_str()),
-                        downgrade_model.as_deref(),
-                    )
-                    .map_err(IntoResponse::into_response)?;
-            }
-            Ok((
-                pool_id.map(|p| p.as_pool_id().clone()),
-                Some(reason.to_string()),
-            ))
-        }
-        Ok(PreDispatchDecision::Block {
+/// Risk review of an action request. Admission runs up front; the tiers run once the scheduler has
+/// picked an account, because only that account decides whether they apply.
+pub(super) struct ActionRisk<'a> {
+    input: PreDispatchInput<'a>,
+    panel_diagnostics: bool,
+    /// Scope platform this request already passed the tiers on.
+    reviewed: Option<&'static str>,
+    downgrade: Option<ActionDowngrade>,
+    /// Concurrency slot of the risk policy, held for the whole request.
+    pub(super) guard: Option<gateway_risk::PreflightConcurrencyGuard>,
+}
+
+struct ActionDowngrade {
+    pool_id: CompactString,
+    /// The scheduler keys leases by `(request_id, attempt_no)`, so the reselection needs its own.
+    request_id: CompactString,
+}
+
+impl<'a> ActionRisk<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit(
+        dp: &GatewayDataPlane,
+        api_key: &'a ApiKeyAuthRecord,
+        headers: &HeaderMap,
+        request_id: &CompactString,
+        protocol: &'static str,
+        model: &str,
+        pool: &str,
+        family: ModelFamily,
+        body: &Value,
+    ) -> Result<Self, Response> {
+        let device_id = if family == ModelFamily::Openai {
+            CodexInboundIdentity::resolve(headers, body, None).device_id
+        } else {
+            extract_device_id(headers, None)
+        };
+        let session_id = header_trimmed(headers, "x-session-id")
+            .or_else(|| header_trimmed(headers, "session_id"))
+            .map(CompactString::from);
+        let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
+        let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
+            gateway_risk::refusal_user_text(body)
+        } else {
+            (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
+        };
+        let input = PreDispatchInput {
+            request_id: request_id.clone(),
+            protocol: CompactString::from(protocol),
+            model: CompactString::from(model),
+            api_key,
+            resolved_pool_id: Some(CompactString::from(pool)),
+            pool_jev_profile: None,
+            session_id,
+            device_id,
+            client_ip: extract_client_ip(headers),
+            headers: flatten_headers_lowercase(headers),
+            refusal_text,
+            messages_tail_text: clamp_utf8_tail_8kb(action_text),
+            is_auto_mode_classifier: false,
+            account: None,
+        };
+        if let Some(PreDispatchDecision::Block {
             http_status,
             code,
             message,
-        }) => {
-            let mut resp = (
-                StatusCode::from_u16(http_status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
-                Json(json!({
-                    "error": {
-                        "type": if http_status == 403 { "permission_error" } else if http_status == 429 { "rate_limit_error" } else { "invalid_request_error" },
-                        "code": code,
-                        "message": message,
-                    }
-                })),
-            )
-                .into_response();
-            if http_status == 429 {
-                resp.headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-            }
-            Err(resp)
+        }) = dp.pre_dispatch.evaluate_admission(&input)
+        {
+            return Err(action_block_response(http_status, &code, &message));
         }
-        Err(e) => Err(localized_error_response(
-            WireProtocol::OpenAiResponses,
-            503,
-            "risk_gate_unavailable",
-            e.to_string(),
-        )),
+        Ok(Self {
+            panel_diagnostics: gateway_upstream::unified::is_panel_diagnostics_request(
+                api_key, headers,
+            ),
+            input,
+            reviewed: None,
+            downgrade: None,
+            guard: None,
+        })
+    }
+
+    /// Request id the scheduler should see.
+    pub(super) fn scheduler_request_id(&self) -> CompactString {
+        self.downgrade
+            .as_ref()
+            .map_or(&self.input.request_id, |d| &d.request_id)
+            .clone()
+    }
+
+    pub(super) fn downgrade_pool_id(&self) -> Option<CompactString> {
+        self.downgrade.as_ref().map(|d| d.pool_id.clone())
+    }
+
+    /// Review the selected account before anything is sent to it. `Ok(false)` asks for one
+    /// reselection in the downgrade pool; that and a block release the lease here.
+    pub(super) async fn review(
+        &mut self,
+        dp: &GatewayDataPlane,
+        acquired: &AcquireResponse,
+        lease: &mut Option<LeaseGuard>,
+        deadline: tokio::time::Instant,
+    ) -> Result<bool, Response> {
+        let node = &acquired.selected_node;
+        let vm = dp.fleet_store.get_vm(node.node_id.as_str());
+        self.input.account = Some(gateway_upstream::unified::selected_scope_account(
+            dp.fleet_store.as_ref(),
+            node,
+            vm.as_deref(),
+        ));
+        self.input.pool_jev_profile = dp
+            .engine
+            .config_snapshot()
+            .get_pool(acquired.resolved_pool_id.as_str())
+            .map(|p| p.jev_profile);
+        self.input.resolved_pool_id = Some(acquired.resolved_pool_id.clone());
+        let platform = gateway_risk::account_platform(self.input.account.as_deref());
+        if self.downgrade.is_some()
+            || self.reviewed == Some(platform)
+            || dp
+                .pre_dispatch
+                .applicability(&self.input, self.panel_diagnostics)
+                != RiskApplicability::InScope
+        {
+            return Ok(true);
+        }
+        self.guard = None;
+        let context = PreDispatchBodyContext {
+            inbound_json: None,
+            raw_body: None,
+            method: "POST",
+            path: "",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: self.panel_diagnostics,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let result = tokio::time::timeout_at(
+            deadline,
+            dp.pre_dispatch
+                .evaluate_for_selection_with_guard(&self.input, &context),
+        )
+        .await;
+        let rejected = match result {
+            Ok(Ok((outcome, guard))) => match outcome.decision {
+                PreDispatchDecision::Allow => {
+                    self.reviewed = Some(platform);
+                    self.guard = guard;
+                    return Ok(true);
+                }
+                // A dedicated image key is priced and bound to one pool and model: only a downgrade
+                // that keeps both may go on.
+                PreDispatchDecision::Downgrade { pool_id, model, .. }
+                    if self.input.api_key.key_mode == gateway_store::KeyMode::ImageOnly =>
+                {
+                    if pool_id.is_none_or(|p| {
+                        Some(p.as_pool_id()) == self.input.resolved_pool_id.as_ref()
+                    }) && model.is_none_or(|m| m == self.input.model)
+                    {
+                        self.reviewed = Some(platform);
+                        self.guard = guard;
+                        return Ok(true);
+                    }
+                    Some(ImageRouteError::PolicyConflict.into_response())
+                }
+                PreDispatchDecision::Downgrade { pool_id, .. } => {
+                    self.guard = guard;
+                    let Some(pool_id) = pool_id else {
+                        self.reviewed = Some(platform);
+                        return Ok(true);
+                    };
+                    self.downgrade = Some(ActionDowngrade {
+                        pool_id: pool_id.as_pool_id().clone(),
+                        request_id: format!("{}-downgrade", self.input.request_id).into(),
+                    });
+                    None
+                }
+                PreDispatchDecision::Block {
+                    http_status,
+                    code,
+                    message,
+                } => Some(action_block_response(http_status, &code, &message)),
+            },
+            Ok(Err(e)) => Some(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                503,
+                "risk_gate_unavailable",
+                e.to_string(),
+            )),
+            Err(_) => Some(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "action_deadline_exceeded",
+                "Request exceeded action retry deadline in pre-dispatch gate",
+            )),
+        };
+        if let Some(lease) = lease.take() {
+            let _ = lease.release_aborted(Some("risk_guard".into()));
+        }
+        rejected.map_or(Ok(false), Err)
+    }
+}
+
+fn action_block_response(http_status: u16, code: &str, message: &str) -> Response {
+    let mut resp = (
+        StatusCode::from_u16(http_status).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+        Json(json!({
+            "error": {
+                "type": if http_status == 403 { "permission_error" } else if http_status == 429 { "rate_limit_error" } else { "invalid_request_error" },
+                "code": code,
+                "message": message,
+            }
+        })),
+    )
+        .into_response();
+    if http_status == 429 {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    }
+    resp
+}
+
+/// Time an image request may still wait for accounts, over all of its attempts.
+pub(super) struct QueueBudget(Option<Duration>);
+
+impl QueueBudget {
+    pub(super) fn new(protocol: &str) -> Self {
+        let max = Duration::from_millis(gateway_upstream::IMAGE_QUEUE_WAIT_MAX_MS);
+        Self((protocol == "openai.images").then_some(max))
+    }
+
+    pub(super) fn spent(&self) -> bool {
+        self.0.is_some_and(|left| left.is_zero())
+    }
+
+    /// The next wait. A spent budget still leaves time to take an account which is free.
+    pub(super) fn wait_ms(&self, remaining_ms: u64) -> u64 {
+        self.0.map_or(remaining_ms, |left| {
+            remaining_ms.min(left.as_millis().max(1_000) as u64)
+        })
+    }
+
+    pub(super) fn charge(&mut self, since: tokio::time::Instant) {
+        if let Some(left) = &mut self.0 {
+            *left = left.saturating_sub(since.elapsed());
+        }
     }
 }
 
@@ -425,6 +571,16 @@ pub(super) fn resolve_action_session_identity(
     (session_id, is_ephemeral_probe)
 }
 
+pub(super) fn requested_image_count_for_action(protocol: &str, body: Option<&Value>) -> u32 {
+    if protocol != "openai.images" {
+        return 0;
+    }
+    body.and_then(|b| b.get("n"))
+        .and_then(Value::as_u64)
+        .map(|n| n.clamp(1, 100) as u32)
+        .unwrap_or(1)
+}
+
 pub(crate) fn build_action_acquire_request(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
@@ -448,7 +604,7 @@ pub(crate) fn build_action_acquire_request(
         max_wait_ms,
     } = spec;
     let mut min_config_version = dp.failover.config().min_config_version;
-    let (origin_pool_id, api_key_scope) = match (api_key.key_mode, image_route) {
+    let (mut origin_pool_id, mut api_key_scope) = match (api_key.key_mode, image_route) {
         (gateway_store::KeyMode::Standard, None) => {
             standard_action_scope(dp, api_key, headers, default_pool, model_family)
         }
@@ -471,6 +627,7 @@ pub(crate) fn build_action_acquire_request(
                     default_pool_id: Some(pool.clone()),
                     allowed_pool_ids: vec![pool.clone()],
                     allowed_models: vec![model.into()],
+                    resource_routes: Vec::new(),
                     image_model_ids: Some(route.model_ids.clone()),
                     owner_id: Some(route.owner.clone()),
                     strict_tenant_only: true,
@@ -480,6 +637,19 @@ pub(crate) fn build_action_acquire_request(
         }
         _ => return Err(ImageRouteError::PolicyConflict),
     };
+    if let Some(overlay) = dp
+        .fleet_store
+        .scope_overlay()
+        .and_then(|ext| ext.resolve(api_key, &dp.engine.config_snapshot().raw))
+    {
+        overlay.narrow(&mut api_key_scope);
+        if api_key.has_resource_scope() {
+            (origin_pool_id, api_key_scope) = api_key.resource_scheduler_scope(
+                std::mem::take(&mut api_key_scope.resource_routes),
+                api_key_scope,
+            );
+        }
+    }
     let no_queue = force_no_queue
         || header_trimmed(headers, "x-no-queue")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -507,6 +677,7 @@ pub(crate) fn build_action_acquire_request(
             None
         },
         session_id,
+        raw_session_id: None,
         legacy_session_id: None,
         session_id_source: None,
         parent_session_id: None,
@@ -527,7 +698,13 @@ pub(crate) fn build_action_acquire_request(
         is_fable_model: false,
         model_group: None,
         bypass_model_group_quota: false,
-        max_wait_ms,
+        max_wait_ms: if protocol == "openai.images" {
+            // The image deadline covers a long generation, not a long queue.
+            max_wait_ms.map(|ms| ms.min(gateway_upstream::IMAGE_QUEUE_WAIT_MAX_MS))
+        } else {
+            max_wait_ms
+        },
+        requested_image_count: requested_image_count_for_action(protocol, codex_body),
         ..Default::default()
     })
 }
@@ -544,6 +721,21 @@ fn standard_action_scope(
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_pool_cs);
     let requested_hdr = header_trimmed(headers, "x-vm2api-pool");
+    if api_key.has_resource_scope() {
+        let routes = api_key.resource_routes(
+            &dp.engine.config_snapshot().raw,
+            requested_hdr.as_deref(),
+            Some(model_family),
+            true,
+        );
+        return api_key.resource_scheduler_scope(
+            routes,
+            ApiKeyScope {
+                allowed_models: api_key.allowed_models.clone(),
+                ..Default::default()
+            },
+        );
+    }
     let origin_pool_id = api_key
         .resolve_requested_pool_id(requested_hdr.as_deref())
         .unwrap_or(default_pool_cs);
@@ -604,6 +796,7 @@ fn standard_action_scope(
     (
         origin_pool_id,
         ApiKeyScope {
+            resource_routes: Vec::new(),
             image_model_ids: None,
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
@@ -618,6 +811,25 @@ fn standard_action_scope(
 }
 
 pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
+    let (summary, details_json) = summarize_schedule_error(&err);
+    if err.explain().is_some_and(|e| e.daily_image_limit_exhausted) {
+        tracing::warn!(error_code = "daily_image_limit", excluded_summary = %summary, "scheduler rejected request");
+        let mut resp = localized_error_response(
+            WireProtocol::OpenAiResponses,
+            429,
+            "daily_image_limit",
+            "今日剩余生图额度不足，请减少张数或等每日重置后再试。Daily image generation limit reached; request fewer images or try again after the daily reset.",
+        );
+        if let Some(sec) = err.retry_after_sec() {
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(sec));
+        }
+        return resp;
+    }
+    if let Some(sec) = gateway_upstream::schedule_busy_retry_after(&err) {
+        tracing::warn!(error_code = err.code().as_str(), excluded_summary = %summary, "scheduler rejected request");
+        return pool_busy_response(WireProtocol::OpenAiResponses, sec);
+    }
     let is_model_unsupported = matches!(
         &err,
         ScheduleError::PoolExhausted { explain, .. }
@@ -628,16 +840,11 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
                     .iter()
                     .all(|e| e.reason == scheduler_proto::ExcludeReason::ModelUnsupported)
     );
-    let is_queue_full = matches!(&err, ScheduleError::PoolQueueFull { .. });
     let (status, code_str) = if is_model_unsupported {
         (404, "model_not_found".to_owned())
-    } else if is_queue_full {
-        (503, "pool_capacity_exhausted".to_owned())
     } else {
-        let (orig_code, _) = summarize_schedule_error(&err);
-        (err.http_status_code(), orig_code)
+        (err.http_status_code(), summary)
     };
-    let (_, details_json) = summarize_schedule_error(&err);
     let body = json!({
         "error": {
             "type": if status == 403 { "permission_error" } else if status == 429 { "rate_limit_error" } else if status >= 500 { "api_error" } else { "invalid_request_error" },
@@ -651,8 +858,7 @@ pub(crate) fn schedule_error_to_response(err: ScheduleError) -> Response {
         Json(body),
     )
         .into_response();
-    let retry_after = err.retry_after_sec().or_else(|| is_queue_full.then_some(1));
-    if let Some(sec) = retry_after {
+    if let Some(sec) = err.retry_after_sec() {
         if let Ok(hv) = HeaderValue::from_str(&sec.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, hv);
         }
@@ -664,6 +870,28 @@ pub(super) fn codex_vm_is_free_plan(vm: &VmRuntimeRecord) -> bool {
     vm.plan_tier
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("free"))
+}
+
+/// Whether a Codex slot is on the free plan. `None` while no source names its plan yet.
+pub(crate) fn codex_free_plan(
+    config: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    vm: &VmRuntimeRecord,
+) -> Option<bool> {
+    if image_free_plan(node.plan_tier.as_deref()) || codex_vm_is_free_plan(vm) {
+        return Some(true);
+    }
+    [node.plan_tier.as_deref(), vm.plan_tier.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|t| !t.trim().is_empty() && !t.eq_ignore_ascii_case("unknown"))
+        .then(|| {
+            config.get_node_rt(&node.node_key).is_some_and(|runtime| {
+                let live = runtime.inner.lock();
+                live.plan_tier_live_authoritative
+                    && image_free_plan(live.plan_tier_override.as_deref())
+            })
+        })
 }
 
 pub(crate) async fn resolve_codex_env_generation(
@@ -803,10 +1031,19 @@ pub(super) fn classify_action_failed_node(
     }
 }
 
+pub(super) fn codex_workspace_privacy_enabled(dp: &GatewayDataPlane) -> bool {
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
+    gateway_proto::is_codex_workspace_privacy_enabled(&routing.raw)
+}
+
 pub(super) fn build_sanitized_codex_op_headers(
     headers: &HeaderMap,
     sanitize_identity: bool,
+    strip_workspace_metadata: bool,
     vm_id: &str,
+    key_scope: Option<CodexKeyScope<'_>>,
 ) -> BTreeMap<String, String> {
     let mut op_headers = BTreeMap::new();
     if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata")
@@ -824,10 +1061,18 @@ pub(super) fn build_sanitized_codex_op_headers(
         if let Some(id) = installation {
             turn["installation_id"] = Value::String(id);
         }
-        if sanitize_identity && let Some(obj) = turn.as_object_mut() {
-            for k in ["turn_id", "thread_id", "session_id", "window_id"] {
-                obj.remove(k);
+        if let Some(obj) = turn.as_object_mut() {
+            if sanitize_identity {
+                for k in ["turn_id", "thread_id", "session_id", "window_id"] {
+                    obj.remove(k);
+                }
             }
+            if strip_workspace_metadata {
+                gateway_platform::codex_oauth::strip_codex_workspace_keys(obj);
+            }
+        }
+        if let Some(scope) = key_scope {
+            scope.metadata(&mut turn);
         }
         op_headers.insert("x-codex-turn-metadata".to_owned(), turn.to_string());
     }
@@ -848,7 +1093,24 @@ pub(super) fn desensitize_action_terminal_outcome(
     payload: &mut Value,
     panel_diagnostics: bool,
 ) -> StatusCode {
-    if panel_diagnostics || !matches!(status.as_u16(), 429 | 529) {
+    if panel_diagnostics {
+        return status;
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            upstream_status = 401,
+            "desensitizing exhausted upstream 401 to 503 pool_unavailable on action route"
+        );
+        *payload = json!({
+            "error": {
+                "type": "api_error",
+                "code": "pool_unavailable",
+                "message": "Upstream account pool is temporarily unavailable; please retry shortly.",
+            }
+        });
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if !matches!(status.as_u16(), 429 | 529) {
         return status;
     }
     let ra = parse_retry_after_header(headers).unwrap_or(5).max(1);
@@ -857,12 +1119,12 @@ pub(super) fn desensitize_action_terminal_outcome(
     }
     *payload = json!({
         "error": {
-            "type": "api_error",
-            "code": "pool_capacity_exhausted",
-            "message": "All candidate upstream capacity is currently saturated; please retry shortly.",
+            "type": "rate_limit_error",
+            "code": "pool_overloaded",
+            "message": gateway_upstream::CLIENT_POOL_BUSY_MESSAGE,
         }
     });
-    StatusCode::SERVICE_UNAVAILABLE
+    StatusCode::TOO_MANY_REQUESTS
 }
 
 pub(super) fn prepare_redacted_action_body(
@@ -884,65 +1146,68 @@ pub(super) fn prepare_redacted_action_body(
     Ok((enabled, id_map))
 }
 
-pub(super) struct ActionBillingLogSpec<'a> {
-    pub(super) request_id: &'a CompactString,
-    pub(super) method: &'static str,
-    pub(super) path: &'a str,
-    pub(super) protocol: &'static str,
-    pub(super) via: &'static str,
-    pub(super) req_model: &'a str,
-    pub(super) up_model: &'a str,
-    pub(super) vm_id: Option<&'a str>,
-    pub(super) account_id: Option<&'a str>,
-    pub(super) status: u16,
-    pub(super) attempt_count: i32,
-    pub(super) duration_ms: i64,
-    pub(super) usage_json: Option<&'a Value>,
-    pub(super) is_images: bool,
-    pub(super) inbound_val: Option<&'a Value>,
-    pub(super) outbound_val: Option<&'a Value>,
-    pub(super) response_val: Option<&'a Value>,
-    pub(super) response_headers: Option<&'a HeaderMap>,
-    pub(super) error_code: Option<String>,
-    pub(super) error_message: Option<String>,
+/// How a Codex media call is charged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MediaBilling {
+    /// Only the usage row: no money, and nothing off the key's request quota.
+    LogOnly,
+    /// `price` USD once the call succeeds. It also uses one request, even at price 0.
+    PerCall { key: &'static str, price: f64 },
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_action_pre_dispatch_with_deadline(
-    dp: &GatewayDataPlane,
-    api_key: &ApiKeyAuthRecord,
-    headers: &HeaderMap,
-    req_id: &CompactString,
-    protocol: &'static str,
-    model: &str,
-    default_pool: &'static str,
-    body: &Value,
-    action_deadline: tokio::time::Instant,
-) -> Result<(Option<CompactString>, Option<String>), Response> {
-    match tokio::time::timeout_at(
-        action_deadline,
-        run_pre_dispatch_gate(
-            dp,
-            api_key,
-            headers,
-            req_id,
-            protocol,
-            model,
-            default_pool,
-            body,
-            None,
-        ),
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(_) => Err(localized_error_response(
-            WireProtocol::OpenAiResponses,
-            504,
-            "action_deadline_exceeded",
-            "Request exceeded action retry deadline in pre-dispatch gate",
-        )),
+fn media_cost(
+    billing: MediaBilling,
+    operation: &str,
+    status: u16,
+    rate_multiplier: f64,
+) -> UnifiedCostBreakdown {
+    let (total, version) = match billing {
+        MediaBilling::PerCall { key, price } if status < 300 => {
+            (price, Some(format!("codex.media_prices.{key}={price}")))
+        }
+        _ => (0.0, None),
+    };
+    let multiplier = if rate_multiplier.is_finite() && rate_multiplier > 0.0 {
+        rate_multiplier
+    } else {
+        1.0
+    };
+    UnifiedCostBreakdown {
+        known: true,
+        pricing_model: Some(operation.to_owned()),
+        price_source: Some(vm2_core::routing::MEDIA_PRICE_SOURCE.to_owned()),
+        price_version: version,
+        total_cost: round8(total),
+        actual_cost: round8(total * multiplier),
+        ..Default::default()
     }
+}
+
+pub(crate) struct ActionBillingLogSpec<'a> {
+    pub(crate) request_id: &'a CompactString,
+    pub(crate) method: &'static str,
+    pub(crate) path: &'a str,
+    pub(crate) protocol: &'static str,
+    pub(crate) via: &'static str,
+    pub(crate) req_model: &'a str,
+    pub(crate) up_model: &'a str,
+    pub(crate) vm_id: Option<&'a str>,
+    pub(crate) account_id: Option<&'a str>,
+    pub(crate) status: u16,
+    pub(crate) attempt_count: i32,
+    pub(crate) duration_ms: i64,
+    pub(crate) usage_json: Option<&'a Value>,
+    pub(crate) is_images: bool,
+    /// Images a Codex account produced; the daily limit is restored from it after a restart.
+    pub(crate) codex_images: Option<u32>,
+    /// Set by the Codex media routes only; every other action leaves it empty.
+    pub(crate) media: Option<MediaBilling>,
+    pub(crate) inbound_val: Option<&'a Value>,
+    pub(crate) outbound_val: Option<&'a Value>,
+    pub(crate) response_val: Option<&'a Value>,
+    pub(crate) response_headers: Option<&'a HeaderMap>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) error_message: Option<String>,
 }
 
 pub(super) async fn acquire_action_conc_and_recheck_quota(
@@ -1105,7 +1370,21 @@ pub(super) async fn acquire_action_conc_and_recheck_quota(
     }
 }
 
-pub(super) async fn record_action_billing_and_log(
+/// `usage_logs.image_usage`: the upstream usage object, plus `generated_images` when the count is
+/// not one (the count a row without the field stands for).
+pub(super) fn logged_image_usage(usage: Option<&Value>, images: Option<u32>) -> Option<String> {
+    let Some(n) = images.filter(|&n| n != 1) else {
+        return usage.map(|v| serde_json::to_string(v).unwrap_or_default());
+    };
+    let mut fields = usage
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    fields.insert("generated_images".to_owned(), json!(n));
+    Some(Value::Object(fields).to_string())
+}
+
+pub(crate) async fn record_action_billing_and_log(
     dp: &GatewayDataPlane,
     api_key: &ApiKeyAuthRecord,
     headers: &HeaderMap,
@@ -1129,6 +1408,8 @@ pub(super) async fn record_action_billing_and_log(
         duration_ms,
         usage_json,
         is_images,
+        codex_images,
+        media,
         inbound_val,
         outbound_val,
         response_val,
@@ -1137,32 +1418,49 @@ pub(super) async fn record_action_billing_and_log(
         error_message,
     } = spec;
     let now_ms = current_time_ms();
-    let image_usage = if is_images && status < 300 {
-        usage_json.map(|u| ImageUsageInput::from_usage_json(u, Some(up_model.to_owned()), true))
-    } else {
-        None
-    };
-    let pricing_in = UnifiedPricingInput {
-        image: image_usage,
-        channel: PricingChannelContext {
-            via: Some(via.to_owned()),
-            auth_method: Some("oauth".to_owned()),
-        },
-        ..Default::default()
-    };
-    let cost = if is_images && status < 300 && usage_json.is_some() {
-        Some(dp.price_catalog.calculate_cost(
+    let cost = if let Some(billing) = media {
+        Some(media_cost(
+            billing,
             up_model,
-            &pricing_in,
+            status,
             api_key.rate_multiplier,
-            now_ms as i64,
         ))
+    } else if is_images
+        && status < 300
+        && let Some(usage) = usage_json
+    {
+        let at = now_ms as i64;
+        Some(
+            dp.price_catalog
+                .standard_image_cost(api_key, up_model, usage, at)
+                .unwrap_or_else(|| {
+                    // Non-registry aliases and custom prices still use the catalog resolver.
+                    dp.price_catalog.calculate_cost(
+                        up_model,
+                        &UnifiedPricingInput {
+                            image: Some(ImageUsageInput::from_usage_json(
+                                usage,
+                                Some(up_model.to_owned()),
+                                true,
+                            )),
+                            ..Default::default()
+                        },
+                        api_key.rate_multiplier,
+                        at,
+                    )
+                }),
+        )
     } else {
         None
     };
 
     let actual_cost = cost.as_ref().map(|c| c.actual_cost).unwrap_or(0.0);
-    if status < 300 && (actual_cost > 0.0 || api_key.effective_quota_requests() > 0) {
+    if status < 300
+        && !matches!(media, Some(MediaBilling::LogOnly))
+        && (actual_cost > 0.0
+            || api_key.effective_quota_requests() > 0
+            || dp.auth_store.has_request_reservation())
+    {
         let force_sync = should_force_sync_flush_for_request(api_key, actual_cost, 1, now_ms);
         let delta = BillingDelta {
             api_key_id: api_key.id.clone(),
@@ -1268,6 +1566,8 @@ pub(super) async fn record_action_billing_and_log(
         final_state: Some(
             if status < 300 {
                 "verified"
+            } else if media.is_some() && status == 499 {
+                "cancelled"
             } else {
                 "upstream_error"
             }
@@ -1275,7 +1575,21 @@ pub(super) async fn record_action_billing_and_log(
         ),
         attempt_count: Some(attempt_count),
         image_cost: cost.as_ref().filter(|c| c.known).and_then(|c| c.image_cost),
-        image_usage: usage_json.map(|v| serde_json::to_string(v).unwrap_or_default()),
+        image_usage: if is_images
+            && status < 300
+            && media.is_none()
+            && (!cost.as_ref().is_some_and(|c| c.known)
+                || usage_json.is_some_and(ImageUsageInput::cache_count_omitted))
+        {
+            let mut fields = usage_json
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            fields.insert("image_usage_incomplete".to_owned(), Value::Bool(true));
+            logged_image_usage(Some(&Value::Object(fields)), codex_images)
+        } else {
+            logged_image_usage(usage_json, codex_images)
+        },
         total_cost: cost.as_ref().filter(|c| c.known).map(|c| c.total_cost),
         actual_cost: cost.as_ref().filter(|c| c.known).map(|c| c.actual_cost),
         pricing_model: cost.as_ref().map(|c| c.db_pricing_model().to_owned()),
@@ -1339,7 +1653,9 @@ pub(super) async fn record_action_billing_and_log(
 }
 
 pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Duration, usize) {
-    let routing = dp.fleet_store.routing();
+    let routing = dp
+        .fleet_store
+        .routing_for_vendor(dp.fleet_store.routing(), "openai");
     let cfg = dp.failover.config().resolve_with_routing(&routing.raw);
     let max_attempts = cfg
         .max_account_switches
@@ -1352,4 +1668,54 @@ pub(crate) fn action_timeouts_for_codex(dp: &GatewayDataPlane) -> (Duration, Dur
         Duration::from_millis(cfg.stream_idle_timeout_ms.max(1)),
         max_attempts,
     )
+}
+
+#[cfg(test)]
+mod action_desensitize_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn image_attempts_share_one_queue_budget() {
+        let mut queue = QueueBudget::new("openai.images");
+        assert_eq!(queue.wait_ms(300_000), 55_000);
+        for left in [15_000, 1_000] {
+            let since = tokio::time::Instant::now();
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            queue.charge(since);
+            assert_eq!(queue.wait_ms(300_000), left);
+        }
+        assert!(queue.spent());
+        assert_eq!(queue.wait_ms(200), 200);
+        assert_eq!(QueueBudget::new("openai.search").wait_ms(120_000), 120_000);
+    }
+
+    #[test]
+    fn desensitize_action_terminal_outcome_maps_401_to_503_pool_unavailable() {
+        let mut headers = HeaderMap::new();
+        let mut payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut payload,
+            false,
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            payload.pointer("/error/code").and_then(Value::as_str),
+            Some("pool_unavailable")
+        );
+
+        let mut diag_payload = json!({
+            "error": { "type": "authentication_error", "message": "token_expired" }
+        });
+        let diag_status = desensitize_action_terminal_outcome(
+            StatusCode::UNAUTHORIZED,
+            &mut headers,
+            &mut diag_payload,
+            true,
+        );
+        assert_eq!(diag_status, StatusCode::UNAUTHORIZED);
+    }
 }

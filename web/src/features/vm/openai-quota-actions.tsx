@@ -59,6 +59,7 @@ function useOpenaiQuotaActions(vm: Vm) {
   })
 
   const resetQuota = useMutation({
+    meta: { vmWrite: true },
     mutationFn: () =>
       api<OpenaiQuotaPayload>(
         `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,
@@ -86,24 +87,6 @@ function useOpenaiQuotaActions(vm: Vm) {
     setConfirm,
     busy: queryQuota.isPending || resetQuota.isPending,
   }
-}
-
-export function CodexQuotaRetry({ vm }: { vm: Vm }) {
-  const { busy, queryQuota } = useOpenaiQuotaActions(vm)
-  const canUse = useVmPerms().credential
-  if (!canUse) return null
-  return (
-    <Button
-      type='button'
-      size='sm'
-      variant='outline'
-      disabled={busy}
-      onClick={() => queryQuota.mutate()}
-    >
-      <RefreshCw className={cn('size-3', busy && 'animate-spin')} />
-      {busy ? '刷新中' : '刷新额度'}
-    </Button>
-  )
 }
 
 export function OpenaiQuotaActions({
