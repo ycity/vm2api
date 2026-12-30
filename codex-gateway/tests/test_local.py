@@ -477,9 +477,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     systemd_dir = tmp_path / 'systemd'
     systemd_dir.mkdir()
-    saved = (envs.SYSTEMD, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry)
+    tmpfiles_dir = tmp_path / 'tmpfiles.d'
+    tmpfiles_dir.mkdir()
+    saved = (envs.SYSTEMD, envs.TMPFILES, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry)
     try:
         envs.SYSTEMD = systemd_dir
+        envs.TMPFILES = tmpfiles_dir
         envs.MANAGED_REQUIREMENTS_PATH = req
         envs.load_registry = lambda: {'envs': {'demo': {'max_workers': 4, 'memory_max': '3G', 'cpu_quota': '150%',
                                                          'timezone': 'Asia/Tokyo', 'enabled': True}}}
@@ -491,18 +494,20 @@ with tempfile.TemporaryDirectory() as tmp:
               'env unit binds managed requirements read-only next to hostname and machine-id')
         check(all(k in unit_text for k in ('PrivateNetwork=yes', 'ProtectHome=tmpfs', 'ProtectSystem=strict',
                                             'Environment=TZ=Asia/Tokyo', 'Environment=CGW_MAX_WORKERS=4',
-                                            'MemoryMax=3G', 'CPUQuota=150%')),
-              'env unit keeps network, filesystem, timezone and resource limits')
+                                            'MemoryMax=3G', 'CPUQuota=150%', 'systemd-tmpfiles-setup.service')),
+              'env unit keeps network, filesystem, timezone, tmpfiles ordering and resource limits')
         check(envs._units_stale('demo'), 'units count as stale while missing from disk')
         (systemd_dir / envs.env_unit('demo')).write_text('[Unit]\nold template\n', encoding='utf-8')
         (systemd_dir / envs.egress_unit('demo')).write_text(envs._egress_unit_text('demo'), encoding='utf-8')
         check(envs._units_stale('demo'), 'units count as stale when the on-disk env unit predates the managed bind')
         envs._write_env_units('demo', 4, '3G', '150%', 'Asia/Tokyo')
         check(not envs._units_stale('demo')
-              and (systemd_dir / envs.env_unit('demo')).read_text(encoding='utf-8') == unit_text,
-              'units are current after writing them from the current template')
+              and (systemd_dir / envs.env_unit('demo')).read_text(encoding='utf-8') == unit_text
+              and (tmpfiles_dir / 'codex-gateway.conf').is_file()
+              and '0771 cgw-demo cgw-demo' in (tmpfiles_dir / 'codex-gateway-env-demo.conf').read_text(encoding='utf-8'),
+              'units and tmpfiles.d entries are current after writing them from the current template')
     finally:
-        envs.SYSTEMD, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry = saved
+        envs.SYSTEMD, envs.TMPFILES, envs.MANAGED_REQUIREMENTS_PATH, envs.load_registry = saved
 
 # 13. Gateway model catalog: the official CLI's own tool surface is removed, client tools are called directly
 backend_catalog = {'fetched_at': '2026-12-20T05:08:56.968610304Z', 'etag': 'x', 'models': [

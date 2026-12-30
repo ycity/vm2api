@@ -30,6 +30,7 @@ from .common import (ADMIN_SOCK, BIN_LINK, ENV_UID_FIRST, ENV_UID_LAST, ETC, GAT
                      save_registry, uid_of)
 
 DEFAULTS = {'max_workers': 2, 'memory_max': '2G', 'cpu_quota': '200%'}
+TMPFILES = Path('/etc/tmpfiles.d')
 MEMORY_MAX_RE = re.compile(r'^[1-9]\d*[KMG]$')
 CPU_QUOTA_RE = re.compile(r'^[1-9]\d*%$')
 
@@ -112,7 +113,7 @@ def _ensure_dir(path, mode=0o755, uid=0, gid=0):
 def _write_gateway_unit():
     unit = """[Unit]
 Description=Codex Gateway (official codex CLI pool and vm2api ABI 2 host)
-After=network-online.target codex-hostadmin.socket
+After=network-online.target codex-hostadmin.socket systemd-tmpfiles-setup.service
 Wants=network-online.target codex-hostadmin.socket
 
 [Service]
@@ -128,8 +129,6 @@ ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths={vm2api_dir} {run_dir}
 ReadOnlyPaths={etc_dir} {install}
-RuntimeDirectory=codex-gateway
-RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -231,6 +230,32 @@ def _ensure_managed_requirements(path=None):
     return path
 
 
+def _base_tmpfile():
+    return TMPFILES / 'codex-gateway.conf'
+
+
+def _env_tmpfile(name):
+    return TMPFILES / ('codex-gateway-env-%s.conf' % name)
+
+
+def _write_base_tmpfile():
+    if not TMPFILES.is_dir():
+        return
+    content = (
+        'd %s 0755 root root -\n'
+        'd %s/envs 0755 root root -\n'
+    ) % (RUN, RUN)
+    atomic_write(_base_tmpfile(), content, mode=0o644)
+
+
+def _write_env_tmpfile(name):
+    if not TMPFILES.is_dir():
+        return
+    e_user = env_user(name)
+    content = 'd %s 0771 %s %s -\n' % (env_run_dir(name), e_user, e_user)
+    atomic_write(_env_tmpfile(name), content, mode=0o644)
+
+
 def _egress_unit_text(name):
     x_user = egress_user(name)
     e_user = env_user(name)
@@ -238,7 +263,7 @@ def _egress_unit_text(name):
     rdir = env_run_dir(name)
     return """[Unit]
 Description=Codex Gateway Egress Proxy for {name}
-After=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service
 Wants=network-online.target
 
 [Service]
@@ -274,7 +299,7 @@ def _env_unit_text(name, max_workers, memory_max, cpu_quota, timezone='', manage
     managed = str(managed if managed is not None else MANAGED_REQUIREMENTS_PATH)
     return """[Unit]
 Description=Codex Gateway Isolated Environment {name}
-After={egress_unit}
+After={egress_unit} systemd-tmpfiles-setup.service
 Requires={egress_unit}
 
 [Service]
@@ -312,6 +337,8 @@ WantedBy=multi-user.target
 
 def _write_env_units(name, max_workers, memory_max, cpu_quota, timezone=''):
     managed = _ensure_managed_requirements()
+    _write_base_tmpfile()
+    _write_env_tmpfile(name)
     atomic_write(SYSTEMD / egress_unit(name), _egress_unit_text(name), mode=0o644)
     atomic_write(SYSTEMD / env_unit(name),
                  _env_unit_text(name, max_workers, memory_max, cpu_quota, timezone, managed=managed), mode=0o644)
@@ -361,8 +388,9 @@ def install_base():
     _ensure_dir(VAR, 0o755, 0, 0)
     _ensure_dir(VAR / 'envs', 0o711, 0, 0)
     _ensure_dir(VM2API_DIR, 0o750, uid, gid)
-    _ensure_dir(RUN, 0o755, uid, gid)
+    _ensure_dir(RUN, 0o755, 0, 0)
     _ensure_dir(RUN / 'envs', 0o755, 0, 0)
+    _write_base_tmpfile()
     if not VM2API_TOKEN.is_file():
         atomic_write(VM2API_TOKEN, secrets.token_hex(24) + '\n', mode=0o600, uid=uid, gid=gid)
     else:
@@ -567,7 +595,7 @@ def remove(name):
     need_root()
     check_name(name)
     _run('systemctl', 'disable', '--now', env_unit(name), egress_unit(name), check=False)
-    for u in (SYSTEMD / env_unit(name), SYSTEMD / egress_unit(name)):
+    for u in (SYSTEMD / env_unit(name), SYSTEMD / egress_unit(name), _env_tmpfile(name)):
         if u.exists():
             u.unlink()
     _run('systemctl', 'daemon-reload', check=False)
