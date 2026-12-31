@@ -381,16 +381,29 @@ class Host:
             account.update({'eligibility': auth['eligibility'], 'upstream_reason': found[0] if found else '',
                             'error_message': str(auth.get('reason') or '')[:240]})
         capacity = max(1, int(entry.get('max_workers') or 1))
+        conc_override = record.get('concurrency_override')
+        if not isinstance(conc_override, bool):
+            conc_override = True
+        stored_sessions = record.get('max_sessions')
+        sessions_override = (
+            record.get('max_sessions_override') is True
+            and isinstance(stored_sessions, int)
+            and not isinstance(stored_sessions, bool)
+            and 1 <= stored_sessions <= 256
+        )
         view = {
             'id': record.get('id'), 'name': record.get('name') or name, 'proxy_id': record.get('proxy_id'),
             'auth_state': state, 'auth_method': 'oauth', 'runtime_ready': bool(reached),
-            'max_concurrency': capacity, 'max_sessions': capacity, 'active_slots': env.in_flight if env else 0,
+            'max_concurrency': capacity, 'concurrency_override': conc_override,
+            'max_sessions_override': sessions_override, 'active_slots': env.in_flight if env else 0,
             'capabilities': [], 'kernel_version': ((env.knowledge or {}).get('agent') if env and env.knowledge else None) or VERSION,
             'models': [public(model) for model in models], 'models_discovered': bool(models),
             'account': account, 'telemetry_enabled': bool(record.get('telemetry', True)),
             'created_at': entry.get('created') or record.get('added') or '',
             'updated_at': entry.get('changed') or entry.get('created') or record.get('added') or '',
         }
+        if sessions_override:
+            view['max_sessions'] = int(stored_sessions)
         if last:
             view['last_inference'] = last
             view['last_inference_proxy_sha256'] = record.get('proxy_sha256') or ''
@@ -706,18 +719,30 @@ class Host:
                 or not url or len(url) > 2048:
             raise Problem(400, 'gemini_invalid_environment',
                           'a name, a proxy and an id of the form gemini-<24 hex> are needed')
-        limit = body.get('max_concurrency')
-        limit = max(1, min(128, limit)) if isinstance(limit, int) and not isinstance(limit, bool) else 2
+        raw_conc = body.get('max_concurrency')
+        has_conc = isinstance(raw_conc, int) and not isinstance(raw_conc, bool)
+        if raw_conc is not None and (not has_conc or not 1 <= raw_conc <= 128):
+            raise Problem(400, 'gemini_invalid_request', 'max_concurrency must be a whole number from 1 to 128')
+        limit = raw_conc if has_conc else 2
+        raw_sessions = body.get('max_sessions')
+        has_sessions = isinstance(raw_sessions, int) and not isinstance(raw_sessions, bool)
+        if raw_sessions is not None and (not has_sessions or not 1 <= raw_sessions <= 256):
+            raise Problem(400, 'gemini_invalid_request', 'max_sessions must be a whole number from 1 to 256')
         identity = {key: body[key] for key in ('computer_profile', 'system_files') if isinstance(body.get(key), dict)} or None
         name = panel_name(identifier)
         if name in (load_registry().get('envs') or {}):
             raise Problem(409, 'gemini_environment_conflict', 'an environment with that id already exists')
         # The control plane gives a create sixty seconds, and deletes what it is not told about.
         deadline = time.monotonic() + 50
+        panel_meta = {'id': identifier, 'name': title, 'proxy_id': proxy_id,
+                      'telemetry': body.get('telemetry_enabled', True),
+                      'concurrency_override': has_conc}
+        if has_sessions:
+            panel_meta['max_sessions'] = raw_sessions
+            panel_meta['max_sessions_override'] = True
         try:
             await asyncio.wait_for(self.ask('create', name=name, proxy_url=url, max_workers=limit, identity=identity,
-                                            panel={'id': identifier, 'name': title, 'proxy_id': proxy_id,
-                                                   'telemetry': body.get('telemetry_enabled', True)}), 44)
+                                            panel=panel_meta), 44)
         except asyncio.TimeoutError:
             raise Problem(504, 'gemini_inference_timeout', 'creating the environment took too long') from None
         self.gateway.refresh()
@@ -1010,14 +1035,42 @@ class Host:
 
     async def op_concurrency_set(self, body):
         name = self.env(body)
-        limit = body.get('max_concurrency')
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 128:
-            raise Problem(400, 'gemini_invalid_request', 'max_concurrency must be a whole number from 1 to 128')
-        idle = self.idle(name)
-        await self.ask('workers', name=name, max_workers=limit, restart=idle)
-        self.gateway.refresh()
-        if idle:
-            await self.wait_daemon(name, 20)
+        has_conc = 'max_concurrency' in body
+        has_sessions = 'max_sessions' in body
+        if not has_conc and not has_sessions:
+            raise Problem(400, 'gemini_invalid_request', 'max_concurrency or max_sessions is required')
+        conc_val = body.get('max_concurrency') if has_conc else None
+        if has_conc and conc_val is not None:
+            if not isinstance(conc_val, int) or isinstance(conc_val, bool) or not 1 <= conc_val <= 128:
+                raise Problem(400, 'gemini_invalid_request', 'max_concurrency must be a whole number from 1 to 128')
+        sessions_val = body.get('max_sessions') if has_sessions else None
+        if has_sessions and sessions_val is not None:
+            if not isinstance(sessions_val, int) or isinstance(sessions_val, bool) or not 1 <= sessions_val <= 256:
+                raise Problem(400, 'gemini_invalid_request', 'max_sessions must be a whole number from 1 to 256')
+        record_patch = {}
+        if has_sessions:
+            if sessions_val is None:
+                record_patch['max_sessions_override'] = False
+            else:
+                record_patch['max_sessions'] = sessions_val
+                record_patch['max_sessions_override'] = True
+        if has_conc:
+            if conc_val is None:
+                record_patch['concurrency_override'] = False
+            else:
+                current_rec = (self.entries().get(name) or {}).get('vm2api') or {}
+                if current_rec.get('concurrency_override') is False or record_patch:
+                    record_patch['concurrency_override'] = True
+        if record_patch:
+            await self.ask('record', name=name, **record_patch)
+        if has_conc and conc_val is not None:
+            idle = self.idle(name)
+            await self.ask('workers', name=name, max_workers=conc_val, restart=idle)
+            self.gateway.refresh()
+            if idle:
+                await self.wait_daemon(name, 20)
+        else:
+            self.gateway.refresh()
         return self.view(name)
 
     async def op_telemetry_set(self, body):

@@ -231,8 +231,9 @@ def main():
                 write_registry(registry)
             elif op == 'record':
                 keep_identity(name, request.get('identity'))
-                found['vm2api'].update({key: request[key] for key in ('proxy_id', 'proxy_sha256', 'telemetry', 'signed_in_at', 'email')
-                                        if key in request})
+                found['vm2api'].update({key: request[key] for key in (
+                    'proxy_id', 'proxy_sha256', 'telemetry', 'signed_in_at', 'email',
+                    'concurrency_override', 'max_sessions_override', 'max_sessions') if key in request})
                 write_registry(registry)
             else:
                 return {'ok': False, 'error': 'unknown helper operation %r' % op}
@@ -477,7 +478,33 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 129})
     check('concurrency-set: above what an environment takes here is refused', status == 400 and body['code'] == 'gemini_invalid_request', body)
     status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 2})
-    check('concurrency-set: back to two', status == 200 and body['max_concurrency'] == 2)
+    check('concurrency-set: back to two', status == 200 and body['max_concurrency'] == 2
+          and body['concurrency_override'] is True and body['max_sessions_override'] is False
+          and 'max_sessions' not in body, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_sessions': 20})
+    check('concurrency-set: max_sessions alone is accepted without touching workers', status == 200
+          and body['max_sessions'] == 20 and body['max_sessions_override'] is True
+          and body['max_concurrency'] == 2 and helper.calls[-1]['op'] == 'record'
+          and read_registry()['envs']['alpha']['vm2api']['max_sessions'] == 20, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_sessions': 257})
+    check('concurrency-set: max_sessions above 256 is refused', status == 400 and body['code'] == 'gemini_invalid_request', body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_sessions': None})
+    check('concurrency-set: max_sessions null clears override', status == 200
+          and body['max_sessions_override'] is False and 'max_sessions' not in body, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': None})
+    check('concurrency-set: max_concurrency null clears override', status == 200
+          and body['concurrency_override'] is False and body['max_concurrency'] == 2, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 4, 'max_sessions': 12})
+    check('concurrency-set: both max_concurrency and max_sessions together', status == 200
+          and body['max_concurrency'] == 4 and body['concurrency_override'] is True
+          and body['max_sessions'] == 12 and body['max_sessions_override'] is True
+          and read_registry()['envs']['alpha']['max_workers'] == 4, body)
+    status, body = op('concurrency-set', {'id': alpha, 'max_concurrency': 2, 'max_sessions': None})
+    check('concurrency-set: restore concurrency 2 and default sessions', status == 200
+          and body['max_concurrency'] == 2 and body['concurrency_override'] is True
+          and body['max_sessions_override'] is False and 'max_sessions' not in body, body)
+    status, body = op('concurrency-set', {'id': alpha})
+    check('concurrency-set: empty payload is refused', status == 400 and body['code'] == 'gemini_invalid_request', body)
     status, body = op('telemetry-set', {'id': alpha, 'telemetry_enabled': False})
     check('telemetry-set: recorded and shown back', status == 200 and body['telemetry_enabled'] is False
           and read_registry()['envs']['alpha']['vm2api']['telemetry'] is False, body)
@@ -897,10 +924,13 @@ def run(control, helper, root, names, alpha, beta, said, hits, read_registry, en
     made = 'gemini-' + 'c0ffee' * 4
     identity = {'computer_profile': {'machine_id': 'from-vm2api', 'hostname': 'vm2api-host'}, 'system_files': {'hosts': 'a'}}
     status, body = op('create', {'id': made, 'name': 'Made in the panel', 'proxy_id': 'px-test', 'proxy_url': PROXY, 'max_concurrency': 2,
+                                 'max_sessions': 16,
                                  'computer_profile': identity['computer_profile'], 'system_files': identity['system_files'],
                                  'telemetry_enabled': True}, timeout=70)      # the control plane allows sixty seconds
     check('create: made, and the identity vm2api sent is echoed', status == 200 and body['id'] == made and body['name'] == 'Made in the panel'
           and body['computer_profile'] == identity['computer_profile'] and body['auth_state'] == 'unverified'
+          and body['max_concurrency'] == 2 and body['concurrency_override'] is True
+          and body['max_sessions'] == 16 and body['max_sessions_override'] is True
           and helper.calls[-1]['op'] == 'create' and helper.calls[-1]['panel']['id'] == made, body)
     check('create: up, and not signed in yet', body.get('runtime_ready') is True and body['account']['state'] == 'partial', body)
     fresh = 'v-' + made[-12:]
@@ -1275,6 +1305,12 @@ def helper_tests(root):
     check('helper: a record keeps what it was given and nothing else', answer['ok'] and envs.calls[-2][2] == {
         'proxy_id': 'px-9', 'email': 'someone@example.com', 'telemetry': False, 'signed_in_at': '2026-12-11T00:00:00Z'}
           and envs.calls[-1] == ('identity', 'alpha', {'computer_profile': {'a': 1}}), envs.calls[-2:])
+    answer = hostadmin.handle({'op': 'record', 'name': 'alpha', 'max_sessions': 20, 'max_sessions_override': True,
+                               'concurrency_override': False}, envs)
+    check('helper: record accepts capacity override fields', answer['ok'] and envs.calls[-1][2] == {
+        'max_sessions': 20, 'max_sessions_override': True, 'concurrency_override': False}, answer)
+    answer = hostadmin.handle({'op': 'record', 'name': 'alpha', 'max_sessions': 257}, envs)
+    check('helper: record refuses out-of-range max_sessions', answer['ok'] is False, answer)
     answer = hostadmin.handle({'op': 'record', 'name': 'alpha', 'email': 'two\nlines'}, envs)
     check('helper: nothing that is not one short line is recorded', answer['ok'] is False, answer)
     answer = hostadmin.handle({'op': 'enabled', 'name': 'alpha', 'enabled': False}, envs)

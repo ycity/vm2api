@@ -91,8 +91,14 @@ def run(op, request, env):
         fields = {key: _text(request, key, limit) for key, limit in (('proxy_id', 64), ('proxy_sha256', 64), ('email', 254))}
         fields['signed_in_at'] = _text(request, 'signed_in_at', 40)
         fields = {key: value for key, value in fields.items() if value}
-        if isinstance(request.get('telemetry'), bool):
-            fields['telemetry'] = request['telemetry']
+        for flag in ('telemetry', 'concurrency_override', 'max_sessions_override'):
+            if isinstance(request.get(flag), bool):
+                fields[flag] = request[flag]
+        if 'max_sessions' in request and request['max_sessions'] is not None:
+            ms = request['max_sessions']
+            if not isinstance(ms, int) or isinstance(ms, bool) or not 1 <= ms <= 256:
+                raise ValueError('max_sessions must be a whole number from 1 to 256')
+            fields['max_sessions'] = ms
         if fields:
             env.vm2api_patch(name, **fields)
         if isinstance(request.get('identity'), dict):

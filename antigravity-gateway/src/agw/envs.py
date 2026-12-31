@@ -357,10 +357,18 @@ def create(name, proxy_url, start=True, panel=None, identity=None, **options):
         registry['envs'][name] = {'uid': uid, 'egress_uid': egress_uid, 'hostname': hostname, 'created': now(),
                                   'enabled': True, **spec}
         if panel is not None:
-            registry['envs'][name]['vm2api'] = {
+            vm2api_rec = {
                 'id': panel['id'], 'name': panel['name'], 'proxy_id': panel['proxy_id'], 'added': now(),
                 'proxy_sha256': hashlib.sha256(proxy_url.strip().encode()).hexdigest(),
                 'telemetry': bool(panel.get('telemetry', True))}
+            if isinstance(panel.get('concurrency_override'), bool):
+                vm2api_rec['concurrency_override'] = panel['concurrency_override']
+            if isinstance(panel.get('max_sessions_override'), bool):
+                vm2api_rec['max_sessions_override'] = panel['max_sessions_override']
+            ms = panel.get('max_sessions')
+            if isinstance(ms, int) and not isinstance(ms, bool) and 1 <= ms <= 256:
+                vm2api_rec['max_sessions'] = ms
+            registry['envs'][name]['vm2api'] = vm2api_rec
         save_registry(registry)
         if panel is not None and isinstance(identity, dict):
             store_identity(name, identity)
