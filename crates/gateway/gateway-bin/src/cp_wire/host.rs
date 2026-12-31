@@ -254,8 +254,6 @@ pub struct HostInputs<'a> {
     pub health: Arc<WorkerHealthCache>,
     /// Shared Codex kernel supervisor (`CodexKernelSupervisor`) for Codex slot delegation.
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
-    /// External host Claude gateway supervisor (`claude-gateway`, `runtime.type == "host"`).
-    pub claude_host: Arc<crate::claude_host::ClaudeHostSupervisor>,
     /// Live `getModelPolicy().models` for every kernel.json write.
     pub model_policy_models: vm2_hostports::execution::ModelPolicyModels,
     /// Optional `persistRoutingPatch(patch)` hook routed through `RoutingRuntime`.
