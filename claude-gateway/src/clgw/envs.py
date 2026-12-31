@@ -556,6 +556,7 @@ SupplementaryGroups={gw_group}
 Environment=CLGW_MAX_WORKERS={max_workers}
 Environment=CLGW_HOME_DIR=/home/dev
 Environment=CLGW_WORKSPACE_DIR=/home/dev/workspace
+Environment=CLGW_STATE_DIR=/var/lib/appstate
 Environment=CLGW_TMP_DIR=/tmp
 Environment=CLGW_GATEWAY_UID={gw_uid}
 Environment=CLGW_GATEWAY_GID={gw_gid}
@@ -574,7 +575,7 @@ CapabilityBoundingSet=CAP_SYS_ADMIN
 AmbientCapabilities=CAP_SYS_ADMIN
 InaccessiblePaths={inaccessible}
 BindReadOnlyPaths={ident}/hostname:/etc/hostname {ident}/machine-id:/etc/machine-id {ident}/hosts:/etc/hosts {ident}/resolv.conf:/etc/resolv.conf {ident}/passwd:/etc/passwd {ident}/group:/etc/group
-BindPaths={edir}/home:/home/dev {edir}/work:/home/dev/workspace
+BindPaths={edir}/home:/home/dev {edir}/work:/home/dev/workspace {edir}/state:/var/lib/appstate
 ReadOnlyPaths={install}
 ReadWritePaths={rdir}
 
@@ -634,6 +635,7 @@ def _env_unit_text_docker(name, max_workers, memory_max, cpu_quota, timezone='',
         '-e', 'CLGW_MAX_WORKERS=%d' % int(max_workers),
         '-e', 'CLGW_HOME_DIR=/home/dev',
         '-e', 'CLGW_WORKSPACE_DIR=/home/dev/workspace',
+        '-e', 'CLGW_STATE_DIR=/var/lib/appstate',
         '-e', 'CLGW_TMP_DIR=/tmp',
         '-e', 'CLGW_ENV_SOCK=/run/app/env.sock',
         '-e', 'CLGW_EGRESS_SOCK=/run/app/egress.sock',
@@ -652,6 +654,7 @@ def _env_unit_text_docker(name, max_workers, memory_max, cpu_quota, timezone='',
         '-v', '%s/runtime/current/manifest.json:/usr/local/lib/pyagent/runtime-manifest.json:ro' % INSTALL,
         '-v', '%s/home:/home/dev' % edir,
         '-v', '%s/work:/home/dev/workspace' % edir,
+        '-v', '%s/state:/var/lib/appstate' % edir,
         '-v', '%s:/run/app' % rdir,
         '-v', '%s/machine-id:/etc/machine-id:ro' % ident,
         '-v', '%s/passwd:/etc/passwd:ro' % ident,
@@ -716,6 +719,13 @@ def _render_env_unit(name, entry):
 def _write_env_units(name, entry):
     _write_base_tmpfile()
     _write_env_tmpfile(name)
+    euid = entry.get('uid')
+    if euid is None:
+        try:
+            euid = uid_of(env_user(name))
+        except KeyError:
+            euid = 0
+    _ensure_dir(env_dir(name) / 'state', 0o700, int(euid), int(euid))
     if (entry.get('runtime_mode') or 'systemd') == 'docker':
         _ensure_dir(empty_mask_dir(), 0o555, 0, 0)
         _ensure_docker_network(name)
@@ -798,6 +808,7 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
     _ensure_dir(claude_home(name), 0o700, euid, egid)
     _ensure_dir(env_tmp(name), 0o700, euid, egid)
     _ensure_dir(env_work(name), 0o700, euid, egid)
+    _ensure_dir(env_dir(name) / 'state', 0o700, euid, egid)
 
     hostname = HOSTNAME_PREFIX + secrets.token_hex(4)
     tz = validate_timezone(timezone) if timezone else ''

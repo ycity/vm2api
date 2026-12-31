@@ -295,12 +295,16 @@ class EnvDaemon:
         self.slots = OrderedDict()     # slot_id -> SessionSlot
         self._slot_seq = 0
         self._slot_lock = asyncio.Lock()
-        self.cache_tree = CacheTree(self.home_dir / '.claude-gateway' / 'cache_tree.json')
+        state_dir = Path(os.environ.get('CLGW_STATE_DIR') or (self.home_dir / '.cache' / 'session-state'))
+        self.cache_tree = CacheTree(state_dir / 'cache_tree.json')
         self.last_rate_limits = {}
         self.cached_models = []
         self.started_at = time.time()
 
     def _child_env(self):
+        http_p = 'http://127.0.0.1:%d' % self.relay_http
+        socks_p = 'socks5h://127.0.0.1:%d' % self.relay_socks
+        no_p = 'localhost,127.0.0.1'
         env = {
             'PATH': '/usr/local/bin:/usr/bin:/bin',
             'HOME': str(self.home_dir),
@@ -308,10 +312,14 @@ class EnvDaemon:
             'LOGNAME': 'dev',
             'TMPDIR': str(self.tmp_dir),
             'CLAUDE_CONFIG_DIR': str(self.home_dir / '.claude'),
-            'HTTP_PROXY': 'http://127.0.0.1:%d' % self.relay_http,
-            'HTTPS_PROXY': 'http://127.0.0.1:%d' % self.relay_http,
-            'ALL_PROXY': 'socks5h://127.0.0.1:%d' % self.relay_socks,
-            'NO_PROXY': 'localhost,127.0.0.1',
+            'HTTP_PROXY': http_p,
+            'HTTPS_PROXY': http_p,
+            'ALL_PROXY': socks_p,
+            'NO_PROXY': no_p,
+            'http_proxy': http_p,
+            'https_proxy': http_p,
+            'all_proxy': socks_p,
+            'no_proxy': no_p,
             'DISABLE_AUTOUPDATER': '1',
             'DISABLE_ERROR_REPORTING': '1',
             'NO_COLOR': '1',
