@@ -642,6 +642,107 @@ def _sanitize_history_item(item, tool_maps=None):
     return None
 
 
+
+_UNSUPPORTED_STRICT_SCHEMA_KEYS = frozenset({
+    'dependentRequired', 'dependentSchemas', 'dependencies',
+    'minProperties', 'maxProperties', 'propertyNames', 'patternProperties',
+    'unevaluatedProperties', 'if', 'then', 'else', 'not', '$schema', '$id',
+})
+
+
+def _infer_enum_type(vals):
+    if not vals:
+        return None
+    types = set()
+    for v in vals:
+        if v is None:
+            types.add('null')
+        elif isinstance(v, bool):
+            types.add('boolean')
+        elif isinstance(v, int):
+            types.add('integer')
+        elif isinstance(v, float):
+            types.add('number')
+        elif isinstance(v, str):
+            types.add('string')
+        else:
+            return None
+    return next(iter(types)) if len(types) == 1 else sorted(types)
+
+
+def _schema_allows_null(node):
+    if not isinstance(node, dict):
+        return False
+    t = node.get('type')
+    if t == 'null' or (isinstance(t, list) and 'null' in t):
+        return True
+    for kw in ('anyOf', 'oneOf'):
+        if isinstance(node.get(kw), list) and any(
+            isinstance(x, dict) and x.get('type') == 'null' for x in node[kw]
+        ):
+            return True
+    return False
+
+
+def _make_schema_nullable(node):
+    if not isinstance(node, dict) or _schema_allows_null(node):
+        return node
+    if 'anyOf' in node and isinstance(node['anyOf'], list):
+        out = dict(node)
+        out['anyOf'] = list(node['anyOf']) + [{'type': 'null'}]
+        return out
+    return {'anyOf': [node, {'type': 'null'}]}
+
+
+def normalize_strict_output_schema(schema):
+    """Normalize a JSON Schema so OpenAI's strict:true Structured Outputs (used by codex
+    app-server's turn/start outputSchema) accepts non-strict caller schemas such as Codex/Astra
+    guardian auto-review (`required` subset of `properties`, untyped `enum`, `dependentRequired`)."""
+    if not isinstance(schema, dict):
+        return schema
+    if '$ref' in schema:
+        return {'$ref': schema['$ref']}
+    node = {k: v for k, v in schema.items() if k not in _UNSUPPORTED_STRICT_SCHEMA_KEYS}
+    if 'oneOf' in node and isinstance(node['oneOf'], list):
+        existing = list(node.get('anyOf') or []) if isinstance(node.get('anyOf'), list) else []
+        node['anyOf'] = existing + list(node.pop('oneOf'))
+    if 'enum' in node and 'type' not in node and isinstance(node['enum'], list):
+        inferred = _infer_enum_type(node['enum'])
+        if inferred:
+            node['type'] = inferred
+    for defs_key in ('$defs', 'definitions'):
+        if defs_key in node and isinstance(node[defs_key], dict):
+            node[defs_key] = {k: normalize_strict_output_schema(v) for k, v in node[defs_key].items()}
+    for kw in ('anyOf', 'allOf'):
+        if kw in node and isinstance(node[kw], list):
+            node[kw] = [normalize_strict_output_schema(x) for x in node[kw]]
+    if 'items' in node and isinstance(node['items'], dict):
+        node['items'] = normalize_strict_output_schema(node['items'])
+    if 'prefixItems' in node and isinstance(node['prefixItems'], list):
+        node['prefixItems'] = [normalize_strict_output_schema(x) for x in node['prefixItems']]
+    t = node.get('type')
+    is_obj = t == 'object' or (isinstance(t, list) and 'object' in t) or isinstance(node.get('properties'), dict)
+    if is_obj:
+        if 'type' not in node:
+            node['type'] = 'object'
+        node['additionalProperties'] = False
+        props = node.get('properties')
+        if isinstance(props, dict):
+            orig_req = set(node.get('required') or []) if isinstance(node.get('required'), list) else set()
+            new_props = {}
+            for k, v in props.items():
+                nv = normalize_strict_output_schema(v)
+                if k not in orig_req:
+                    nv = _make_schema_nullable(nv)
+                new_props[k] = nv
+            node['properties'] = new_props
+            node['required'] = list(new_props.keys())
+        else:
+            node['properties'] = {}
+            node['required'] = []
+    return node
+
+
 def parse(body, headers=None, session=None):
     """Parse an OpenAI Responses API body into normalized `envd` run parameters + metadata."""
     if not isinstance(body, dict):
@@ -698,13 +799,15 @@ def parse(body, headers=None, session=None):
 
     dynamic_tools, tool_kinds, web_search, tool_maps = _convert_tools(raw_tools)
 
-    # Extract output_schema from text.format when json_schema is requested
+    # Extract output_schema from text.format when json_schema is requested.
+    # codex app-server forwards outputSchema with strict:true (`codex_output_schema`), so normalize
+    # non-strict schemas (e.g. Codex/Astra guardian review with partial `required` / `dependentRequired`).
     output_schema = None
     text_cfg = body.get('text')
     if isinstance(text_cfg, dict) and isinstance(text_cfg.get('format'), dict):
         fmt = text_cfg['format']
         if fmt.get('type') == 'json_schema' and isinstance(fmt.get('schema'), dict):
-            output_schema = fmt['schema']
+            output_schema = normalize_strict_output_schema(fmt['schema'])
 
     # Split trailing tool outputs (for parked tool_resume) or trailing user messages (for warm_followup / turn_start)
     trailing_tool_outputs = []

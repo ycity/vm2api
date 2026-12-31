@@ -65,6 +65,7 @@ class AcpClient:
         self.pending = {}
         self.next_id = 1
         self.listeners = []
+        self.permission_handlers = {}
         self.tasks = []
         self.agent_info = {}
         self.agent_capabilities = {}
@@ -97,6 +98,9 @@ class AcpClient:
         `_meta.antigravity.systemPrompt.append`, which is where the official CLI puts it."""
         own = ((self.agent_capabilities.get('_meta') or {}).get('antigravity') or {}).get('systemPrompt') or {}
         return bool((self.agent_capabilities.get('systemPrompt') or {}).get('append') or own.get('append'))
+
+    def supports_http_mcp(self):
+        return bool((self.agent_capabilities.get('mcpCapabilities') or {}).get('http'))
 
     def _write(self, message):
         self.process.stdin.write(json.dumps(message).encode() + b'\n')
@@ -182,11 +186,26 @@ class AcpClient:
                 future.set_exception(error)
         self.pending.clear()
 
+    async def reply_permission(self, rpc_id, option_id=None):
+        result = ({'outcome': {'outcome': 'selected', 'optionId': option_id}}
+                  if option_id else {'outcome': {'outcome': 'cancelled'}})
+        reply = {'jsonrpc': '2.0', 'id': rpc_id, 'result': result}
+        try:
+            self._write(reply)
+            await self.process.stdin.drain()
+        except OSError:
+            pass
+
     async def _answer(self, message):
-        """The agent may only ask for permission; the answer is always no."""
+        """Answer agent->client JSON-RPC requests. Bridged MCP sessions may park their own
+        `session/request_permission` requests; everything else is immediately rejected."""
         result = None
         unsupported = False
         if message.get('method') == 'session/request_permission':
+            sid = (message.get('params') or {}).get('sessionId')
+            handler = self.permission_handlers.get(sid)
+            if handler is not None and handler(message):
+                return
             options = (message.get('params') or {}).get('options') or []
             kinds = {option.get('kind'): option.get('optionId') for option in options if isinstance(option, dict)}
             option_id = kinds.get('reject_always') or kinds.get('reject_once')
@@ -236,6 +255,10 @@ class Session:
         self.built_in_tools_disabled = False
         self.current_model = None
         self.current_thought = None
+        self.interrupted = False
+        self.mcp_server_name = None
+        self.parked_permission = None
+        self._prompt_task = None
 
     def _listen(self, message):
         if message.get('method') != 'session/update':
@@ -245,7 +268,41 @@ class Session:
             return
         self.updates.put(params.get('update') or {})
 
-    async def new(self, cwd, system_append=None, disable_built_in_tools=False):
+    def _handle_permission(self, message):
+        if not self.mcp_server_name:
+            return False
+        params = message.get('params') or {}
+        tc = params.get('toolCall') or {}
+        args = tc.get('args') if isinstance(tc.get('args'), dict) and tc.get('args') else (
+            tc.get('rawInput') if isinstance(tc.get('rawInput'), dict) else {}
+        )
+        srv = args.get('ServerName') or args.get('serverName')
+        tool_name = args.get('ToolName') or args.get('toolName') or ''
+        tool_args = args.get('Arguments') if isinstance(args.get('Arguments'), dict) else (
+            args.get('arguments') if isinstance(args.get('arguments'), dict) else {}
+        )
+        if tc.get('name') != 'call_mcp_tool' or srv != self.mcp_server_name:
+            return False
+        options = params.get('options') or []
+        kinds = {o.get('kind'): o.get('optionId') for o in options if isinstance(o, dict)}
+        allow_id = kinds.get('allow_once') or kinds.get('allow_always') or next(
+            (o.get('optionId') for o in options if isinstance(o, dict) and 'allow' in str(o.get('optionId') or '')),
+            None,
+        )
+        reject_id = kinds.get('reject_once') or kinds.get('reject_always')
+        perm = {
+            'rpc_id': message.get('id'),
+            'tool_call_id': str(tc.get('toolCallId') or ''),
+            'tool_name': str(tool_name),
+            'arguments': tool_args,
+            'allow_option_id': allow_id,
+            'reject_option_id': reject_id,
+        }
+        self.parked_permission = perm
+        self.updates.put({'sessionUpdate': '_mcp_permission_request', 'permission': perm})
+        return True
+
+    async def new(self, cwd, system_append=None, disable_built_in_tools=False, mcp_servers=None):
         self.client.listeners.append(self._listen)
         try:
             attempts = []
@@ -264,7 +321,7 @@ class Session:
             result = None
             used_append = used_disable = False
             for index, (meta, has_append, has_disable) in enumerate(attempts):
-                params = {'cwd': cwd, 'mcpServers': []}
+                params = {'cwd': cwd, 'mcpServers': list(mcp_servers or [])}
                 if meta:
                     params['_meta'] = meta
                 try:
@@ -283,6 +340,9 @@ class Session:
             self.models = result.get('models') or []
             if not self.session_id:
                 raise AcpError('no-session', 'the agent did not return a session id')
+            if mcp_servers:
+                self.mcp_server_name = str(mcp_servers[0].get('name') or 'bridge')
+                self.client.permission_handlers[self.session_id] = self._handle_permission
         except BaseException:
             self.client.listeners.remove(self._listen)
             raise
@@ -321,45 +381,108 @@ class Session:
             signal.cancel()
             await asyncio.gather(signal, return_exceptions=True)
 
-    async def run(self, blocks, on_update, timeout=None, grace=1.0):
-        """Send one prompt. `on_update` sees each streamed update as it arrives. Returns the stop result.
-
-        Sets `self.interrupted` when the turn did not end on its own (cancelled here, or timed out);
-        the caller must then throw the worker away, because the agent may still be working on the turn."""
-        self.updates = Updates()
-        self.interrupted = False
-        call = asyncio.ensure_future(self.client.request(
-            'session/prompt', {'sessionId': self.session_id, 'prompt': blocks}, timeout=timeout))
+    async def _drive_prompt(self, call, on_update, timeout=None, grace=1.0):
+        slice_deadline = (time.monotonic() + float(timeout)) if timeout else None
         try:
             while not call.done():
                 if self.updates.items:
-                    on_update(self.updates.get())
+                    upd = self.updates.get()
+                    if isinstance(upd, dict) and upd.get('sessionUpdate') == '_mcp_permission_request':
+                        perm = upd['permission']
+                        return {
+                            'stopReason': 'tool_use',
+                            'parked': True,
+                            'tool_call': {
+                                'id': perm['tool_call_id'],
+                                'name': perm['tool_name'],
+                                'arguments': perm['arguments'],
+                            },
+                        }
+                    on_update(upd)
                 else:
-                    await self._wait_for_update({call})
-            # The prompt result comes last; allow a moment for an update that is still on the wire.
+                    if slice_deadline is not None and time.monotonic() >= slice_deadline:
+                        raise asyncio.TimeoutError()
+                    await self._wait_for_update({call}, slice_deadline)
             deadline = time.monotonic() + grace
             while self.updates.items or time.monotonic() < deadline:
                 if self.updates.items:
-                    on_update(self.updates.get())
+                    upd = self.updates.get()
+                    if isinstance(upd, dict) and upd.get('sessionUpdate') == '_mcp_permission_request':
+                        continue
+                    on_update(upd)
                 else:
                     await self._wait_for_update(set(), deadline)
+            self._prompt_task = None
             try:
                 return call.result() or {}
             except asyncio.TimeoutError:
                 self.interrupted = True
                 self.client.notify('session/cancel', {'sessionId': self.session_id})
                 raise
-        except asyncio.CancelledError:
-            # Whoever started this request went away: tell the agent to stop before giving up on it.
+        except asyncio.TimeoutError:
             self.interrupted = True
+            self._prompt_task = None
+            call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+            self.client.notify('session/cancel', {'sessionId': self.session_id})
+            raise
+        except asyncio.CancelledError:
+            self.interrupted = True
+            self._prompt_task = None
             call.cancel()
             self.client.notify('session/cancel', {'sessionId': self.session_id})
             raise
 
+    async def run(self, blocks, on_update, timeout=None, grace=1.0):
+        """Send one prompt. `on_update` sees each streamed update as it arrives. Returns the stop result
+        (or `{stopReason: 'tool_use', parked: True, tool_call: ...}` when parked on bridged MCP).
+
+        Sets `self.interrupted` when the turn did not end on its own (cancelled here, or timed out);
+        the caller must then throw the worker away, because the agent may still be working on the turn."""
+        self.updates = Updates()
+        self.interrupted = False
+        self.parked_permission = None
+        rpc_timeout = max(float(timeout or 900), 86400.0) if self.mcp_server_name else timeout
+        call = asyncio.ensure_future(self.client.request(
+            'session/prompt', {'sessionId': self.session_id, 'prompt': blocks}, timeout=rpc_timeout))
+        self._prompt_task = call
+        return await self._drive_prompt(call, on_update, timeout=timeout, grace=grace)
+
+    async def resume_permission(self, on_update, allow=True, timeout=None, grace=1.0):
+        """Unpark a session awaiting `session/request_permission` and continue streaming until either
+        the next MCP permission request or the end of the turn."""
+        perm = self.parked_permission
+        call = self._prompt_task
+        if perm is None or call is None or call.done():
+            raise AcpError('not-parked', 'session is not parked on a permission request')
+        self.parked_permission = None
+        self.interrupted = False
+        option_id = perm['allow_option_id'] if allow else perm['reject_option_id']
+        await self.client.reply_permission(perm['rpc_id'], option_id)
+        return await self._drive_prompt(call, on_update, timeout=timeout, grace=grace)
+
     async def close(self):
+        if self.session_id:
+            self.client.permission_handlers.pop(self.session_id, None)
         if self._listen in self.client.listeners:
             self.client.listeners.remove(self._listen)
+        perm = self.parked_permission
+        self.parked_permission = None
+        call = self._prompt_task
+        self._prompt_task = None
         if self.session_id and self.client.alive:
+            if perm is not None:
+                try:
+                    self.client.notify('session/cancel', {'sessionId': self.session_id})
+                    await self.client.reply_permission(perm['rpc_id'], perm.get('reject_option_id'))
+                except Exception:
+                    pass
+            if call is not None and not call.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(call), timeout=2.0)
+                except Exception:
+                    call.cancel()
+                    await asyncio.gather(call, return_exceptions=True)
             try:
                 await self.client.request('session/close', {'sessionId': self.session_id}, timeout=15)
             except (AcpError, asyncio.TimeoutError, OSError):

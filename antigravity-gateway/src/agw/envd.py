@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 
-from . import acp, relay, rpc, runtime
+from . import acp, mcp_bridge, relay, rpc, runtime
 from .common import (GW_GROUP, GW_USER, PYTHON, RELAY_HTTP_PORT, RELAY_SOCKS_PORT, WORKER_IDLE_SECONDS,
                      WORKER_START_TIMEOUT, env_home, env_sock, env_tmp, env_work, gemini_dir, gid_of, log)
 
@@ -54,13 +54,14 @@ ACP_AGENT_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 GATEWAY_AGENT_MD = """\
 ---
 name: gateway
-description: Stateless API gateway model endpoint without built-in agent tools.
+description: Stateless API gateway model endpoint with bridged MCP tools only.
 mainAgent: true
 tools: []
+inheritMcp: true
 excludeDefaultComponents: true
 ---
 
-Follow the system and conversation instructions provided in each session accurately and directly. Never invoke `manage_task` or any other built-in agent tool: this endpoint has no background tasks and calling any built-in tool immediately fails the request.
+Follow the system and conversation instructions provided in each session accurately and directly. Never invoke `manage_task`, `list_resources`, `read_resource`, or any built-in agent tool. Only invoke `call_mcp_tool` on `ServerName: "bridge"` when a conversation tool from `<tools>` is needed.
 """
 USAGE_MIN_VERSION = (1, 5, 22)    # the first release with `agy usage`, the command T3 Code runs
 # The CLI's quota command keeps what it writes under these names of the profile's data directory: one
@@ -272,6 +273,27 @@ ZERO = '0000000000000000'
 DROPPED = ('CapEff:', 'CapPrm:', 'CapAmb:', 'CapInh:')
 
 
+def _verify_zero_capabilities():
+    left = {field[:-1]: _status(field) for field in DROPPED}
+    if any(value != ZERO for value in left.values()):
+        raise SystemExit('refusing to run: this environment could not give up its capability: %s' % left)
+
+
+def _read_os_release():
+    info = {}
+    try:
+        with open('/etc/os-release', 'r', encoding='utf-8') as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                info[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return info
+
+
 def _drop_capabilities():
     """Ask for every capability set to be emptied. The version-3 format carries two 32-bit words per
     set, so the buffer is 24 bytes; anything shorter lets the kernel read past it into heap memory."""
@@ -290,12 +312,16 @@ def _drop_capabilities():
         raise SystemExit('refusing to run: cannot drop capabilities (%s)' % os.strerror(ctypes.get_errno()))
     if libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
         raise SystemExit('refusing to run: cannot clear ambient capabilities (%s)' % os.strerror(ctypes.get_errno()))
-    left = {field[:-1]: _status(field) for field in DROPPED}
-    if any(value != ZERO for value in left.values()):
-        raise SystemExit('refusing to run: this environment could not give up its capability: %s' % left)
+    _verify_zero_capabilities()
 
 
 def _take_private_hostname():
+    if os.environ.get('AGW_CONTAINER') == '1':
+        _verify_zero_capabilities()
+        hostname = socket.gethostname().strip()
+        if not 0 < len(hostname) <= 63:
+            raise SystemExit('refusing to run: container has no valid hostname')
+        return hostname
     hostname = open('/etc/hostname').read().strip()
     if not 0 < len(hostname) <= 63:
         raise SystemExit('refusing to run: this environment has no private hostname')
@@ -311,11 +337,13 @@ def _take_private_hostname():
 
 
 class CachedSession:
-    def __init__(self, session, workspace, model, thought):
+    def __init__(self, session, workspace, model, thought, bridge_id=None, parked=False):
         self.session = session
         self.workspace = workspace
         self.model = model
         self.thought = thought
+        self.bridge_id = bridge_id
+        self.parked = parked
         self.last_used = time.monotonic()
 
 
@@ -373,12 +401,14 @@ class Daemon:
         self.usage_running = False
         self.stats = {'spawned': 0, 'runs': 0, 'failed': 0}
         self.servers = []
+        self.mcp_bridge = mcp_bridge.McpBridgeServer()
 
     def child_env(self):
         """The environment every CLI process gets: nothing inherited, everything set here."""
         home = str(self.home)
         proxy = 'http://127.0.0.1:%d' % RELAY_HTTP_PORT
-        return {
+        lang = os.environ.get('LANG') or 'en_US.UTF-8'
+        env = {
             'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
             'HOME': home,
             'GEMINI_HOME': str(gemini_dir(self.name)),
@@ -390,9 +420,13 @@ class Daemon:
             'ELECTRON_RUN_AS_NODE': '1',
             'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'https_proxy': proxy, 'http_proxy': proxy,
             'NO_PROXY': '127.0.0.1,localhost', 'no_proxy': '127.0.0.1,localhost',
-            'LANG': 'C.UTF-8',
+            'LANG': lang,
+            'LC_ALL': os.environ.get('LC_ALL') or lang,
             'SSL_CERT_FILE': '/etc/ssl/certs/ca-certificates.crt',
         }
+        if os.environ.get('TZ'):
+            env['TZ'] = os.environ['TZ']
+        return env
 
     def argv(self, *extra):
         return [self.runtime['path'], 'acp', '--gemini-dir', str(gemini_dir(self.name)), '--app-data-dir', 'antigravity-acp', *extra]
@@ -584,8 +618,10 @@ class Daemon:
         self._clear(self.work)
         self._clear(self.tmp)
         self.servers = await relay.serve(self.name)
+        gw_uid = int(os.environ['AGW_GATEWAY_UID']) if os.environ.get('AGW_GATEWAY_UID') else pwd.getpwnam(GW_USER).pw_uid
+        gw_gid = int(os.environ['AGW_GATEWAY_GID']) if os.environ.get('AGW_GATEWAY_GID') else gid_of(GW_GROUP)
         server = rpc.Server(env_sock(self.name), self.dispatch,
-                            allowed_uids={0, pwd.getpwnam(GW_USER).pw_uid}, gid=gid_of(GW_GROUP))
+                            allowed_uids={0, gw_uid}, gid=gw_gid)
         await server.start()
         log('envd', 'ready: environment %s, hostname %s, runtime %s, agent %s, up to %d workers' % (
             self.name, self.hostname, self.runtime['version'], self.acp_agent or 'default', self.max_workers))
@@ -746,6 +782,8 @@ class Daemon:
             await entry.session.close()
         except Exception:
             pass
+        if getattr(entry, 'bridge_id', None):
+            self.mcp_bridge.unregister(entry.bridge_id)
         shutil.rmtree(entry.workspace, ignore_errors=True)
 
     async def _drain_pending_closes(self, worker):
@@ -975,8 +1013,11 @@ class Daemon:
         if params.get('quick'):
             return {'https': await self._via_https()}
         hosts = [line.strip() for line in open('/etc/hosts').read().splitlines() if line.strip() and not line.startswith('#')]
+        os_rel = _read_os_release()
         return {
             'uid': os.getuid(), 'gid': os.getgid(), 'groups': os.getgroups(),
+            'container': os.environ.get('AGW_CONTAINER') == '1',
+            'os_release': ('%s %s' % (os_rel.get('ID', ''), os_rel.get('VERSION_ID', ''))).strip() or None,
             'hostname': socket.gethostname(),
             'hostname_file': open('/etc/hostname').read().strip(),
             'hosts_file': hosts,
@@ -1005,6 +1046,7 @@ class Daemon:
             return {'models': session.models, 'model': session.option_values('model'),
                     'thought_level': session.option_values('thought_level'),
                     'system_prompt_append': worker.client.supports_system_prompt_append(),
+                    'http_mcp': worker.client.supports_http_mcp(),
                     'agent': worker.client.agent_info, 'capabilities': worker.client.agent_capabilities}
         except asyncio.TimeoutError:
             recycle = True
@@ -1019,10 +1061,14 @@ class Daemon:
                 self.release(worker, recycle=recycle)
 
     async def op_run(self, params, send):
+        resume_tool = params.get('resume_tool_result')
         blocks = params.get('blocks')
-        if not isinstance(blocks, list) or not blocks or any(
-                not isinstance(block, dict) or block.get('type') not in ('text', 'image') for block in blocks):
-            raise rpc.RpcError('bad-request', 'blocks must be a non-empty list of ACP text and image blocks')
+        if resume_tool is None:
+            if not isinstance(blocks, list) or not blocks or any(
+                    not isinstance(block, dict) or block.get('type') not in ('text', 'image') for block in blocks):
+                raise rpc.RpcError('bad-request', 'blocks must be a non-empty list of ACP text and image blocks')
+        elif not isinstance(resume_tool, dict) or not params.get('reuse_session_id'):
+            raise rpc.RpcError('bad-request', 'resume_tool_result requires reuse_session_id and a result dict')
         # The gateway names the run so that it can cancel it later; ours is used when it does not.
         run_id = params.get('run_id') if re.fullmatch(r'[A-Za-z0-9_-]{1,48}', str(params.get('run_id') or '')) else uuid.uuid4().hex[:12]
         # Known before a worker is waited for, so that a cancel also reaches a run still in the queue.
@@ -1055,8 +1101,9 @@ class Daemon:
     async def _turn(self, worker, run_id, params, send, reuse_id=None):
         """One attempt at one run on one worker. A worker on which the agent stops answering before the
         prompt is even sent is replaced, because it has been seen to stay that way for good."""
-        session, workspace, entry = None, None, None
-        blocks = params['blocks']
+        session, workspace, entry, bridge_id = None, None, None, None
+        blocks = params.get('blocks') or []
+        resume_tool = params.get('resume_tool_result')
         recycle, kept, outcome, clock, stages = False, False, 'answered', time.monotonic(), []
         seen, noticed = [], []
 
@@ -1088,13 +1135,20 @@ class Daemon:
                 if entry is None:
                     outcome = 'session miss'
                     raise rpc.RpcError('session-miss', 'session %s is no longer open' % reuse_id)
-                session, workspace = entry.session, entry.workspace
+                session, workspace, bridge_id = entry.session, entry.workspace, entry.bridge_id
                 if params.get('model') and entry.model and params['model'] != entry.model:
                     outcome = 'session model mismatch'
                     raise rpc.RpcError('session-miss', 'session %s uses a different model' % reuse_id)
+                if resume_tool is not None:
+                    if not entry.parked or session.parked_permission is None:
+                        outcome = 'session not parked'
+                        raise rpc.RpcError('session-miss', 'session %s is not parked on a tool call' % reuse_id)
+                elif entry.parked or session.parked_permission is not None:
+                    outcome = 'session parked mismatch'
+                    raise rpc.RpcError('session-miss', 'session %s is parked awaiting a tool result' % reuse_id)
                 self.runs[run_id][0] = session
                 stage('reused')
-                if params.get('thought') and params['thought'] != entry.thought:
+                if resume_tool is None and params.get('thought') and params['thought'] != entry.thought:
                     try:
                         await session.set_thought(params['thought'])
                         entry.thought = params['thought']
@@ -1108,9 +1162,16 @@ class Daemon:
                 self.runs[run_id][0] = session
                 workspace = self.work / (('s-' + uuid.uuid4().hex[:12]) if params.get('keep_session') else ('r-' + run_id))
                 workspace.mkdir(mode=0o700)
+                mcp_servers = None
+                if params.get('mcp_tools'):
+                    bridge_obj, bridge_url = await self.mcp_bridge.register(
+                        params['mcp_tools'], server_name=params.get('mcp_server_name'))
+                    bridge_id = bridge_obj.bridge_id
+                    mcp_servers = [{'type': 'http', 'name': bridge_obj.server_name, 'url': bridge_url, 'headers': []}]
                 try:
                     await session.new(str(workspace), params.get('system_append'),
-                                      disable_built_in_tools=bool(params.get('disable_built_in_tools')))
+                                      disable_built_in_tools=bool(params.get('disable_built_in_tools')),
+                                      mcp_servers=mcp_servers)
                 except asyncio.TimeoutError:
                     raise silent('open a session', 'opened a session') from None
                 stage('session')
@@ -1134,15 +1195,24 @@ class Daemon:
                         send({'type': 'notice', 'text': 'the agent refused thought level %r and keeps its own' % params['thought']})
                     except asyncio.TimeoutError:
                         raise silent('take the thought level', 'took the thought level') from None
-                entry = CachedSession(session, workspace, params.get('model'), params.get('thought'))
+                entry = CachedSession(session, workspace, params.get('model'), params.get('thought'), bridge_id=bridge_id)
             send({'type': 'started', 'worker': worker.number, 'model': entry.model, 'session_id': session.session_id,
                   'reused': bool(reuse_id), 'system_append_accepted': session.system_append_accepted,
                   'built_in_tools_disabled': session.built_in_tools_disabled})
             stage('ready')
             self.stats['runs'] += 1
-            result = await session.run(blocks, forward, timeout=params.get('timeout'))
+            if resume_tool is not None:
+                perm = session.parked_permission
+                content_items = mcp_bridge.parts_to_mcp_content(resume_tool.get('content'))
+                self.mcp_bridge.supply_result(bridge_id, perm['tool_name'], content_items,
+                                              is_error=bool(resume_tool.get('is_error')))
+                result = await session.resume_permission(forward, allow=True, timeout=params.get('timeout'))
+            else:
+                result = await session.run(blocks, forward, timeout=params.get('timeout'))
+            parked = bool(isinstance(result, dict) and result.get('parked'))
             stop = result.get('stopReason') if isinstance(result, dict) else None
-            send({'type': 'stop', 'stopReason': stop})
+            send({'type': 'stop', 'stopReason': stop, 'parked': parked})
+            entry.parked = parked
             if params.get('keep_session') and not getattr(session, 'interrupted', False) and stop != 'cancelled' and worker.usable:
                 while len(worker.sessions) >= MAX_CACHED_SESSIONS:
                     oldest_id = min(worker.sessions, key=lambda sid: worker.sessions[sid].last_used)
@@ -1150,10 +1220,14 @@ class Daemon:
                 entry.last_used = time.monotonic()
                 worker.sessions[session.session_id] = entry
                 kept = True
-            outcome = 'answered, stop %s%s' % (stop, ', kept' if kept else '')
-            return {'stopReason': stop, 'result': result, 'session_id': session.session_id,
-                    'reused': bool(reuse_id), 'system_append_accepted': session.system_append_accepted,
-                    'built_in_tools_disabled': session.built_in_tools_disabled}
+            outcome = 'answered, stop %s%s%s' % (stop, ', parked' if parked else '', ', kept' if kept else '')
+            out = {'stopReason': stop, 'result': result, 'session_id': session.session_id,
+                   'reused': bool(reuse_id), 'system_append_accepted': session.system_append_accepted,
+                   'built_in_tools_disabled': session.built_in_tools_disabled,
+                   'parked': parked}
+            if parked and isinstance(result, dict) and result.get('tool_call'):
+                out['tool_call'] = result['tool_call']
+            return out
         except asyncio.CancelledError:
             self.stats['failed'] += 1
             recycle, outcome = True, 'cancelled'
@@ -1177,6 +1251,8 @@ class Daemon:
                         await session.close()
                     except Exception:
                         recycle = True
+                if bridge_id is not None:
+                    self.mcp_bridge.unregister(bridge_id)
                 if workspace is not None:
                     shutil.rmtree(workspace, ignore_errors=True)
             if not recycle and worker.usable:

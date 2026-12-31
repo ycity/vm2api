@@ -95,6 +95,8 @@ def parse(body, params, query):
                     # A result is its own turn: the model must see who said what.
                     flush()
                     messages.append({'role': 'tool', 'name': names.get(block.get('tool_use_id'), ''),
+                                     'tool_call_id': block.get('tool_use_id') or '',
+                                     'is_error': bool(block.get('is_error')),
                                      'content': _result_parts(block)})
                 else:
                     raise ApiError(400, 'unsupported content block type %r' % kind, param='messages')

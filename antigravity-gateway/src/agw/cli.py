@@ -274,6 +274,18 @@ def _parser():
     create.add_argument('--max-workers', help='resident CLI processes, default %d' % envs.DEFAULTS['max_workers'])
     create.add_argument('--memory-max', help='default %s' % envs.DEFAULTS['memory_max'])
     create.add_argument('--cpu-quota', help='default %s' % envs.DEFAULTS['cpu_quota'])
+    create.add_argument('--timezone', help='IANA timezone, e.g. Asia/Singapore')
+    create.add_argument('--runtime-mode', choices=('docker', 'systemd'))
+    create.add_argument('--os-distro', choices=('ubuntu', 'debian'))
+    upd = environment.add_parser('update', help='update limits, timezone, runtime mode, or OS distro')
+    upd.add_argument('name')
+    upd.add_argument('--max-workers', type=int)
+    upd.add_argument('--memory-max')
+    upd.add_argument('--cpu-quota')
+    upd.add_argument('--timezone')
+    upd.add_argument('--runtime-mode', choices=('docker', 'systemd'))
+    upd.add_argument('--os-distro', choices=('ubuntu', 'debian'))
+    upd.add_argument('--no-restart', action='store_true')
     remove = environment.add_parser('remove', help='delete the environment, its sign-in and its proxy binding')
     remove.add_argument('name')
     remove.add_argument('--yes', action='store_true', help='do not ask for confirmation')
@@ -335,7 +347,16 @@ def main(argv):
             raise SystemExit('download failed: %s' % problem)
     elif args.command == 'env':
         if args.action == 'create':
-            envs.create(args.name, _read_proxy(args), max_workers=args.max_workers, memory_max=args.memory_max, cpu_quota=args.cpu_quota)
+            envs.create(args.name, _read_proxy(args), max_workers=args.max_workers, memory_max=args.memory_max,
+                        cpu_quota=args.cpu_quota, timezone=args.timezone or '', runtime_mode=args.runtime_mode,
+                        os_distro=args.os_distro)
+        elif args.action == 'update':
+            if (args.max_workers is None and args.memory_max is None and args.cpu_quota is None
+                    and args.timezone is None and args.runtime_mode is None and args.os_distro is None):
+                raise SystemExit('pass at least one of --max-workers, --memory-max, --cpu-quota, --timezone, --runtime-mode, --os-distro')
+            _show(envs.update(args.name, max_workers=args.max_workers, memory_max=args.memory_max,
+                              cpu_quota=args.cpu_quota, timezone=args.timezone, runtime_mode=args.runtime_mode,
+                              os_distro=args.os_distro, restart=not args.no_restart))
         elif args.action == 'remove':
             envs.remove(args.name, yes=args.yes)
         elif args.action == 'proxy':

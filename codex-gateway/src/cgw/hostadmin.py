@@ -47,6 +47,8 @@ def handle(req):
             enabled=req.get('enabled', True),
             timezone=req.get('timezone'),
             credential_path=req.get('credential_path'),
+            runtime_mode=req.get('runtime_mode'),
+            os_distro=req.get('os_distro'),
         )
     if op == 'update':
         return envs.update(
@@ -59,6 +61,8 @@ def handle(req):
             enabled=req.get('enabled'),
             timezone=req.get('timezone'),
             credential_path=req.get('credential_path'),
+            runtime_mode=req.get('runtime_mode'),
+            os_distro=req.get('os_distro'),
             force_units=bool(req.get('force_units', False)),
         )
     if op == 'remove':

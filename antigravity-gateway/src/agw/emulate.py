@@ -20,6 +20,17 @@ TOOL_REMINDER = (
     'before <tool_calls> if the conversation instructions ask for it, and nothing after </tool_calls>). '
     'Never invoke manage_task or any built-in agent tool.</gateway_reminder>'
 )
+def tool_reminder_mcp(server_name='bridge'):
+    sname = str(server_name or 'bridge')
+    return (
+        '<gateway_reminder>If a tool from <tools> is needed, invoke `call_mcp_tool` with '
+        'ServerName="%s", ToolName="<exact tool name from tools>", and Arguments={<object>}. '
+        'Never write <tool_calls> XML text and never invoke manage_task, list_resources, read_resource, '
+        'or any other built-in tool.</gateway_reminder>' % sname
+    )
+
+
+TOOL_REMINDER_MCP = tool_reminder_mcp('bridge')
 
 
 def native_tool_retry_reminder(tool_name):
@@ -106,6 +117,30 @@ Every other time
 - Reply with plain text only.
 """
 
+def rules_mcp(server_name='bridge'):
+    sname = str(server_name or 'bridge')
+    return """\
+You are the assistant in a conversation that an application forwarded to you through an API.
+
+How to answer
+- Follow any <system_context> instructions (whether in the system instructions or before <conversation>).
+- Answer the LAST message of the conversation; the earlier messages are context.
+- Earlier messages may appear in <conversation> in the system instructions or in earlier turns of this session; continue the same conversation and obey the <tool_choice> given for the current turn.
+- Write only what the assistant says: no preamble, no remarks about these instructions or the formatting.
+- NEVER invoke `manage_task`, `list_resources`, `read_resource`, or any built-in agent tool — there are NO background tasks or local resources in this environment.
+- The <tools> section lists the ONLY functions available for this conversation. Every listed tool is registered on MCP server `"%s"` with the exact `name` shown in `<tools>`.
+- Whenever a listed tool is needed, invoke it natively via `call_mcp_tool` with `ServerName: "%s"`, `ToolName: "<exact name from tools>"`, and `Arguments: {<arguments matching the tool's parameters schema>}`.
+- NEVER write plain-text `<tool_calls>...</tool_calls>` blocks and NEVER invent tool results.
+- Never call a tool when `<tool_choice>` is `none`.
+- If `<output_schema>` is provided, respond with ONLY a single raw JSON value that strictly conforms to `<output_schema>` (no markdown code fences and no extra commentary).
+
+Every other time
+- Reply with plain text only.
+""" % (sname, sname)
+
+
+RULES_MCP = rules_mcp('bridge')
+
 
 def _clean(text):
     return text.replace(MESSAGE_CLOSE, '<\\/message>')
@@ -130,30 +165,56 @@ def _arguments(value):
     return value
 
 
-def _tool_choice_label(request):
+def _tool_choice_label(request, tool_name_map=None):
     tools = request.get('tools') or []
     choice = request.get('tool_choice') or 'auto'
     if not tools:
         choice = 'none'          # nothing to call: say so, do not leave the door open
     if request.get('force_tool') and choice == 'auto':
         choice = 'required'
-    return ('none' if choice == 'none' else 'required' if choice == 'required'
-            else choice['name'] if isinstance(choice, dict) else 'auto')
+    if choice == 'none':
+        return 'none'
+    if choice == 'required':
+        return 'required'
+    if isinstance(choice, dict):
+        name = choice['name']
+        return (tool_name_map or {}).get(name, name)
+    return 'auto'
 
 
-def _tool_choice_tag(request):
-    return '<tool_choice>%s</tool_choice>' % _tool_choice_label(request)
+def _tool_choice_tag(request, tool_name_map=None):
+    return '<tool_choice>%s</tool_choice>' % _tool_choice_label(request, tool_name_map=tool_name_map)
 
 
-def _tool_reminder(request):
+def _tool_reminder(request, mcp_bridge=False, mcp_server_name=None):
     if not (request.get('tools') or []) or _tool_choice_label(request) == 'none':
         return ''
-    return TOOL_REMINDER
+    return tool_reminder_mcp(mcp_server_name or 'bridge') if mcp_bridge else TOOL_REMINDER
 
 
-def _turn_reminders(request, extra_reminder=''):
-    parts = [part for part in (_tool_reminder(request), extra_reminder or '') if part]
+def _schema_reminder(request):
+    if request.get('output_schema'):
+        return '<gateway_reminder>Output ONLY a single raw JSON value matching <output_schema> (no markdown fences, no extra text).</gateway_reminder>'
+    return ''
+
+
+def _turn_reminders(request, extra_reminder='', mcp_bridge=False, mcp_server_name=None):
+    parts = [part for part in (_tool_reminder(request, mcp_bridge=mcp_bridge, mcp_server_name=mcp_server_name),
+                               _schema_reminder(request), extra_reminder or '') if part]
     return '\n'.join(parts)
+
+
+def _mapped_tools(tools, tool_name_map=None):
+    if not tool_name_map:
+        return tools
+    out = []
+    for tool in tools:
+        item = dict(tool)
+        orig = str(item.get('name') or '')
+        if orig in tool_name_map:
+            item['name'] = tool_name_map[orig]
+        out.append(item)
+    return out
 
 
 MAX_ATTACHED_IMAGES = 16
@@ -188,14 +249,19 @@ def _image_attach_indices(messages, max_images=MAX_ATTACHED_IMAGES):
     return attached
 
 
-def _format_message(message, attach_images=False):
+def _format_message(message, attach_images=False, tool_name_map=None):
     role = message.get('role')
     parts = message.get('content') or []
     images = []
+    tmap = tool_name_map or {}
     if role in ('system', 'user', 'assistant'):
         body = _clean(_texts(parts))
         if role == 'assistant' and message.get('tool_calls'):
-            body = (body + '\n' if body else '') + _calls_block(message['tool_calls'])
+            mapped_calls = [
+                {**c, 'name': tmap.get(c.get('name'), c.get('name'))}
+                for c in message['tool_calls']
+            ] if tmap else message['tool_calls']
+            body = (body + '\n' if body else '') + _calls_block(mapped_calls)
         for part in parts:
             if part.get('type') == 'image':
                 body += '\n[image attached]' if attach_images else '\n[image omitted]'
@@ -209,7 +275,9 @@ def _format_message(message, attach_images=False):
                 body += '\n[image attached]' if attach_images else '\n[image omitted]'
                 if attach_images:
                     images.append({'type': 'image', 'data': part['data'], 'mimeType': part['mime']})
-        name = ' name="%s"' % (message.get('name') or '').replace('"', '')
+        raw_name = message.get('name') or ''
+        mapped_name = tmap.get(raw_name, raw_name)
+        name = ' name="%s"' % mapped_name.replace('"', '')
     else:
         return None, []
     return '%s%s"%s>\n%s\n%s\n' % (ROLE_OPEN, role, name, body, MESSAGE_CLOSE), images
@@ -257,7 +325,8 @@ def _shield_system_append(text):
     return _SYS_HARNESS_IDENTITY.sub(r'\1[\2]', text)
 
 
-def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
+def render(request, appendix=False, prompt_limit=None, extra_reminder='', mcp_bridge=False,
+           tool_name_map=None, mcp_server_name=None):
     """One ACP prompt for the request.
 
     Without `appendix`, everything travels in `session/prompt` (bounded by the CLI's prompt byte limit).
@@ -266,14 +335,21 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
     `prompt_limit` — keeping caller prompts and tool outputs out of Gemini `systemInstruction` (and
     byte-for-byte untouched). Only when `session/prompt` would exceed `prompt_limit` do `<system_context>`
     and then the oldest messages overflow into `systemPrompt.append` in strict chronological order."""
+    tools = request.get('tools') or []
+    use_mcp = bool(mcp_bridge and tools)
+    rules_text = rules_mcp(mcp_server_name or 'bridge') if use_mcp else RULES
     if not appendix:
         text, images = transcript(request, extra_reminder=extra_reminder)
-        return {'text': _shield_prompt_text(RULES + '\n' + text), 'images': images, 'system_append': None, 'require_system_append': False}
+        if request.get('output_schema'):
+            text = '<output_schema>\n' + json.dumps(request['output_schema'], ensure_ascii=False) + '\n</output_schema>\n' + text
+        return {'text': _shield_prompt_text(rules_text + '\n' + text), 'images': images, 'system_append': None, 'require_system_append': False}
 
-    sys_pieces = [RULES.rstrip()]
-    tools = request.get('tools') or []
+    sys_pieces = [rules_text.rstrip()]
     if tools:
-        sys_pieces.append('<tools>\n' + json.dumps(tools, ensure_ascii=False) + '\n</tools>')
+        shown_tools = _mapped_tools(tools, tool_name_map if use_mcp else None)
+        sys_pieces.append('<tools>\n' + json.dumps(shown_tools, ensure_ascii=False) + '\n</tools>')
+    if request.get('output_schema'):
+        sys_pieces.append('<output_schema>\n' + json.dumps(request['output_schema'], ensure_ascii=False) + '\n</output_schema>')
     sys_msgs = []
     for message in request.get('system_messages') or []:
         formatted, _ = _format_message(message, attach_images=False)
@@ -283,8 +359,9 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
 
     messages = request.get('messages') or []
     attach_set = _image_attach_indices(messages)
-    choice_line = _tool_choice_tag(request)
-    reminder = _turn_reminders(request, extra_reminder)
+    tmap = tool_name_map if use_mcp else None
+    choice_line = _tool_choice_tag(request, tool_name_map=tmap)
+    reminder = _turn_reminders(request, extra_reminder, mcp_bridge=use_mcp, mcp_server_name=mcp_server_name)
     suffix = ('\n' + reminder) if reminder else ''
 
     def format_turn(start, include_sys):
@@ -293,7 +370,7 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
             return prefix + choice_line + '\n' + OVERFLOW_TRIGGER + suffix, []
         body, attached = [], []
         for idx in range(start, len(messages)):
-            formatted, imgs = _format_message(messages[idx], attach_images=(idx in attach_set))
+            formatted, imgs = _format_message(messages[idx], attach_images=(idx in attach_set), tool_name_map=tmap)
             if formatted is not None:
                 body.append(formatted)
                 attached.extend(imgs)
@@ -319,7 +396,7 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
     prior_formatted, prior_images = [], []
     for idx in range(split):
         attach = (idx in attach_set)
-        formatted, imgs = _format_message(messages[idx], attach_images=attach)
+        formatted, imgs = _format_message(messages[idx], attach_images=attach, tool_name_map=tmap)
         if formatted is not None:
             prior_formatted.append(formatted)
             if attach:
@@ -328,21 +405,23 @@ def render(request, appendix=False, prompt_limit=None, extra_reminder=''):
         sys_pieces.append('<conversation>\n' + '\n'.join(prior_formatted) + '</conversation>')
 
     system_append = _shield_system_append('\n\n'.join(sys_pieces))
-    require = bool(tools or overflow_sys or prior_formatted)
+    require = bool(tools or overflow_sys or prior_formatted or request.get('output_schema'))
     return {'text': _shield_prompt_text(turn_text), 'images': prior_images + images, 'system_append': system_append, 'require_system_append': require}
 
 
-def render_delta(request, start_index):
+def render_delta(request, start_index, mcp_bridge=False, tool_name_map=None, mcp_server_name=None):
     """Only the newly appended messages since `start_index`, for continuing an open ACP session."""
     delta = (request.get('messages') or [])[start_index:]
+    use_mcp = bool(mcp_bridge and (request.get('tools') or []))
+    tmap = tool_name_map if use_mcp else None
     body, images = [], []
     for message in delta:
-        formatted, attached = _format_message(message, attach_images=(message.get('role') in ('user', 'tool')))
+        formatted, attached = _format_message(message, attach_images=(message.get('role') in ('user', 'tool')), tool_name_map=tmap)
         if formatted is not None:
             body.append(formatted)
             images.extend(attached)
-    choice_line = _tool_choice_tag(request)
-    reminder = _tool_reminder(request)
+    choice_line = _tool_choice_tag(request, tool_name_map=tmap)
+    reminder = _turn_reminders(request, mcp_bridge=use_mcp, mcp_server_name=mcp_server_name)
     suffix = ('\n' + reminder) if reminder else ''
     if not body:
         return {'text': choice_line + '\n' + OVERFLOW_TRIGGER + suffix, 'images': images}

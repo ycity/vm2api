@@ -83,7 +83,8 @@ def parse(body, params, query):
                                            'mime': data.get('mimeType') or data.get('mime_type') or 'image/png'})
                     elif 'text' in nested:
                         tool_parts.append({'type': 'text', 'text': nested.get('text') or ''})
-                messages.append({'role': 'tool', 'name': response.get('name') or '', 'content': tool_parts})
+                messages.append({'role': 'tool', 'name': response.get('name') or '',
+                                 'tool_call_id': response.get('id') or '', 'content': tool_parts})
             elif 'thought' in part or 'thoughtSignature' in part or 'thought_signature' in part:
                 continue
             else:

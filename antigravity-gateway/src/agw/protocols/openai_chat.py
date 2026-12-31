@@ -65,7 +65,9 @@ def parse(body, params, query):
             parts = [{'type': 'text', 'text': part['text']} for part in _parts(content, 'assistant message') if part['type'] == 'text'] if content is not None else []
             messages.append({'role': 'assistant', 'content': parts, 'tool_calls': calls})
         elif role in ('tool', 'function'):
-            messages.append({'role': 'tool', 'name': message.get('name') or '', 'content': _parts(message.get('content'), 'tool result')})
+            messages.append({'role': 'tool', 'name': message.get('name') or '',
+                             'tool_call_id': message.get('tool_call_id') or '',
+                             'content': _parts(message.get('content'), 'tool result')})
         else:
             raise ApiError(400, 'unsupported role %r' % role, param='messages')
     tools = []
@@ -75,9 +77,15 @@ def parse(body, params, query):
         function = tool.get('function') or {}
         tools.append({'name': function.get('name') or '', 'description': function.get('description') or '',
                       'parameters': function.get('parameters')})
+    output_schema = None
+    rf = body.get('response_format')
+    if isinstance(rf, dict) and rf.get('type') == 'json_schema' and isinstance(rf.get('json_schema'), dict):
+        sch = rf['json_schema'].get('schema')
+        if isinstance(sch, dict):
+            output_schema = sch
     request = {'model': body.get('model') or '', 'system_messages': system, 'messages': messages, 'tools': tools,
                'tool_choice': _tool_choice(body.get('tool_choice')), 'effort': body.get('reasoning_effort'),
-               'sticky': body.get('user')}
+               'sticky': body.get('user'), 'output_schema': output_schema}
     options = {'stream': bool(body.get('stream')), 'usage': bool((body.get('stream_options') or {}).get('include_usage'))}
     return request, options
 

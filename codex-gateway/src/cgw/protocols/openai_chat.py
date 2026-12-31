@@ -48,6 +48,11 @@ def parse(body, headers=None):
             resp_body[k] = body[k]
     if body.get('reasoning_effort'):
         resp_body['reasoning'] = {'effort': body['reasoning_effort']}
+    rf = body.get('response_format')
+    if isinstance(rf, dict) and rf.get('type') == 'json_schema' and isinstance(rf.get('json_schema'), dict):
+        js = rf['json_schema']
+        if isinstance(js.get('schema'), dict):
+            resp_body['text'] = {'format': {'type': 'json_schema', 'name': js.get('name') or 'output', 'strict': js.get('strict'), 'schema': js['schema']}}
     return openai_responses.parse(resp_body, headers=headers)
 
 

@@ -37,7 +37,18 @@ GATEWAY_UNIT = 'claude-gateway.service'
 HOSTADMIN_SOCKET = 'claude-hostadmin.socket'
 HOSTADMIN_SERVICE = 'claude-hostadmin@.service'
 DOCKER_BIN = '/usr/bin/docker'
-DOCKER_IMAGE = os.environ.get('CLGW_DOCKER_IMAGE') or 'clgw-ubuntu:24.04'
+DOCKER_IMAGE = os.environ.get('CLGW_DOCKER_IMAGE') or 'gw-ubuntu:24.04'
+LEGACY_UBUNTU_IMAGE = 'clgw-ubuntu:24.04'
+OS_DISTRO_IMAGES = (
+    ('ubuntu', 'gw-ubuntu:24.04'),
+    ('debian', 'gw-debian:13'),
+)
+OS_DISTRO_MAP = dict(OS_DISTRO_IMAGES)
+ALL_GATEWAY_REGISTRIES = (
+    Path('/etc/claude-gateway/registry.json'),
+    Path('/etc/codex-gateway/registry.json'),
+    Path('/etc/antigravity-gateway/envs.json'),
+)
 MAC_RE = re.compile(r'^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$')
 
 
@@ -60,11 +71,103 @@ def _gen_mac():
     return ':'.join('%02x' % b for b in ([first] + rest))
 
 
-def _docker_available():
+def _docker_image_exists(image):
     if not Path(DOCKER_BIN).is_file():
         return False
-    proc = _run(DOCKER_BIN, 'image', 'inspect', DOCKER_IMAGE, check=False)
-    return proc.returncode == 0
+    return _run(DOCKER_BIN, 'image', 'inspect', image, check=False).returncode == 0
+
+
+def available_os_distros():
+    found = []
+    for distro, image in OS_DISTRO_IMAGES:
+        if _docker_image_exists(image):
+            found.append((distro, image))
+        elif distro == 'ubuntu' and _docker_image_exists(LEGACY_UBUNTU_IMAGE):
+            found.append((distro, LEGACY_UBUNTU_IMAGE))
+    return found
+
+
+def _docker_available():
+    return bool(available_os_distros())
+
+
+def _normalize_distro(raw):
+    val = str(raw or '').strip().lower()
+    return val if val in OS_DISTRO_MAP else ''
+
+
+def _collect_global_docker_envs(extra_registries=ALL_GATEWAY_REGISTRIES):
+    items = []
+    for path in extra_registries or ():
+        try:
+            doc = load_json(path, {})
+        except Exception:
+            continue
+        envs_map = doc.get('envs') if isinstance(doc, dict) else None
+        if not isinstance(envs_map, dict):
+            continue
+        for env_name, rec in envs_map.items():
+            if not isinstance(rec, dict) or (rec.get('runtime_mode') or 'systemd') != 'docker':
+                continue
+            d = _normalize_distro(rec.get('os_distro'))
+            if not d:
+                img = str(rec.get('docker_image') or '').lower()
+                if 'debian' in img:
+                    d = 'debian'
+                elif 'ubuntu' in img or rec.get('runtime_mode') == 'docker':
+                    d = 'ubuntu'
+            if d:
+                items.append((str(rec.get('created') or ''), env_name, d))
+    return items
+
+
+def choose_os_distro(requested=None, local_envs=None, available=None, extra_registries=ALL_GATEWAY_REGISTRIES):
+    """Pick `(os_distro, docker_image)` alternating Ubuntu and Debian across slots."""
+    avail = list(available) if available is not None else available_os_distros()
+    avail_map = dict(avail)
+    if requested is not None and str(requested).strip():
+        want = _normalize_distro(requested)
+        if not want:
+            raise ValueError('invalid os_distro %r (expected ubuntu or debian)' % (requested,))
+        return want, avail_map.get(want) or OS_DISTRO_MAP[want]
+    if not avail:
+        return 'ubuntu', DOCKER_IMAGE
+    if len(avail) == 1:
+        return avail[0]
+    distros = [d for d, _ in avail]
+
+    local_counts = {d: 0 for d in distros}
+    local_items = []
+    for env_name, rec in (local_envs or {}).items():
+        if not isinstance(rec, dict) or (rec.get('runtime_mode') or 'systemd') != 'docker':
+            continue
+        d = _normalize_distro(rec.get('os_distro')) or 'ubuntu'
+        if d in local_counts:
+            local_counts[d] += 1
+            local_items.append((str(rec.get('created') or ''), env_name, d))
+
+    min_local = min(local_counts.values())
+    cands = [d for d in distros if local_counts[d] == min_local]
+    if len(cands) == 1:
+        return cands[0], avail_map[cands[0]]
+
+    global_items = _collect_global_docker_envs(extra_registries)
+    global_counts = {d: 0 for d in cands}
+    for _created, _ename, d in global_items:
+        if d in global_counts:
+            global_counts[d] += 1
+    min_global = min(global_counts.values())
+    cands = [d for d in cands if global_counts[d] == min_global]
+    if len(cands) == 1:
+        return cands[0], avail_map[cands[0]]
+
+    history = local_items or global_items
+    if history:
+        last_d = sorted(history, key=lambda x: (x[0], x[1]))[-1][2]
+        for d in cands:
+            if d != last_d:
+                return d, avail_map[d]
+    return cands[0], avail_map[cands[0]]
 
 
 def _ensure_docker_network(name):
@@ -485,7 +588,7 @@ WantedBy=multi-user.target
 
 
 def _env_unit_text_docker(name, max_workers, memory_max, cpu_quota, timezone='',
-                          hostname='', euid=None, mac_address=''):
+                          hostname='', euid=None, mac_address='', docker_image=''):
     edir = env_dir(name)
     rdir = env_run_dir(name)
     ident = env_identity_dir(name)
@@ -507,6 +610,7 @@ def _env_unit_text_docker(name, max_workers, memory_max, cpu_quota, timezone='',
     cpus_val = max(0.25, int(str(cpu_quota).strip().rstrip('%')) / 100.0)
     host_name = hostname or (HOSTNAME_PREFIX + name)
     mac = mac_address or _gen_mac()
+    image = docker_image or DOCKER_IMAGE
 
     cmd = [
         DOCKER_BIN, 'run', '--rm', '--init',
@@ -560,13 +664,13 @@ def _env_unit_text_docker(name, max_workers, memory_max, cpu_quota, timezone='',
         '-v', '%s:/sys/bus/pci:ro' % mask,
         '-v', '%s:/sys/firmware:ro' % mask,
     ]
-    if tz_valid and tz_valid != 'America/New_York':
+    if tz_valid:
         host_tz = Path('/usr/share/zoneinfo/%s' % tz_valid)
         if host_tz.is_file():
             cmd += ['-v', '%s:/etc/localtime:ro' % host_tz]
     cmd += [
         '--entrypoint', '/usr/bin/python3',
-        DOCKER_IMAGE,
+        image,
         '-I', '-B', '/usr/local/lib/pyagent/run.py', '_envd', name,
     ]
     exec_start = ' '.join(cmd)
@@ -603,6 +707,8 @@ def _render_env_unit(name, entry):
             hostname=entry.get('hostname', ''),
             euid=entry.get('uid'),
             mac_address=entry.get('mac_address', ''),
+            docker_image=entry.get('docker_image') or OS_DISTRO_MAP.get(
+                _normalize_distro(entry.get('os_distro')), DOCKER_IMAGE),
         )
     return _env_unit_text(name, mw, mm, cq, timezone=tz)
 
@@ -667,8 +773,8 @@ def install_base():
 
 
 def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, allow_direct=False,
-           enabled=True, timezone=None, runtime_mode=None):
-    """Create a fully isolated Linux environment (Docker Ubuntu 24.04 or systemd) for one Claude account."""
+           enabled=True, timezone=None, runtime_mode=None, os_distro=None):
+    """Create a fully isolated Linux environment (Docker Ubuntu/Debian or systemd) for one Claude account."""
     need_root()
     check_name(name)
     raw_proxy = str(proxy_url or '').strip()
@@ -711,6 +817,9 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
     if mode not in ('docker', 'systemd'):
         raise ValueError('invalid runtime_mode %r (expected docker or systemd)' % (runtime_mode,))
     mac = _gen_mac()
+    chosen_distro, chosen_image = ('', '')
+    if mode == 'docker':
+        chosen_distro, chosen_image = choose_os_distro(requested=os_distro, local_envs=reg['envs'])
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     entry = {
@@ -720,6 +829,8 @@ def create(name, proxy_url, max_workers=None, memory_max=None, cpu_quota=None, a
         'hostname': hostname,
         'mac_address': mac,
         'runtime_mode': mode,
+        'os_distro': chosen_distro or None,
+        'docker_image': chosen_image or None,
         'max_workers': mw,
         'memory_max': mm,
         'cpu_quota': cq,
@@ -766,7 +877,7 @@ def set_proxy(name, proxy_url, allow_direct=False):
 
 
 def update(name, proxy_url=None, allow_direct=False, max_workers=None, memory_max=None, cpu_quota=None,
-           enabled=None, timezone=None, runtime_mode=None, force_units=False):
+           enabled=None, timezone=None, runtime_mode=None, os_distro=None, force_units=False):
     need_root()
     check_name(name)
     reg = load_registry()
@@ -788,6 +899,16 @@ def update(name, proxy_url=None, allow_direct=False, max_workers=None, memory_ma
         changed = True
         if entry.get('runtime_mode') == 'docker':
             units_changed = True
+    if entry.get('runtime_mode') == 'docker':
+        if os_distro is not None or not entry.get('os_distro') or not entry.get('docker_image'):
+            others = {k: v for k, v in reg['envs'].items() if k != name}
+            want_d = os_distro if os_distro is not None else entry.get('os_distro')
+            chosen_distro, chosen_image = choose_os_distro(requested=want_d, local_envs=others)
+            if entry.get('os_distro') != chosen_distro or entry.get('docker_image') != chosen_image:
+                entry['os_distro'] = chosen_distro
+                entry['docker_image'] = chosen_image
+                units_changed = True
+                changed = True
     if proxy_url is not None:
         raw = str(proxy_url).strip()
         if raw:
@@ -1013,6 +1134,8 @@ def listing():
             'hostname': entry.get('hostname'),
             'mac_address': entry.get('mac_address', ''),
             'runtime_mode': entry.get('runtime_mode', 'systemd'),
+            'os_distro': entry.get('os_distro'),
+            'docker_image': entry.get('docker_image'),
             'max_workers': entry.get('max_workers', DEFAULTS['max_workers']),
             'memory_max': entry.get('memory_max', DEFAULTS['memory_max']),
             'cpu_quota': entry.get('cpu_quota', DEFAULTS['cpu_quota']),

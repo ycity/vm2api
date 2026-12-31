@@ -18,7 +18,7 @@ from concurrent import futures
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import VERSION, acp, protocols, rpc, vmhost
+from . import VERSION, acp, mcp_bridge, protocols, rpc, vmhost
 from .api import ApiError, Reply, new_id
 from .common import ETC, GATEWAY_PORT, env_sock, load_registry, log
 from .emulate import (ReplyParser, assistant_message, config_fingerprint, describe_parse_failure,
@@ -39,7 +39,7 @@ DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queu
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
             'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
             'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
-            'max_skey_branches': MAX_SKEY_BRANCHES, 'disable_built_in_tools': True}
+            'max_skey_branches': MAX_SKEY_BRANCHES, 'disable_built_in_tools': True, 'mcp_tool_bridge': True}
 EFFORTS = {
     'minimal': 'minimal', 'min': 'minimal', 'none': 'minimal', 'off': 'minimal',
     'low': 'low',
@@ -132,7 +132,7 @@ NATIVE_WAIT = 3.0     # seconds a call to a caller's tool may go without a verdi
 # `--agent gateway --include-default-customizations=false` with `tools: []` and `disallowedTools`.
 # When invoked before any visible answer text/tool call is streamed, cancel and retry once on a
 # fresh session with an explicit corrective reminder.
-LEAKED_BUILTIN_TOOLS = frozenset({'manage_task'})
+LEAKED_BUILTIN_TOOLS = frozenset({'manage_task', 'list_resources', 'read_resource'})
 
 
 class NativeCall(Exception):
@@ -565,7 +565,8 @@ def read_knowledge(info):
             levels.setdefault(found.group('base'), []).append(found.group('effort'))
     return {'models': selectable + [name for name in available if name not in selectable], 'selectable': selectable,
             'levels': levels, 'thoughts': options('thought_level'),
-            'appendix': bool(info.get('system_prompt_append')), 'agent': (info.get('agent') or {}).get('version')}
+            'appendix': bool(info.get('system_prompt_append')), 'http_mcp': bool(info.get('http_mcp')),
+            'agent': (info.get('agent') or {}).get('version')}
 
 
 class Gateway:
@@ -847,7 +848,9 @@ class Gateway:
             env.name, skey[:11], len(kept), '' if len(kept) == 1 else 'es', reason, action))
         return None, to_close, bool(preserved)
 
-    def _save_session(self, env, skey, session_id, cfg_hash, msg_hashes, request, reply, settings):
+    def _save_session(self, env, skey, session_id, cfg_hash, msg_hashes, request, reply, settings,
+                      parked=False, parked_call_id='', parked_tool_name='', mcp_bridge_mode=False,
+                      mcp_server_name=''):
         now_mono = time.monotonic()
         asst_hash = message_fingerprint(assistant_message(reply, request.get('tool_kinds')))
         branches = env.sessions.setdefault(skey, [])
@@ -857,6 +860,12 @@ class Gateway:
             existing['msg_hashes'] = list(msg_hashes) + [asst_hash]
             existing['last_used'] = now_mono
             existing['in_use'] = False
+            existing['parked'] = bool(parked)
+            existing['parked_call_id'] = str(parked_call_id or '')
+            existing['parked_tool_name'] = str(parked_tool_name or '')
+            existing['mcp_bridge'] = bool(mcp_bridge_mode)
+            if mcp_server_name:
+                existing['mcp_server_name'] = str(mcp_server_name)
         else:
             branches.append({
                 'session_id': session_id,
@@ -864,6 +873,11 @@ class Gateway:
                 'msg_hashes': list(msg_hashes) + [asst_hash],
                 'last_used': now_mono,
                 'in_use': False,
+                'parked': bool(parked),
+                'parked_call_id': str(parked_call_id or ''),
+                'parked_tool_name': str(parked_tool_name or ''),
+                'mcp_bridge': bool(mcp_bridge_mode),
+                'mcp_server_name': str(mcp_server_name or ''),
             })
         max_branches = max(1, int(settings.get('max_skey_branches', MAX_SKEY_BRANCHES)))
         while len(branches) > max_branches:
@@ -912,9 +926,14 @@ class Gateway:
         answer_shown = [False]
         streamed_thought = ['']
         names = {str(tool.get('name') or '') for tool in request.get('tools') or []}
+        orig_to_mcp, mcp_to_orig = mcp_bridge.build_tool_name_maps(request.get('tools'))
         arg_keys = tool_arg_keys(request.get('tools'))
+        for orig_n, mcp_n in orig_to_mcp.items():
+            if orig_n in arg_keys and mcp_n not in arg_keys:
+                arg_keys[mcp_n] = arg_keys[orig_n]
 
-        async def execute(run_id, params, allow_leaked_retry=False, allow_unparsed_retry=False):
+        async def execute(run_id, params, allow_leaked_retry=False, allow_unparsed_retry=False,
+                          mcp_mode=False, is_resume_slice=False):
             active_run_id[0] = run_id
             parser, reply = ReplyParser(tool_arg_keys=arg_keys), Reply()
             active_parser[0] = parser
@@ -922,8 +941,10 @@ class Gateway:
             had_unparsed = [False]
             started_sid = [None]
             native = {}
+            bridge_mcp_ids = set()
             synth_buf = ['']
             synth_checked = [False]
+            slice_usage = {}
 
             def flush_synth_buf():
                 if not synth_checked[0]:
@@ -957,7 +978,8 @@ class Gateway:
                         streamed_thought[0] += sep
                     streamed_thought[0] += item[1]
                 if item[0] == 'tool_calls':
-                    item = ('tool_calls', [{'id': new_id('call'), 'name': call['name'],
+                    item = ('tool_calls', [{'id': call.get('id') or new_id('call'),
+                                            'name': mcp_to_orig.get(call['name'], call['name']) if mcp_mode else call['name'],
                                             'arguments': call['arguments'] if isinstance(call['arguments'], str)
                                             else json.dumps(call['arguments'], ensure_ascii=False)} for call in item[1]])
                 emit(*item)
@@ -990,13 +1012,27 @@ class Gateway:
                                 flush_synth_buf()
                             shape(('thought', thought_text))
                     elif case == 'usage_update':
-                        usage = normalise_usage(update.get('usage'))
+                        turn_meta = ((update.get('_meta') or {}).get('antigravity') or {}).get('turnUsage')
+                        usage = normalise_usage(turn_meta) or normalise_usage(update.get('usage'))
                         if usage:
-                            shape(('usage', usage))
+                            if turn_meta:
+                                for uk, uv in usage.items():
+                                    slice_usage[uk] = slice_usage.get(uk, 0) + uv
+                                shape(('usage', dict(slice_usage)))
+                            else:
+                                shape(('usage', usage))
                         if isinstance(update.get('used'), int):
                             # How full the context window is now; the last notice is the one after the turn.
                             shape(('context', update['used']))
                     elif case in ('tool_call', 'tool_call_update'):
+                        if mcp_mode:
+                            tc_id = str(update.get('toolCallId') or '')
+                            tc_name = str(update.get('name') or '')
+                            tc_title = str(update.get('title') or '')
+                            if (tc_id and tc_id in bridge_mcp_ids) or tc_name == 'call_mcp_tool' or tc_title.startswith('MCP Tool '):
+                                if tc_id:
+                                    bridge_mcp_ids.add(tc_id)
+                                return
                         verdict = native_call(update, case, names, native, time.monotonic())
                         if verdict is None:
                             # A call named after one of the caller's tools, verdict to come. The agent has
@@ -1091,10 +1127,30 @@ class Gateway:
                     env.name, taken.name, len(taken.arguments if isinstance(taken.arguments, str) else json.dumps(taken.arguments))))
                 return reply, None, True
             active_run_id[0] = None
+            if isinstance(outcome, dict) and outcome.get('parked') and isinstance(outcome.get('tool_call'), dict):
+                flush_synth_buf()
+                for item in parser.finish():
+                    shape(item)
+                tc = outcome['tool_call']
+                tc_id = str(tc.get('id') or new_id('call'))
+                tc_name = str(tc.get('name') or '')
+                tc_args = tc.get('arguments') if isinstance(tc.get('arguments'), (dict, str)) else {}
+                shape(('tool_calls', [{'id': tc_id, 'name': tc_name, 'arguments': tc_args}]))
+                if slice_usage:
+                    shape(('usage', dict(slice_usage)))
+                reply.stop = 'tool_use'
+                if live and len(streamed_thought[0]) > len(reply.thought):
+                    reply.thought = streamed_thought[0]
+                return reply, outcome, False
             # With the result of the turn the agent states what the turn used: counts, where there were
             # only estimates from how full the context window is. Taken before the reply is completed,
             # which is when protocols that report usage do so.
-            measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
+            if is_resume_slice:
+                measured = dict(slice_usage) if slice_usage else None
+            else:
+                measured = normalise_usage(((outcome or {}).get('result') or outcome).get('usage')) if isinstance(outcome, dict) else None
+                if not measured and slice_usage:
+                    measured = dict(slice_usage)
             try:
                 if not synth_checked[0]:
                     held_text = synth_buf[0]
@@ -1150,11 +1206,19 @@ class Gateway:
             msg_hashes = [message_fingerprint(message) for message in request['messages']]
             skey = conversation_session_key(request, cfg_hash, msg_hashes)
             ephemeral = bool(request.get('ephemeral'))
+            use_mcp_bridge = bool(settings.get('mcp_tool_bridge', True) and knowledge.get('http_mcp')
+                                  and (request.get('tools') or []))
             stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey and not ephemeral)
             close_sids = []
             had_existing = False
             retry_tool = None
             retry_unparsed = None
+
+            def _parked_meta(outcome_dict, reply_obj):
+                is_parked = bool(isinstance(outcome_dict, dict) and outcome_dict.get('parked'))
+                if is_parked and reply_obj.tool_calls:
+                    return True, str(reply_obj.tool_calls[0].get('id') or ''), str(reply_obj.tool_calls[0].get('name') or '')
+                return False, '', ''
 
             try:
                 # 1) Try reusing an open ACP session branch when the conversation is an exact append-only continuation.
@@ -1165,65 +1229,174 @@ class Gateway:
                         cache_key=request.get('cache_key') or '')
                 if cached is not None:
                     saved = cached['msg_hashes']
-                    delta = render_delta(request, len(saved))
-                    delta_bytes = len(delta['text'].encode('utf-8'))
-                    if delta_bytes <= settings['prompt_limit']:
-                        cached['in_use'] = True
-                        warm_params = {
-                            'blocks': [{'type': 'text', 'text': delta['text']}, *delta['images']],
-                            'run_id': new_id('run'),
-                            'timeout': settings['request_seconds'],
-                            'reuse_session_id': cached['session_id'],
-                            'keep_session': True,
-                        }
-                        self._attach_closes(env, warm_params, close_sids)
-                        close_sids = []
-                        if model:
-                            warm_params['model'] = model
-                        if thought:
-                            warm_params['thought'] = thought
-                        try:
-                            reply, outcome, had_unparsed = await execute(
-                                warm_params['run_id'], warm_params,
-                                allow_leaked_retry=True, allow_unparsed_retry=True)
-                        except LeakedToolRetry as retry:
-                            self._remove_session_entry(env, skey, cached)
-                            cached['in_use'] = False
-                            retry_tool = retry.tool_name
-                            log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
-                                env.name, retry_tool, bool(streamed_thought[0])))
-                        except UnparsedToolRetry as retry:
-                            self._remove_session_entry(env, skey, cached)
-                            cached['in_use'] = False
-                            retry_unparsed = retry.reason
-                            close_sids.append(retry.session_id or cached['session_id'])
-                            log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
-                                env.name, retry_unparsed, bool(streamed_thought[0])))
-                        except rpc.RpcError as failure:
-                            self._remove_session_entry(env, skey, cached)
-                            cached['in_use'] = False
-                            if failure.code != 'session-miss' or shown[0]:
-                                raise
-                            close_sids.append(cached['session_id'])
-                        except BaseException:
-                            self._remove_session_entry(env, skey, cached)
-                            cached['in_use'] = False
-                            raise
-                        else:
-                            cached['in_use'] = False
-                            if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
+                    cached_mcp = bool(cached.get('mcp_bridge'))
+                    if cached.get('parked'):
+                        delta_msgs = request['messages'][len(saved):]
+                        tmsg = delta_msgs[0] if delta_msgs and delta_msgs[0].get('role') == 'tool' else None
+                        trailing_ok = all(m.get('role') == 'user' for m in delta_msgs[1:])
+                        t_name = str(tmsg.get('name') or '') if tmsg else ''
+                        c_name = str(cached.get('parked_tool_name') or '')
+                        t_id = str(tmsg.get('tool_call_id') or '') if tmsg else ''
+                        c_id = str(cached.get('parked_call_id') or '')
+                        name_ok = (tmsg is not None and (not t_name or not c_name or t_name == c_name))
+                        # Intermediaries (e.g. vm2api Gemini<->Responses conversion) may rewrite
+                        # call_id while keeping exact prefix + tool name. Require exact ID match
+                        # only when tool name is absent.
+                        id_ok = (tmsg is not None and (
+                            not t_id or not c_id or t_id == c_id or (bool(t_name) and bool(c_name) and t_name == c_name)
+                        ))
+                        if tmsg is not None and trailing_ok and name_ok and id_ok:
+                            resume_content = list(tmsg.get('content') or [])
+                            for extra in delta_msgs[1:]:
+                                extra_parts = extra.get('content') or []
+                                extra_text = '\n'.join(
+                                    p.get('text') or '' for p in extra_parts if isinstance(p, dict) and p.get('type') == 'text'
+                                ).strip()
+                                if extra_text:
+                                    resume_content.append({'type': 'text', 'text': '\n' + extra_text})
+                                for p in extra_parts:
+                                    if isinstance(p, dict) and p.get('type') == 'image' and p.get('data'):
+                                        resume_content.append(p)
+                            cached['in_use'] = True
+                            warm_params = {
+                                'run_id': new_id('run'),
+                                'timeout': settings['request_seconds'],
+                                'reuse_session_id': cached['session_id'],
+                                'keep_session': True,
+                                'resume_tool_result': {
+                                    'tool_call_id': c_id,
+                                    'name': c_name,
+                                    'content': resume_content,
+                                    'is_error': bool(tmsg.get('is_error')),
+                                },
+                            }
+                            self._attach_closes(env, warm_params, close_sids)
+                            close_sids = []
+                            if model:
+                                warm_params['model'] = model
+                            if thought:
+                                warm_params['thought'] = thought
+                            try:
+                                reply, outcome, had_unparsed = await execute(
+                                    warm_params['run_id'], warm_params,
+                                    allow_leaked_retry=True, allow_unparsed_retry=True,
+                                    mcp_mode=True, is_resume_slice=True)
+                            except LeakedToolRetry as retry:
                                 self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                close_sids.append(cached['session_id'])
+                                retry_tool = retry.tool_name
+                                log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
+                                    env.name, retry_tool, bool(streamed_thought[0])))
+                            except UnparsedToolRetry as retry:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                retry_unparsed = retry.reason
+                                close_sids.append(retry.session_id or cached['session_id'])
+                            except rpc.RpcError as failure:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                if failure.code != 'session-miss' or shown[0]:
+                                    raise
+                                log('gateway', '%s: parked session %s missed on envd; falling back to cold start' % (
+                                    env.name, cached['session_id'][:8]))
+                            except BaseException:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                raise
                             else:
-                                sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
-                                self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
-                                                   request, reply, settings)
-                            return reply, None, None
-                    else:
-                        # Single delta exceeds session/prompt cap: close warm session and cold-start via systemPrompt.append.
-                        log('gateway', '%s: session reuse miss skey=%s: delta_exceeds_prompt_limit(%d>%d) -> closing %s' % (
-                            env.name, skey[:11], delta_bytes, settings['prompt_limit'], cached['session_id'][:8]))
+                                cached['in_use'] = False
+                                if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
+                                    self._remove_session_entry(env, skey, cached)
+                                else:
+                                    sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
+                                    pk, pk_id, pk_name = _parked_meta(outcome, reply)
+                                    self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
+                                                       request, reply, settings,
+                                                       parked=pk, parked_call_id=pk_id, parked_tool_name=pk_name,
+                                                       mcp_bridge_mode=True,
+                                                       mcp_server_name=cached.get('mcp_server_name') or '')
+                                return reply, None, None
+                        else:
+                            log('gateway', '%s: parked session %s delta did not match expected tool result '
+                                '(len=%d roles=%s name=%r/%r id=%s/%s) -> closing' % (
+                                    env.name, cached['session_id'][:8], len(delta_msgs),
+                                    [m.get('role') for m in delta_msgs[:4]],
+                                    t_name, c_name, t_id[:16], c_id[:16]))
+                            close_sids.append(cached['session_id'])
+                            self._remove_session_entry(env, skey, cached)
+                    elif cached_mcp != use_mcp_bridge:
                         close_sids.append(cached['session_id'])
                         self._remove_session_entry(env, skey, cached)
+                    else:
+                        cached_srv = cached.get('mcp_server_name') or mcp_bridge.MCP_SERVER_NAME
+                        delta = render_delta(request, len(saved), mcp_bridge=cached_mcp,
+                                             tool_name_map=orig_to_mcp if cached_mcp else None,
+                                             mcp_server_name=cached_srv if cached_mcp else None)
+                        delta_bytes = len(delta['text'].encode('utf-8'))
+                        if delta_bytes <= settings['prompt_limit']:
+                            cached['in_use'] = True
+                            warm_params = {
+                                'blocks': [{'type': 'text', 'text': delta['text']}, *delta['images']],
+                                'run_id': new_id('run'),
+                                'timeout': settings['request_seconds'],
+                                'reuse_session_id': cached['session_id'],
+                                'keep_session': True,
+                            }
+                            self._attach_closes(env, warm_params, close_sids)
+                            close_sids = []
+                            if model:
+                                warm_params['model'] = model
+                            if thought:
+                                warm_params['thought'] = thought
+                            try:
+                                reply, outcome, had_unparsed = await execute(
+                                    warm_params['run_id'], warm_params,
+                                    allow_leaked_retry=True, allow_unparsed_retry=True,
+                                    mcp_mode=cached_mcp)
+                            except LeakedToolRetry as retry:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                retry_tool = retry.tool_name
+                                log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
+                                    env.name, retry_tool, bool(streamed_thought[0])))
+                            except UnparsedToolRetry as retry:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                retry_unparsed = retry.reason
+                                close_sids.append(retry.session_id or cached['session_id'])
+                                log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
+                                    env.name, retry_unparsed, bool(streamed_thought[0])))
+                            except rpc.RpcError as failure:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                if failure.code != 'session-miss' or shown[0]:
+                                    raise
+                                log('gateway', '%s: warm session %s missed on envd; falling back to cold start' % (
+                                    env.name, cached['session_id'][:8]))
+                            except BaseException:
+                                self._remove_session_entry(env, skey, cached)
+                                cached['in_use'] = False
+                                raise
+                            else:
+                                cached['in_use'] = False
+                                if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
+                                    self._remove_session_entry(env, skey, cached)
+                                else:
+                                    sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
+                                    pk, pk_id, pk_name = _parked_meta(outcome, reply)
+                                    self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
+                                                       request, reply, settings,
+                                                       parked=pk, parked_call_id=pk_id, parked_tool_name=pk_name,
+                                                       mcp_bridge_mode=cached_mcp,
+                                                       mcp_server_name=cached_srv if cached_mcp else '')
+                                return reply, None, None
+                        else:
+                            # Single delta exceeds session/prompt cap: close warm session and cold-start via systemPrompt.append.
+                            log('gateway', '%s: session reuse miss skey=%s: delta_exceeds_prompt_limit(%d>%d) -> closing %s' % (
+                                env.name, skey[:11], delta_bytes, settings['prompt_limit'], cached['session_id'][:8]))
+                            close_sids.append(cached['session_id'])
+                            self._remove_session_entry(env, skey, cached)
 
                 # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, retry, or non-appendix agent).
                 use_appendix = bool(knowledge['appendix'])
@@ -1235,8 +1408,11 @@ class Gateway:
                     if retry_unparsed:
                         reminders.append(unparsed_tool_retry_reminder(retry_unparsed))
                     extra_reminder = '\n'.join(reminders)
+                    mcp_srv_name = mcp_bridge.make_server_name() if use_mcp_bridge else ''
                     prompt = render(request, appendix=use_appendix, prompt_limit=settings['prompt_limit'],
-                                    extra_reminder=extra_reminder)
+                                    extra_reminder=extra_reminder, mcp_bridge=use_mcp_bridge,
+                                    tool_name_map=orig_to_mcp if use_mcp_bridge else None,
+                                    mcp_server_name=mcp_srv_name if use_mcp_bridge else None)
                     prompt_bytes = len(prompt['text'].encode('utf-8'))
                     total_bytes = prompt_bytes + len((prompt['system_append'] or '').encode('utf-8'))
                     if prompt_bytes > settings['prompt_limit']:
@@ -1251,6 +1427,9 @@ class Gateway:
                         'run_id': new_id('run'),
                         'timeout': settings['request_seconds'],
                     }
+                    if use_mcp_bridge:
+                        cold_params['mcp_tools'] = request['tools']
+                        cold_params['mcp_server_name'] = mcp_srv_name
                     if prompt['system_append']:
                         cold_params['system_append'] = prompt['system_append']
                     if prompt.get('require_system_append'):
@@ -1273,7 +1452,8 @@ class Gateway:
                         reply, outcome, had_unparsed = await execute(
                             cold_params['run_id'], cold_params,
                             allow_leaked_retry=(retry_tool is None),
-                            allow_unparsed_retry=(retry_unparsed is None))
+                            allow_unparsed_retry=(retry_unparsed is None),
+                            mcp_mode=use_mcp_bridge)
                     except LeakedToolRetry as retry:
                         retry_tool = retry.tool_name
                         log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
@@ -1295,8 +1475,12 @@ class Gateway:
                         raise
                     if keep and isinstance(outcome, dict) and outcome.get('session_id') and not had_unparsed \
                             and reply.stop in ('end_turn', 'tool_use', 'max_tokens'):
+                        pk, pk_id, pk_name = _parked_meta(outcome, reply)
                         self._save_session(env, skey, outcome['session_id'], cfg_hash, msg_hashes,
-                                           request, reply, settings)
+                                           request, reply, settings,
+                                           parked=pk, parked_call_id=pk_id, parked_tool_name=pk_name,
+                                           mcp_bridge_mode=use_mcp_bridge,
+                                           mcp_server_name=mcp_srv_name if use_mcp_bridge else '')
                     return reply, None, None
             except rpc.RpcError as failure:
                 if failure.code == 'timeout':

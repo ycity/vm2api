@@ -221,10 +221,16 @@ def load_manifest():
 def verify(full=False):
     """Verify the installed official binary matches its manifest and is not world-writable."""
     override = os.environ.get('CGW_CODEX_BIN')
-    if override:
+    manifest_override = os.environ.get('CGW_RUNTIME_MANIFEST')
+    if override and not manifest_override:
         return {'version': 'override', 'banner': 'override', 'binary': override, 'verified': True}
-    manifest, resolved = load_manifest()
-    binary_path = resolved / 'codex'
+    if override and manifest_override:
+        manifest = json.loads(Path(manifest_override).read_text(encoding='utf-8'))
+        binary_path = Path(override)
+        resolved = binary_path.parent
+    else:
+        manifest, resolved = load_manifest()
+        binary_path = resolved / 'codex'
     if not binary_path.is_file():
         raise RuntimeError('codex binary missing: %s' % binary_path)
     st = binary_path.lstat()
@@ -240,7 +246,8 @@ def verify(full=False):
     cm_expected = manifest.get('code_mode_host_sha256')
     cm_got = None
     if cm_expected:
-        cm_path = resolved / 'codex-code-mode-host'
+        cm_override = os.environ.get('CGW_CODE_MODE_HOST_BIN')
+        cm_path = Path(cm_override) if cm_override else (resolved / 'codex-code-mode-host')
         if not cm_path.is_file():
             raise RuntimeError('codex-code-mode-host binary missing: %s' % cm_path)
         cm_st = cm_path.lstat()
@@ -252,7 +259,7 @@ def verify(full=False):
         cm_got = _sha256_file(cm_path)
         if cm_got != cm_expected:
             raise RuntimeError('codex-code-mode-host SHA-256 mismatch (expected %s, got %s)' % (cm_expected, cm_got))
-    if full:
+    if full and not manifest_override:
         archive = resolved / str(manifest.get('archive_file') or '')
         if not archive.is_file():
             raise RuntimeError('runtime archive missing for --full check: %s' % archive)

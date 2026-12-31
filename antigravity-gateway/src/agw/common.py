@@ -175,6 +175,8 @@ def hosts_file(name):
 
 
 def env_home(name):
+    if os.environ.get('AGW_HOME_DIR'):
+        return Path(os.environ['AGW_HOME_DIR'])
     return env_var_dir(name) / 'home'
 
 
@@ -183,10 +185,14 @@ def gemini_dir(name):
 
 
 def env_tmp(name):
+    if os.environ.get('AGW_TMP_DIR'):
+        return Path(os.environ['AGW_TMP_DIR'])
     return env_var_dir(name) / 'tmp'
 
 
 def env_work(name):
+    if os.environ.get('AGW_WORKSPACE_DIR'):
+        return Path(os.environ['AGW_WORKSPACE_DIR'])
     return env_var_dir(name) / 'work'
 
 
@@ -201,6 +207,8 @@ def egress_sock_dir(name):
 
 
 def env_sock(name):
+    if os.environ.get('AGW_ENV_SOCK'):
+        return Path(os.environ['AGW_ENV_SOCK'])
     # The override exists for tests, like the one of the registry: a gateway under test then finds the
     # environments its stand-in helper makes, in its temporary directory.
     if os.environ.get('AGW_ENV_SOCK_DIR'):
@@ -209,6 +217,8 @@ def env_sock(name):
 
 
 def egress_sock(name):
+    if os.environ.get('AGW_EGRESS_SOCK'):
+        return Path(os.environ['AGW_EGRESS_SOCK'])
     return egress_sock_dir(name) / 'egress.sock'
 
 

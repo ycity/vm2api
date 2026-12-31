@@ -177,6 +177,39 @@ def _proc_status_field(field):
     return None
 
 
+def _verify_zero_capabilities():
+    left = {f[:-1]: _proc_status_field(f) for f in CAP_FIELDS}
+    if any(val != ZERO_CAPS for val in left.values()):
+        raise SystemExit('refusing to run: capabilities not fully cleared: %s' % left)
+
+
+def _read_os_release():
+    info = {}
+    try:
+        with open('/etc/os-release', 'r', encoding='utf-8') as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                k, v = line.split('=', 1)
+                info[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return info
+
+
+def _os_user_agent_token():
+    info = _read_os_release()
+    distro = info.get('NAME') or info.get('ID') or 'Ubuntu'
+    if distro.lower().startswith('debian'):
+        distro = 'Debian'
+    elif distro.lower().startswith('ubuntu'):
+        distro = 'Ubuntu'
+    ver = info.get('VERSION_ID') or '24.04'
+    arch = platform.machine() or 'x86_64'
+    return '%s %s; %s' % (distro, ver, arch)
+
+
 def _drop_capabilities():
     class Header(ctypes.Structure):
         _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]
@@ -192,12 +225,16 @@ def _drop_capabilities():
         raise SystemExit('refusing to run: cannot drop capabilities (%s)' % os.strerror(ctypes.get_errno()))
     if libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
         raise SystemExit('refusing to run: cannot clear ambient capabilities (%s)' % os.strerror(ctypes.get_errno()))
-    left = {f[:-1]: _proc_status_field(f) for f in CAP_FIELDS}
-    if any(val != ZERO_CAPS for val in left.values()):
-        raise SystemExit('refusing to run: capabilities not fully cleared: %s' % left)
+    _verify_zero_capabilities()
 
 
 def _take_private_hostname():
+    if os.environ.get('CGW_CONTAINER') == '1':
+        _verify_zero_capabilities()
+        hostname = socket.gethostname().strip()
+        if not 0 < len(hostname) <= 63:
+            raise SystemExit('refusing to run: container has no valid hostname')
+        return hostname
     hostname = open('/etc/hostname', 'r', encoding='utf-8').read().strip()
     if not 0 < len(hostname) <= 63:
         raise SystemExit('refusing to run: environment has no private hostname')
@@ -734,10 +771,10 @@ class Daemon:
         self.test_mode = bool(test_mode or os.environ.get('CGW_TEST_MODE') == '1')
         self.home = Path(home_dir) if home_dir else Path(os.environ.get('CGW_HOME_DIR') or env_home(name))
         self.codex_dir = self.home / '.codex'
-        self.tmp = Path(tmp_dir) if tmp_dir else env_tmp(name)
+        self.tmp = Path(tmp_dir) if tmp_dir else Path(os.environ.get('CGW_TMP_DIR') or env_tmp(name))
         self.work = Path(work_dir) if work_dir else Path(os.environ.get('CGW_WORKSPACE_DIR') or env_work(name))
-        self.sock_path = Path(sock_path) if sock_path else env_sock(name)
-        self.egress_path = Path(egress_path) if egress_path else egress_sock(name)
+        self.sock_path = Path(sock_path) if sock_path else Path(os.environ.get('CGW_ENV_SOCK') or env_sock(name))
+        self.egress_path = Path(egress_path) if egress_path else Path(os.environ.get('CGW_EGRESS_SOCK') or egress_sock(name))
         self.http_port = int(http_port)
         self.socks_port = int(socks_port)
         self.max_workers = max(1, min(MAX_WORKERS_LIMIT, int(os.environ.get('CGW_MAX_WORKERS', '2'))))
@@ -781,6 +818,8 @@ class Daemon:
             'NO_COLOR': '1',
             'TERM': 'xterm-256color',
             'TERM_PROGRAM': 'xterm-256color',
+            'LANG': os.environ.get('LANG') or 'en_US.UTF-8',
+            'LC_ALL': os.environ.get('LC_ALL') or 'en_US.UTF-8',
             'PYTHONUNBUFFERED': '1',
         }
         tz = str(os.environ.get('TZ') or '').strip()
@@ -1432,8 +1471,8 @@ class Daemon:
             'Accept': 'application/json',
             'Accept-Encoding': 'identity',
             'originator': codex_rpc.DEFAULT_CLIENT_NAME,
-            'User-Agent': '%s/%s (Ubuntu 24.4.0; x86_64) xterm-256color (%s; %s)' % (
-                codex_rpc.DEFAULT_CLIENT_NAME, ver, codex_rpc.DEFAULT_CLIENT_NAME, ver),
+            'User-Agent': '%s/%s (%s) xterm-256color (%s; %s)' % (
+                codex_rpc.DEFAULT_CLIENT_NAME, ver, _os_user_agent_token(), codex_rpc.DEFAULT_CLIENT_NAME, ver),
             'version': ver,
         }
         if account_id:
@@ -1583,9 +1622,12 @@ class Daemon:
             return {'ok': True, 'name': self.name, 'hostname': self.hostname,
                     'pid': os.getpid(), 'uptime': int(time.time() - self.started)}
         if op == 'status':
+            os_rel = _read_os_release()
             out = {
                 'name': self.name,
                 'hostname': self.hostname,
+                'container': os.environ.get('CGW_CONTAINER') == '1',
+                'os_release': ('%s %s' % (os_rel.get('ID', ''), os_rel.get('VERSION_ID', ''))).strip() or None,
                 'workspace': str(self.work),
                 'timezone': os.environ.get('TZ') or 'Etc/UTC',
                 'pid': os.getpid(),
@@ -1647,8 +1689,13 @@ class Daemon:
 
         self.servers = await relay.serve(self.name, egress_path=self.egress_path,
                                          http_port=self.http_port, socks_port=self.socks_port)
-        allowed = {os.getuid()} if self.test_mode else {0, uid_of(GW_USER)}
-        group_gid = None if self.test_mode else gid_of(GW_GROUP)
+        if self.test_mode:
+            allowed = {os.getuid()}
+            group_gid = None
+        else:
+            gw_uid = int(os.environ['CGW_GATEWAY_UID']) if os.environ.get('CGW_GATEWAY_UID') else uid_of(GW_USER)
+            group_gid = int(os.environ['CGW_GATEWAY_GID']) if os.environ.get('CGW_GATEWAY_GID') else gid_of(GW_GROUP)
+            allowed = {0, gw_uid}
         rpc_server = rpc.Server(self.sock_path, self.dispatch, allowed, gid=group_gid, mode=0o660)
         await rpc_server.start()
         log('envd', 'environment %s ready on %s (hostname=%s, codex=%s)' % (

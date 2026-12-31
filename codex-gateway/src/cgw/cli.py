@@ -104,17 +104,24 @@ def _cmd_env(args):
             memory_max=args.memory_max,
             cpu_quota=args.cpu_quota,
             allow_direct=bool(args.allow_direct),
+            timezone=args.timezone,
+            runtime_mode=args.runtime_mode,
+            os_distro=args.os_distro,
         )
         _show(entry)
         return
     if act == 'update':
-        if args.max_workers is None and args.memory_max is None and args.cpu_quota is None:
-            raise SystemExit('pass at least one of --max-workers, --memory-max, --cpu-quota')
+        if (args.max_workers is None and args.memory_max is None and args.cpu_quota is None
+                and args.timezone is None and args.runtime_mode is None and args.os_distro is None):
+            raise SystemExit('pass at least one of --max-workers, --memory-max, --cpu-quota, --timezone, --runtime-mode, --os-distro')
         entry = envs.update(
             args.name,
             max_workers=args.max_workers,
             memory_max=args.memory_max,
             cpu_quota=args.cpu_quota,
+            timezone=args.timezone,
+            runtime_mode=args.runtime_mode,
+            os_distro=args.os_distro,
         )
         _show(entry)
         return
@@ -212,12 +219,18 @@ def _parser():
     c.add_argument('--max-workers', type=int)
     c.add_argument('--memory-max')
     c.add_argument('--cpu-quota')
+    c.add_argument('--timezone')
+    c.add_argument('--runtime-mode', choices=('docker', 'systemd'))
+    c.add_argument('--os-distro', choices=('ubuntu', 'debian'))
     c.add_argument('--allow-direct', action='store_true')
     u = env.add_parser('update')
     u.add_argument('name')
     u.add_argument('--max-workers', type=int)
     u.add_argument('--memory-max')
     u.add_argument('--cpu-quota')
+    u.add_argument('--timezone')
+    u.add_argument('--runtime-mode', choices=('docker', 'systemd'))
+    u.add_argument('--os-distro', choices=('ubuntu', 'debian'))
     r = env.add_parser('remove')
     r.add_argument('name')
     r.add_argument('--yes', action='store_true')

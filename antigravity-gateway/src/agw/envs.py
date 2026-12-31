@@ -17,6 +17,12 @@ import re
 import secrets
 import shutil
 import time
+from pathlib import Path
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 from . import common, runtime
 from .common import (ADMIN_DIR, ADMIN_SOCK, ENV_UID_MAX, ENV_UID_MIN, ETC, GATEWAY_PORT, GW_GROUP, GW_ID, GW_USER,
@@ -24,17 +30,258 @@ from .common import (ADMIN_DIR, ADMIN_SOCK, ENV_UID_MAX, ENV_UID_MIN, ETC, GATEW
                      RUNNER, UNIT_DIR, VAR, VM2API_DIR, VM2API_ID_RE, atomic_write, egress_group, egress_sock_dir,
                      egress_user, env_group, env_home, env_sock, env_sock_dir, env_tmp, env_user, env_var_dir, env_work,
                      free_id_pair, gid_of, hosts_file, hostname_file, identity_dir, identity_file, is_valid_name,
-                     load_registry, machine_id_file, need_root, now, proxy_file, run, save_registry, unit_names, vm2api_id,
-                     write_json)
+                     load_registry, machine_id_file, need_root, now, proxy_file, read_json, run, save_registry, unit_names,
+                     vm2api_id, write_json)
 from .egress import parse_proxy
 
 GATEWAY_UNIT = 'antigravity-gateway.service'
+DOCKER_BIN = '/usr/bin/docker'
+OS_DISTRO_IMAGES = (
+    ('ubuntu', 'gw-ubuntu:24.04'),
+    ('debian', 'gw-debian:13'),
+)
+OS_DISTRO_MAP = dict(OS_DISTRO_IMAGES)
+ALL_GATEWAY_REGISTRIES = (
+    Path('/etc/antigravity-gateway/envs.json'),
+    Path('/etc/codex-gateway/registry.json'),
+    Path('/etc/claude-gateway/registry.json'),
+)
+TZ_RE = re.compile(r'^[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*$')
 
 DEFAULTS = {'max_workers': 2, 'memory_max': '5G', 'cpu_quota': '300%'}
 LAUNCHER_TEXT = '#!/bin/sh\nexec %s -I -B %s cli "$@"\n' % (PYTHON, RUNNER)
 LIMITS = {'max_workers': (re.compile(r'^(?:[1-9]|[1-9]\d|1[01]\d|12[0-8])$'), 'a whole number from 1 to 128'),
           'memory_max': (re.compile(r'^[1-9]\d*(K|M|G)$'), 'a size such as 5G'),
           'cpu_quota': (re.compile(r'^([1-9]\d?|1\d\d|200|300|400)%$'), '10% to 400%')}
+
+
+def docker_container_name(name):
+    return 'agw-env-%s' % name
+
+
+def docker_network_name(name):
+    return 'agw-net-%s' % name
+
+
+def empty_mask_dir():
+    return VAR / 'empty-ro'
+
+
+def _gen_mac():
+    """Generate a locally-administered unicast MAC address (bit 1 set, bit 0 clear)."""
+    first = (secrets.randbelow(256) & 0xFE) | 0x02
+    rest = [secrets.randbelow(256) for _ in range(5)]
+    return ':'.join('%02x' % b for b in ([first] + rest))
+
+
+def validate_timezone(tz):
+    raw = str(tz or '').strip()
+    if not raw or len(raw) > 64 or '..' in raw or not TZ_RE.match(raw):
+        return ''
+    if ZoneInfo is not None:
+        try:
+            ZoneInfo(raw)
+        except Exception:
+            return ''
+    return raw
+
+
+def _docker_image_exists(image):
+    if not Path(DOCKER_BIN).is_file():
+        return False
+    return run(DOCKER_BIN, 'image', 'inspect', image, check=False).returncode == 0
+
+
+def available_os_distros():
+    found = []
+    for distro, image in OS_DISTRO_IMAGES:
+        if _docker_image_exists(image):
+            found.append((distro, image))
+    return found
+
+
+def _docker_available():
+    return bool(available_os_distros())
+
+
+def _normalize_distro(raw):
+    val = str(raw or '').strip().lower()
+    return val if val in OS_DISTRO_MAP else ''
+
+
+def _collect_global_docker_envs(extra_registries=ALL_GATEWAY_REGISTRIES):
+    items = []
+    for path in extra_registries or ():
+        try:
+            doc = read_json(path, {})
+        except Exception:
+            continue
+        envs_map = doc.get('envs') if isinstance(doc, dict) else None
+        if not isinstance(envs_map, dict):
+            continue
+        for env_name, rec in envs_map.items():
+            if not isinstance(rec, dict) or (rec.get('runtime_mode') or 'systemd') != 'docker':
+                continue
+            d = _normalize_distro(rec.get('os_distro'))
+            if not d:
+                img = str(rec.get('docker_image') or '').lower()
+                if 'debian' in img:
+                    d = 'debian'
+                elif 'ubuntu' in img:
+                    d = 'ubuntu'
+            if d:
+                items.append((str(rec.get('created') or ''), env_name, d))
+    return items
+
+
+def choose_os_distro(requested=None, local_envs=None, available=None, extra_registries=ALL_GATEWAY_REGISTRIES):
+    """Pick `(os_distro, docker_image)` alternating Ubuntu and Debian across slots."""
+    avail = list(available) if available is not None else available_os_distros()
+    avail_map = dict(avail)
+    if requested is not None and str(requested).strip():
+        want = _normalize_distro(requested)
+        if not want:
+            raise ValueError('invalid os_distro %r (expected ubuntu or debian)' % (requested,))
+        return want, avail_map.get(want) or OS_DISTRO_MAP[want]
+    if not avail:
+        return OS_DISTRO_IMAGES[0]
+    if len(avail) == 1:
+        return avail[0]
+    distros = [d for d, _ in avail]
+
+    local_counts = {d: 0 for d in distros}
+    local_items = []
+    for env_name, rec in (local_envs or {}).items():
+        if not isinstance(rec, dict) or (rec.get('runtime_mode') or 'systemd') != 'docker':
+            continue
+        d = _normalize_distro(rec.get('os_distro'))
+        if d in local_counts:
+            local_counts[d] += 1
+            local_items.append((str(rec.get('created') or ''), env_name, d))
+
+    min_local = min(local_counts.values())
+    cands = [d for d in distros if local_counts[d] == min_local]
+    if len(cands) == 1:
+        return cands[0], avail_map[cands[0]]
+
+    global_items = _collect_global_docker_envs(extra_registries)
+    global_counts = {d: 0 for d in cands}
+    for _created, _ename, d in global_items:
+        if d in global_counts:
+            global_counts[d] += 1
+    min_global = min(global_counts.values())
+    cands = [d for d in cands if global_counts[d] == min_global]
+    if len(cands) == 1:
+        return cands[0], avail_map[cands[0]]
+
+    history = local_items or global_items
+    if history:
+        last_d = sorted(history, key=lambda x: (x[0], x[1]))[-1][2]
+        for d in cands:
+            if d != last_d:
+                return d, avail_map[d]
+    return cands[0], avail_map[cands[0]]
+
+
+def _ensure_docker_network(name):
+    net = docker_network_name(name)
+    if run(DOCKER_BIN, 'network', 'inspect', net, check=False).returncode != 0:
+        run(DOCKER_BIN, 'network', 'create', '--internal', '--driver', 'bridge', net)
+    return net
+
+
+SYNTHETIC_PASSWD_BASE = """\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+bin:x:2:2:bin:/bin:/usr/sbin/nologin
+sys:x:3:3:sys:/dev:/usr/sbin/nologin
+sync:x:4:65534:sync:/bin:/bin/sync
+games:x:5:60:games:/usr/games:/usr/sbin/nologin
+man:x:6:12:man:/var/cache/man:/usr/sbin/nologin
+lp:x:7:7:lp:/var/spool/lpd:/usr/sbin/nologin
+mail:x:8:8:mail:/var/mail:/usr/sbin/nologin
+news:x:9:9:news:/var/spool/news:/usr/sbin/nologin
+uucp:x:10:10:uucp:/var/spool/uucp:/usr/sbin/nologin
+proxy:x:13:13:proxy:/bin:/usr/sbin/nologin
+www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin
+backup:x:34:34:backup:/var/backups:/usr/sbin/nologin
+list:x:38:38:Mailing List Manager:/var/list:/usr/sbin/nologin
+irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin
+_apt:x:42:65534::/nonexistent:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+"""
+
+SYNTHETIC_GROUP_BASE = """\
+root:x:0:
+daemon:x:1:
+bin:x:2:
+sys:x:3:
+adm:x:4:
+tty:x:5:
+disk:x:6:
+lp:x:7:
+mail:x:8:
+news:x:9:
+uucp:x:10:
+man:x:12:
+proxy:x:13:
+kmem:x:15:
+dialout:x:20:
+fax:x:21:
+voice:x:22:
+cdrom:x:24:
+floppy:x:25:
+tape:x:26:
+sudo:x:27:
+audio:x:29:
+dip:x:30:
+www-data:x:33:
+backup:x:34:
+operator:x:37:
+list:x:38:
+irc:x:39:
+src:x:40:
+shadow:x:42:
+utmp:x:43:
+video:x:44:
+sasl:x:45:
+plugdev:x:46:
+users:x:100:
+nogroup:x:65534:
+"""
+
+
+def _write_identity_files(name, hostname, euid, egid, timezone=''):
+    """Write clean synthetic /etc identity files, preserving existing machine-id."""
+    ident = identity_dir(name)
+    ident.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ident, 0o700)
+    mid_path = machine_id_file(name)
+    if mid_path.is_file():
+        mid = mid_path.read_text(encoding='utf-8').strip() or secrets.token_hex(16)
+    else:
+        mid = secrets.token_hex(16)
+    gw_gid = GW_ID
+    try:
+        gw_gid = gid_of(GW_GROUP)
+    except KeyError:
+        pass
+    hosts_text = (
+        '127.0.0.1 localhost %s\n'
+        '::1 localhost ip6-localhost ip6-loopback\n'
+    ) % hostname
+    resolv_text = 'nameserver 1.1.1.1\n'
+    passwd_text = SYNTHETIC_PASSWD_BASE + 'dev:x:%d:%d:Developer:/home/dev:/bin/bash\n' % (int(euid), int(egid))
+    group_text = SYNTHETIC_GROUP_BASE + 'dev:x:%d:\nstaff:x:%d:dev\n' % (int(egid), int(gw_gid))
+    tz_valid = validate_timezone(timezone) if timezone else ''
+    atomic_write(hostname_file(name), (hostname + '\n').encode(), mode=0o644)
+    atomic_write(mid_path, (mid + '\n').encode(), mode=0o644)
+    atomic_write(hosts_file(name), hosts_text.encode(), mode=0o644)
+    atomic_write(ident / 'resolv.conf', resolv_text.encode(), mode=0o644)
+    atomic_write(ident / 'passwd', passwd_text.encode(), mode=0o644)
+    atomic_write(ident / 'group', group_text.encode(), mode=0o644)
+    atomic_write(ident / 'timezone', ((tz_valid or 'UTC') + '\n').encode(), mode=0o644)
+    return mid
 
 HARDENING = """\
 PrivateTmp=yes
@@ -127,6 +374,122 @@ SyslogIdentifier=agw-env-{name}
 WantedBy=multi-user.target
 '''.format(name=name, user=env_user(name), group=env_group(name), python=PYTHON, runner=RUNNER,
            hardening=HARDENING, root=root, tasks_max=max(512, int(spec['max_workers']) * 128), **spec)
+
+
+def env_unit_docker(name, entry):
+    root = env_var_dir(name)
+    ident = identity_dir(name)
+    mask = empty_mask_dir()
+    cname = docker_container_name(name)
+    net = docker_network_name(name)
+    euid = int(entry.get('uid') or common.lookup(env_user(name)).pw_uid)
+    gw_uid = GW_ID
+    gw_gid = GW_ID
+    acct = common.lookup(GW_USER)
+    if acct is not None:
+        gw_uid, gw_gid = acct.pw_uid, acct.pw_gid
+    max_workers = int(entry.get('max_workers') or DEFAULTS['max_workers'])
+    memory_max = str(entry.get('memory_max') or DEFAULTS['memory_max'])
+    cpu_quota = str(entry.get('cpu_quota') or DEFAULTS['cpu_quota'])
+    tz_valid = validate_timezone(entry.get('timezone', ''))
+    tasks_max = max(512, max_workers * 128)
+    mem_docker = memory_max.strip().lower()
+    cpus_val = max(0.25, int(cpu_quota.strip().rstrip('%')) / 100.0)
+    hostname = entry.get('hostname') or name
+    mac = entry.get('mac_address') or _gen_mac()
+    image = entry.get('docker_image') or OS_DISTRO_MAP.get(
+        _normalize_distro(entry.get('os_distro')), OS_DISTRO_IMAGES[0][1])
+
+    cmd = [
+        DOCKER_BIN, 'run', '--rm', '--init',
+        '--name', cname,
+        '--network', net,
+        '--mac-address', mac,
+        '--hostname', hostname,
+        '--cgroupns=private',
+        '--read-only',
+        '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges:true',
+        '--user', '%d:%d' % (euid, euid),
+        '--group-add', str(int(gw_gid)),
+        '--memory', mem_docker,
+        '--memory-swap', mem_docker,
+        '--cpus', '%.2f' % cpus_val,
+        '--pids-limit', str(tasks_max),
+        '--tmpfs', '/tmp:rw,nosuid,nodev,size=512m',
+        '--tmpfs', '/var/tmp:rw,nosuid,nodev,size=64m',
+        '-e', 'AGW_CONTAINER=1',
+        '-e', 'AGW_MAX_WORKERS=%d' % max_workers,
+        '-e', 'AGW_HOME_DIR=/home/dev',
+        '-e', 'AGW_WORKSPACE_DIR=/home/dev/workspace',
+        '-e', 'AGW_TMP_DIR=/tmp',
+        '-e', 'AGW_ENV_SOCK=/run/app/env.sock',
+        '-e', 'AGW_EGRESS_SOCK=/run/egress/egress.sock',
+        '-e', 'AGW_GATEWAY_UID=%d' % int(gw_uid),
+        '-e', 'AGW_GATEWAY_GID=%d' % int(gw_gid),
+        '-e', 'AGW_BINARY=/usr/local/bin/antigravity',
+        '-e', 'AGW_RUNTIME_ACTIVE=/usr/local/lib/pyagent/runtime-active.json',
+    ]
+    if tz_valid:
+        cmd += ['-e', 'TZ=%s' % tz_valid]
+    cmd += ['-e', 'LANG=en_US.UTF-8', '-e', 'LC_ALL=en_US.UTF-8']
+    cmd += [
+        '-v', '%s/agw:/usr/local/lib/pyagent/agw:ro' % ROOT,
+        '-v', '%s/run.py:/usr/local/lib/pyagent/run.py:ro' % ROOT,
+        '-v', '%s/runtime/current/antigravity:/usr/local/bin/antigravity:ro' % ROOT,
+        '-v', '%s/runtime/active.json:/usr/local/lib/pyagent/runtime-active.json:ro' % ROOT,
+        '-v', '%s/home:/home/dev' % root,
+        '-v', '%s/work:/home/dev/workspace' % root,
+        '-v', '%s/sock:/run/app' % root,
+        '-v', '%s/egress:/run/egress' % root,
+        '-v', '%s/machine-id:/etc/machine-id:ro' % ident,
+        '-v', '%s/passwd:/etc/passwd:ro' % ident,
+        '-v', '%s/group:/etc/group:ro' % ident,
+        '-v', '%s/hosts:/etc/hosts:ro' % ident,
+        '-v', '%s/resolv.conf:/etc/resolv.conf:ro' % ident,
+        '-v', '%s/timezone:/etc/timezone:ro' % ident,
+        '-v', '%s:/sys/class/dmi:ro' % mask,
+        '-v', '%s:/sys/devices/virtual/dmi:ro' % mask,
+        '-v', '%s:/sys/bus/pci:ro' % mask,
+        '-v', '%s:/sys/firmware:ro' % mask,
+    ]
+    if tz_valid:
+        host_tz = Path('/usr/share/zoneinfo/%s' % tz_valid)
+        if host_tz.is_file():
+            cmd += ['-v', '%s:/etc/localtime:ro' % host_tz]
+    cmd += [
+        '--entrypoint', '/usr/bin/python3',
+        image,
+        '-I', '-B', '/usr/local/lib/pyagent/run.py', 'envd', name,
+    ]
+    exec_start = ' '.join(cmd)
+    return '''[Unit]
+Description=Antigravity gateway isolated Docker environment {name}
+After=docker.service antigravity-egress-{name}.service
+Requires=docker.service antigravity-egress-{name}.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=-{docker} rm -f {cname}
+ExecStartPre=/bin/sh -c '{docker} network inspect {net} >/dev/null 2>&1 || {docker} network create --internal --driver bridge {net}'
+ExecStart={exec_start}
+ExecStop=-{docker} stop -t 15 {cname}
+Restart=always
+RestartSec=5
+TimeoutStopSec=25
+SyslogIdentifier=agw-env-{name}
+
+[Install]
+WantedBy=multi-user.target
+'''.format(name=name, docker=DOCKER_BIN, cname=cname, net=net, exec_start=exec_start)
+
+
+def render_env_unit(name, entry):
+    if (entry.get('runtime_mode') or 'systemd') == 'docker':
+        return env_unit_docker(name, entry)
+    spec = {k: entry.get(k, DEFAULTS[k]) for k in DEFAULTS}
+    return env_unit(name, spec)
 
 
 def gateway_unit():
@@ -320,7 +683,7 @@ def _make_directories(name, hostname):
         os.chmod(directory, 0o2750)
 
 
-def create(name, proxy_url, start=True, panel=None, identity=None, **options):
+def create(name, proxy_url, start=True, panel=None, identity=None, runtime_mode=None, os_distro=None, timezone='', **options):
     _check_new(name)
     if panel is not None:
         # What vm2api sent when it asked for the environment; checked before anything is made.
@@ -339,7 +702,17 @@ def create(name, proxy_url, start=True, panel=None, identity=None, **options):
     for key, (pattern, hint) in LIMITS.items():
         if not pattern.match(str(spec[key])):
             raise SystemExit('%s must be %s' % (key, hint))
+    spec['max_workers'] = int(spec['max_workers'])
+    mode = str(runtime_mode or ('docker' if _docker_available() else 'systemd')).strip().lower()
+    if mode not in ('docker', 'systemd'):
+        raise SystemExit('invalid runtime_mode %r (expected docker or systemd)' % (runtime_mode,))
+    tz = validate_timezone(timezone) if timezone else ''
     hostname = _random_hostname()
+    mac = _gen_mac()
+    registry = load_registry()
+    chosen_distro, chosen_image = ('', '')
+    if mode == 'docker':
+        chosen_distro, chosen_image = choose_os_distro(requested=os_distro, local_envs=registry['envs'])
     try:
         uid = free_id_pair(ENV_UID_MIN, ENV_UID_MAX - 1)
         run('groupadd', '--gid', str(uid), env_group(name))
@@ -350,12 +723,22 @@ def create(name, proxy_url, start=True, panel=None, identity=None, **options):
         run('useradd', '--uid', str(egress_uid), '--gid', egress_group(name), '--no-create-home',
             '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', egress_user(name))
         _make_directories(name, hostname)
+        _write_identity_files(name, hostname, uid, uid, timezone=tz)
         _write_proxy(name, proxy_url, egress_uid)
-        for unit, text in zip(unit_names(name), (egress_unit(name), env_unit(name, spec))):
+        entry = {'uid': uid, 'egress_uid': egress_uid, 'hostname': hostname, 'mac_address': mac,
+                 'runtime_mode': mode, 'os_distro': chosen_distro or None, 'docker_image': chosen_image or None,
+                 'timezone': tz, 'created': now(), 'enabled': True, **spec}
+        if mode == 'docker':
+            runtime.ensure_current_link()
+            mask = empty_mask_dir()
+            mask.mkdir(mode=0o555, parents=True, exist_ok=True)
+            os.chown(mask, 0, 0)
+            os.chmod(mask, 0o555)
+            _ensure_docker_network(name)
+        for unit, text in zip(unit_names(name), (egress_unit(name), render_env_unit(name, entry))):
             atomic_write(UNIT_DIR / unit, text.encode())
         registry = load_registry()
-        registry['envs'][name] = {'uid': uid, 'egress_uid': egress_uid, 'hostname': hostname, 'created': now(),
-                                  'enabled': True, **spec}
+        registry['envs'][name] = entry
         if panel is not None:
             vm2api_rec = {
                 'id': panel['id'], 'name': panel['name'], 'proxy_id': panel['proxy_id'], 'added': now(),
@@ -425,6 +808,9 @@ def set_proxy(name, proxy_url, panel=None):
 def _teardown(name):
     egress_service, env_service = unit_names(name)
     run('systemctl', 'disable', '--now', egress_service, env_service, check=False, timeout=120)
+    if Path(DOCKER_BIN).is_file():
+        run(DOCKER_BIN, 'rm', '-f', docker_container_name(name), check=False, timeout=60)
+        run(DOCKER_BIN, 'network', 'rm', docker_network_name(name), check=False, timeout=60)
     for unit in (egress_service, env_service):
         (UNIT_DIR / unit).unlink(missing_ok=True)
     run('systemctl', 'daemon-reload', check=False)
@@ -478,14 +864,90 @@ def set_workers(name, limit, restart=False):
     for key, (pattern, hint) in LIMITS.items():
         if not pattern.match(str(spec[key])):
             raise SystemExit('%s must be %s' % (key, hint))
+    spec['max_workers'] = int(spec['max_workers'])
     entry.update(spec)
     entry['changed'] = now()
     save_registry(registry)
-    atomic_write(UNIT_DIR / unit_names(name)[1], env_unit(name, spec).encode())
+    atomic_write(UNIT_DIR / unit_names(name)[1], render_env_unit(name, entry).encode())
     run('systemctl', 'daemon-reload')
     if restart and entry.get('enabled', True):
         run('systemctl', 'restart', unit_names(name)[1], timeout=120)
     print('environment %s takes up to %d workers at once' % (name, int(limit)))
+
+
+def update(name, max_workers=None, memory_max=None, cpu_quota=None, timezone=None,
+           runtime_mode=None, os_distro=None, restart=True, force_units=False):
+    """Update environment resource limits, timezone, or Docker/systemd runtime mode while preserving identity."""
+    need_root()
+    registry = load_registry()
+    entry = registry['envs'].get(name)
+    if entry is None:
+        raise SystemExit('no environment named %s' % name)
+    changed = False
+    units_changed = bool(force_units)
+    if runtime_mode is not None:
+        mode = str(runtime_mode).strip().lower()
+        if mode not in ('docker', 'systemd'):
+            raise SystemExit('invalid runtime_mode %r (expected docker or systemd)' % (runtime_mode,))
+        if (entry.get('runtime_mode') or 'systemd') != mode:
+            entry['runtime_mode'] = mode
+            units_changed = True
+            changed = True
+    if not entry.get('mac_address'):
+        entry['mac_address'] = _gen_mac()
+        changed = True
+        if entry.get('runtime_mode') == 'docker':
+            units_changed = True
+    if entry.get('runtime_mode') == 'docker':
+        if os_distro is not None or not entry.get('os_distro') or not entry.get('docker_image'):
+            others = {k: v for k, v in registry['envs'].items() if k != name}
+            want_d = os_distro if os_distro is not None else entry.get('os_distro')
+            chosen_distro, chosen_image = choose_os_distro(requested=want_d, local_envs=others)
+            if entry.get('os_distro') != chosen_distro or entry.get('docker_image') != chosen_image:
+                entry['os_distro'] = chosen_distro
+                entry['docker_image'] = chosen_image
+                units_changed = True
+                changed = True
+    spec = {k: entry.get(k, DEFAULTS[k]) for k in DEFAULTS}
+    if max_workers is not None:
+        spec['max_workers'] = int(max_workers)
+    if memory_max is not None:
+        spec['memory_max'] = str(memory_max)
+    if cpu_quota is not None:
+        spec['cpu_quota'] = str(cpu_quota)
+    for key, (pattern, hint) in LIMITS.items():
+        if not pattern.match(str(spec[key])):
+            raise SystemExit('%s must be %s' % (key, hint))
+    spec['max_workers'] = int(spec['max_workers'])
+    for k, v in spec.items():
+        if entry.get(k) != v:
+            entry[k] = v
+            units_changed = True
+            changed = True
+    if timezone is not None:
+        tz = validate_timezone(timezone)
+        if entry.get('timezone', '') != tz:
+            entry['timezone'] = tz
+            units_changed = True
+            changed = True
+    if units_changed:
+        euid = int(entry.get('uid') or common.lookup(env_user(name)).pw_uid)
+        _write_identity_files(name, entry['hostname'], euid, euid, timezone=entry.get('timezone', ''))
+        if entry.get('runtime_mode') == 'docker':
+            runtime.ensure_current_link()
+            mask = empty_mask_dir()
+            mask.mkdir(mode=0o555, parents=True, exist_ok=True)
+            os.chown(mask, 0, 0)
+            os.chmod(mask, 0o555)
+            _ensure_docker_network(name)
+        atomic_write(UNIT_DIR / unit_names(name)[1], render_env_unit(name, entry).encode())
+        run('systemctl', 'daemon-reload')
+    if changed:
+        entry['changed'] = now()
+        save_registry(registry)
+    if units_changed and restart and entry.get('enabled', True):
+        run('systemctl', 'restart', unit_names(name)[1], timeout=120)
+    return entry
 
 
 def store_identity(name, identity):
@@ -561,6 +1023,11 @@ def listing():
         egress_service, env_service = unit_names(name)
         rows.append({'name': name, 'enabled': entry['enabled'], 'max_workers': int(entry['max_workers']),
                      'uid': entry['uid'], 'hostname': entry['hostname'], 'created': entry['created'],
+                     'runtime_mode': entry.get('runtime_mode') or 'systemd',
+                     'os_distro': entry.get('os_distro'),
+                     'docker_image': entry.get('docker_image'),
+                     'mac_address': entry.get('mac_address'),
+                     'timezone': entry.get('timezone', ''),
                      'vm2api': (entry.get('vm2api') or {}).get('id'),
                      'egress': unit_state(egress_service), 'env': unit_state(env_service),
                      'socket': env_sock(name).exists()})

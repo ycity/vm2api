@@ -137,17 +137,52 @@ def install(pinned_version=None, timeout=900):
               'size': size, 'path': str(target), 'installed_at': now()}
     atomic_write(RUNTIME / 'versions' / (tag + '.json'), (json.dumps(record, indent=1, sort_keys=True) + '\n').encode(), mode=0o444)
     atomic_write(ACTIVE, (json.dumps(record, indent=1, sort_keys=True) + '\n').encode(), mode=0o444)
+    _update_current_link(directory)
     print('installed %s version %s sha256 %s' % (target, record['version'], sha256[:16]), flush=True)
     return record
 
 
+def _update_current_link(version_dir):
+    link = RUNTIME / 'current'
+    rel = os.path.relpath(str(version_dir), str(RUNTIME))
+    tmp = RUNTIME / ('.current.%d' % os.getpid())
+    try:
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        os.symlink(rel, tmp)
+        os.replace(tmp, link)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def ensure_current_link():
+    """Ensure `RUNTIME/current` points to the active version directory for stable Docker bind mounts."""
+    record = verify()
+    version_dir = Path(record['path']).parent
+    link = RUNTIME / 'current'
+    try:
+        if link.is_symlink() and link.resolve() == version_dir.resolve():
+            return link
+    except OSError:
+        pass
+    _update_current_link(version_dir)
+    return link
+
+
 def verify(full=False):
     """Check the active runtime. Raises RuntimeProblem unless the binary is exactly what was installed."""
+    active_override = os.environ.get('AGW_RUNTIME_ACTIVE')
+    bin_override = os.environ.get('AGW_BINARY')
+    active_path = Path(active_override) if active_override else ACTIVE
     try:
-        record = json.loads(ACTIVE.read_text())
+        record = json.loads(active_path.read_text())
     except (OSError, ValueError):
         raise RuntimeProblem('no runtime is installed')
-    path = Path(record['path'])
+    path = Path(bin_override) if bin_override else Path(record['path'])
     try:
         info = path.lstat()
     except OSError:
@@ -160,7 +195,7 @@ def verify(full=False):
         raise RuntimeProblem('runtime binary differs from the verified install')
     if not RELEASE_RE.match(record['url']) or not HEX512_RE.match(record['sha512']):
         raise RuntimeProblem('install record does not describe an official release')
-    if full:
+    if full and not active_override:
         archive_path = RUNTIME / 'downloads' / (record['sha512'][:16] + '.tar.gz')
         if not archive_path.exists() or digest_file(archive_path, 'sha512') != record['sha512']:
             raise RuntimeProblem('archive is missing or differs from the official SHA-512')
@@ -174,6 +209,10 @@ def verify(full=False):
                 digest.update(chunk)
         if digest.hexdigest() != record['sha256']:
             raise RuntimeProblem('installed binary differs from the official archive')
+    if bin_override:
+        out = dict(record)
+        out['path'] = str(path)
+        return out
     return record
 
 

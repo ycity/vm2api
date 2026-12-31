@@ -360,6 +360,7 @@ def parse(body, params, query):
                 fallback = ''
             raw_out = {'status': item.get('status') or 'completed', 'output': item.get('output') or ''} if kind == 'apply_patch_call_output' else item.get('output')
             messages.append({'role': 'tool', 'name': names.get(item.get('call_id'), item.get('name') or fallback),
+                             'tool_call_id': item.get('call_id') or item.get('id') or '',
                              'content': _output_parts(raw_out)})
         elif kind == 'reasoning':
             continue
@@ -371,11 +372,18 @@ def parse(body, params, query):
         else:
             raise ApiError(400, 'unsupported input item type %r' % kind, param='input')
     reasoning = body.get('reasoning') if isinstance(body.get('reasoning'), dict) else {}
+    output_schema = None
+    text_cfg = body.get('text')
+    if isinstance(text_cfg, dict) and isinstance(text_cfg.get('format'), dict):
+        fmt = text_cfg['format']
+        if fmt.get('type') == 'json_schema' and isinstance(fmt.get('schema'), dict):
+            output_schema = fmt['schema']
     request = {'model': body.get('model') or '', 'system_messages': system, 'messages': messages, 'tools': tools,
                'tool_choice': _tool_choice(body.get('tool_choice')), 'effort': config_effort or reasoning.get('effort'),
                'sticky': body.get('user') or body.get('prompt_cache_key'),
                'cache_key': body.get('prompt_cache_key'),
-               'tool_kinds': tool_kinds, 'tool_namespaces': tool_namespaces}
+               'tool_kinds': tool_kinds, 'tool_namespaces': tool_namespaces,
+               'output_schema': output_schema}
     return request, {'stream': bool(body.get('stream'))}
 
 
