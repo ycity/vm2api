@@ -1814,6 +1814,7 @@ struct AfterWrite {
     bind_subscription: bool,
     activate: bool,
     host_codex: bool,
+    host_claude: bool,
     explicit_geo: Option<JsValue>,
 }
 
@@ -1834,6 +1835,7 @@ fn merge_spec(spec: &CreateSpec, built: &BuiltRecord) -> AfterWrite {
         bind_subscription: built.bind_subscription || spec.bind_subscription,
         activate: built.activate,
         host_codex: built.host_codex,
+        host_claude: built.host_claude,
         explicit_geo: built.explicit_geo.clone(),
     }
 }
