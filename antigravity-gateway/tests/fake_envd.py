@@ -119,9 +119,11 @@ async def main():
                 os.unlink(record + '.drop_sessions')
                 await reset_agent()
             close_sid = params.get('close_session_id')
-            if close_sid and close_sid in pool['sessions']:
-                stale = pool['sessions'].pop(close_sid)
-                await stale.close()
+            close_extra = [sid for sid in (params.get('close_session_ids') or ()) if sid and sid != close_sid]
+            for sid in ([close_sid] if close_sid else []) + close_extra:
+                if sid in pool['sessions']:
+                    stale = pool['sessions'].pop(sid)
+                    await stale.close()
             reuse_id = params.get('reuse_session_id')
             if reuse_id:
                 session = pool['sessions'].pop(reuse_id, None)
@@ -145,6 +147,7 @@ async def main():
                      disable_built_in_tools=session.built_in_tools_disabled,
                      system_append=params.get('system_append'),
                      session_id=session.session_id, reused=reused, closed_session_id=close_sid,
+                     closed_session_ids=close_extra, prefer_dedicated=params.get('prefer_dedicated'),
                      blocks=[{'type': block.get('type'), 'text': block.get('text'), 'data': len(block.get('data') or '')}
                              for block in params['blocks']])
                 send({'type': 'started', 'worker': 1, 'session_id': session.session_id, 'reused': reused})

@@ -584,6 +584,58 @@ def run_tests(port, names, replies, records, configure, config, root, gateway, s
           status == 200 and c5_hit.get('reused') is False and c5_hit.get('closed_session_id') == c4_hit.get('session_id')
           and c5_hit.get('session_id') != c4_hit.get('session_id'), c5_hit)
 
+    # ---- multi-branch guardian:* reuse under a shared prompt_cache_key (no sibling overwrite or premature close)
+    configure(prompt_limit=191588, context_limit=4 * 1024 * 1024, max_skey_branches=3)
+    said('{"outcome":"allow"}')
+    g_prefix = [
+        {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Guardian parent turn 0'}]},
+        {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '{"outcome":"allow"}'}]},
+    ]
+    g_key = 'guardian:parent-thread-42'
+    g_sids = []
+    g_hits = []
+    for label in ('action A', 'action B', 'action C'):
+        status, raw = call(port, 'POST', '/v1/responses', {
+            'model': 'fake-pro', 'instructions': 'You are Guardian.', 'prompt_cache_key': g_key,
+            'input': g_prefix + [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review ' + label}]}],
+        })
+        hit = all_hits()[-1]
+        g_hits.append(hit)
+        g_sids.append(hit.get('session_id'))
+        check('guardian sibling %s: succeeds without closing prior siblings' % label,
+              status == 200 and hit.get('reused') is False and not hit.get('closed_session_id'), hit)
+    check('guardian sibling wave 1: 2nd and 3rd siblings set prefer_dedicated=False to avoid worker explosion',
+          g_hits[0].get('prefer_dedicated') is None
+          and g_hits[1].get('prefer_dedicated') is False
+          and g_hits[2].get('prefer_dedicated') is False,
+          [h.get('prefer_dedicated') for h in g_hits])
+
+    # Next wave continues from sibling A (NOT the most-recently-saved sibling C) -> MUST hit warm session A!
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Guardian.', 'prompt_cache_key': g_key,
+        'input': g_prefix + [
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review action A'}]},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '{"outcome":"allow"}'}]},
+            {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review action D'}]},
+        ],
+    })
+    g_wave2 = all_hits()[-1]
+    check('guardian wave 2: matches earlier sibling A instead of being overwritten by sibling C',
+          status == 200 and g_wave2.get('reused') is True and g_wave2.get('session_id') == g_sids[0]
+          and 'Review action D' in g_wave2['blocks'][0]['text']
+          and 'Review action A' not in g_wave2['blocks'][0]['text'], (g_sids, g_wave2))
+
+    # Opening a 4th sibling past max_skey_branches=3 evicts and closes the oldest idle branch (sibling B).
+    status, raw = call(port, 'POST', '/v1/responses', {
+        'model': 'fake-pro', 'instructions': 'You are Guardian.', 'prompt_cache_key': g_key,
+        'input': g_prefix + [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review action E'}]}],
+    })
+    g_evict = all_hits()[-1]
+    check('guardian branch cap: 4th sibling evicts oldest idle branch B cleanly',
+          status == 200 and g_evict.get('reused') is False and g_evict.get('closed_session_id') == g_sids[1]
+          and g_evict.get('prefer_dedicated') is False, (g_sids, g_evict))
+    configure(max_skey_branches=8)
+
     for name in names:
         replies[name].write_text('Hello from %s.' % name)
         (root / (name + '.log.drop_sessions')).unlink(missing_ok=True)

@@ -47,31 +47,16 @@ ACP_AGENT_SLUG = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 # `~/.gemini/config/agents/gateway.md` and launched with `--agent gateway
 # --include-default-customizations=false` strips built-in tools and the IDE preamble natively
 # without patching the official binary.
+# Note: Antigravity CLI 1.6.x does not support a `disallowedTools` frontmatter key (only `tools: []`
+# and `excludeDefaultComponents: true`); `manage_task` is injected unconditionally by
+# `ManageTaskToolConverter` unless server-side Mendel flag `manage_task_force_disable` is set, and
+# rare calls to it are intercepted and retried cleanly by `gateway.py`'s `LeakedToolRetry`.
 GATEWAY_AGENT_MD = """\
 ---
 name: gateway
 description: Stateless API gateway model endpoint without built-in agent tools.
 mainAgent: true
 tools: []
-disallowedTools:
-  - manage_task
-  - run_command
-  - read_file
-  - write_file
-  - edit_file
-  - search_web
-  - invoke_subagent
-  - schedule
-  - ask_question
-  - update_focus
-  - update_steps
-  - send_message
-  - define_subagent
-  - manage_subagents
-  - run_workflow
-  - search_marketplace
-  - list_plugin_accounts
-  - swarm
 excludeDefaultComponents: true
 ---
 
@@ -1045,12 +1030,17 @@ class Daemon:
         try:
             if params.get('close_session_id'):
                 await self._drop_session(params['close_session_id'])
+            for sid in params.get('close_session_ids') or ():
+                if sid and sid != params.get('close_session_id'):
+                    await self._drop_session(sid)
             reuse_id = params.get('reuse_session_id')
             if reuse_id:
                 worker = await self.acquire_session(reuse_id)
                 return await self._turn(worker, run_id, params, send, reuse_id=reuse_id)
+            prefer_dedicated = (bool(params['prefer_dedicated']) if 'prefer_dedicated' in params
+                                else bool(params.get('keep_session')))
             for attempt in (1, 2):
-                worker = await self.acquire(prefer_dedicated=bool(params.get('keep_session')))
+                worker = await self.acquire(prefer_dedicated=prefer_dedicated)
                 try:
                     return await self._turn(worker, run_id, params, send)
                 except rpc.RpcError as problem:

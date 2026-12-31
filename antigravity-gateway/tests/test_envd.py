@@ -619,7 +619,8 @@ def test_gateway_agent_provisioning():
                   and (expected.stat().st_mode & 0o777) == 0o600
                   and 'mainAgent: true' in expected.read_text(encoding='utf-8')
                   and 'tools: []' in expected.read_text(encoding='utf-8')
-                  and 'excludeDefaultComponents: true' in expected.read_text(encoding='utf-8'), target)
+                  and 'excludeDefaultComponents: true' in expected.read_text(encoding='utf-8')
+                  and 'disallowedTools:' not in expected.read_text(encoding='utf-8'), target)
 
             stamp = expected.stat().st_mtime - 60
             os.utime(expected, (stamp, stamp))
@@ -779,6 +780,26 @@ async def test_dedicated_worker_scaleout_for_active_sessions():
             lambda evt: seen_eph.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
         check('scaleout: ephemeral run reuses existing idle worker without spawning worker 3',
               seen_eph['worker'] in (1, 2) and len(state.workers) == 2, (seen_eph, len(state.workers)))
+
+        # 4b) Persistent run with explicit prefer_dedicated=False (e.g. sibling guardian branch)
+        # reuses an existing idle worker instead of spawning worker 3.
+        seen_shared = {'worker': None}
+        r_shared = await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'guardian sibling branch'}], 'run_id': 'sc_shared',
+             'model': 'm1', 'keep_session': True, 'prefer_dedicated': False, 'timeout': 30},
+            lambda evt: seen_shared.__setitem__('worker', evt.get('worker')) if evt.get('type') == 'started' else None)
+        sid_shared = r_shared['session_id']
+        check('scaleout: prefer_dedicated=False keeps session on existing idle worker without spawning worker 3',
+              seen_shared['worker'] in (1, 2) and len(state.workers) == 2
+              and any(sid_shared in w.sessions for w in state.workers), (seen_shared, len(state.workers)))
+        # Clean up the extra shared session via close_session_ids so subsequent assertions see exact counts.
+        ws_shared = next(w.sessions[sid_shared].workspace for w in state.workers if sid_shared in w.sessions)
+        await state.op_run(
+            {'blocks': [{'type': 'text', 'text': 'close extra'}], 'run_id': 'sc_close_extra',
+             'model': 'm1', 'keep_session': False, 'close_session_ids': [sid_shared], 'timeout': 30}, nothing)
+        check('scaleout: close_session_ids closes extra cached session and removes workspace',
+              all(sid_shared not in w.sessions for w in state.workers) and not ws_shared.exists(),
+              (sid_shared, ws_shared.exists()))
 
         # 5) Once worker 2's session ages past protect window, a new persistent session C reuses worker 2.
         state.workers[1].sessions[sid_b].last_used = time.monotonic() - 360.0

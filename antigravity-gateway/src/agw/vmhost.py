@@ -514,7 +514,7 @@ class Host:
             self.auth[name] = {'signed_in': False, 'at': time.time(), 'eligibility': found[1] if found else None, 'reason': text}
         env = self.gateway.pool.envs.get(name)
         if env is not None:
-            env.sessions.clear()
+            env.clear_sessions()
             env.hold('needs_login', 365 * 24 * 3600, text)
 
     def blame(self, name, problem):
@@ -534,7 +534,7 @@ class Host:
         if env is not None:
             if env.state in ('needs_login', 'cooldown', 'offline'):
                 env.state, env.reason = 'idle', ''
-            env.sessions.clear()
+            env.clear_sessions()
             env.knowledge, env.known_at = None, 0.0
             try:
                 await asyncio.wait_for(self.gateway.knowledge(env), 20)

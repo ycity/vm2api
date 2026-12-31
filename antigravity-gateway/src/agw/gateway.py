@@ -34,11 +34,12 @@ PROMPT_LIMIT = 191588
 CONTEXT_LIMIT = 4 * 1024 * 1024
 SESSION_TTL = 24 * 3600
 MAX_GW_SESSIONS = 128
+MAX_SKEY_BRANCHES = 8
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
             'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
             'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
-            'disable_built_in_tools': True}
+            'max_skey_branches': MAX_SKEY_BRANCHES, 'disable_built_in_tools': True}
 EFFORTS = {
     'minimal': 'minimal', 'min': 'minimal', 'none': 'minimal', 'off': 'minimal',
     'low': 'low',
@@ -325,6 +326,11 @@ class Environment:
         self.knowledge = None
         self.known_at = 0.0
         self.sessions = {}
+        self.pending_closes = []
+
+    def clear_sessions(self):
+        self.sessions.clear()
+        self.pending_closes.clear()
 
     def resize(self, limit):
         """Another number of turns at once, as the registry now says (the panel's concurrency setting
@@ -350,7 +356,7 @@ class Environment:
         if self.client is not None:
             self.client.close()
         self.client = None
-        self.sessions.clear()
+        self.clear_sessions()
 
     async def connect(self):
         # A daemon that was restarted leaves a connection that looks alive; it is not.
@@ -364,7 +370,7 @@ class Environment:
         return {'name': self.name, 'state': self.state, 'reason': self.reason, 'enabled': self.enabled,
                 'seconds_left': int(max(0, self.until - time.time())) if self.state in ('cooldown', 'offline') else None,
                 'in_flight': self.in_flight, 'capacity': self.capacity, 'requests': self.requests,
-                'failed': self.failed, 'sessions': len(self.sessions),
+                'failed': self.failed, 'sessions': sum(len(items) for items in self.sessions.values()),
                 'agent_version': self.knowledge['agent'] if self.knowledge else None}
 
 
@@ -469,7 +475,7 @@ class Pool:
             env.hold('cooldown', env.cooldown, str(problem))
         elif problem.kind == 'environment_needs_login':
             env.failed += 1
-            env.sessions.clear()
+            env.clear_sessions()
             env.hold('needs_login', 365 * 24 * 3600, str(problem))
         elif problem.kind == 'environment_unreachable':
             # Not a streak: trying again costs one refused connection, and a daemon that was only
@@ -699,27 +705,202 @@ class Gateway:
             raise ApiError(400, 'prompt is too long: the conversation comes to %d bytes and this agent takes %d; '
                                'shorten or compact the history' % (size, settings['context_limit']), 'context_too_long')
 
+    @staticmethod
+    def _common_prefix_len(saved, incoming):
+        count = 0
+        for left, right in zip(saved, incoming):
+            if left != right:
+                break
+            count += 1
+        return count
+
+    @classmethod
+    def _describe_session_miss(cls, entry, cfg_hash, msg_hashes, messages, now_mono, ttl):
+        """Secret-free one-line diagnosis of why a cached session could not be reused."""
+        age = now_mono - entry['last_used']
+        if age >= ttl:
+            return 'expired(age=%ds)' % int(age)
+        if entry['in_use']:
+            return 'in_use'
+        if entry['config_hash'] != cfg_hash:
+            return 'config_hash_changed'
+        saved = entry['msg_hashes']
+        idx = cls._common_prefix_len(saved, msg_hashes)
+        if idx < len(saved) and idx < len(msg_hashes):
+            role = (messages[idx].get('role') or '?') if idx < len(messages) else '?'
+            return 'mismatch@%d(role=%s,got=%d,saved=%d)' % (idx, role, len(msg_hashes), len(saved))
+        return 'len(got=%d<=saved=%d)' % (len(msg_hashes), len(saved))
+
+    @staticmethod
+    def _remove_session_entry(env, skey, target):
+        branches = env.sessions.get(skey)
+        if not branches:
+            return
+        remaining = [entry for entry in branches if entry is not target]
+        if remaining:
+            env.sessions[skey] = remaining
+        else:
+            env.sessions.pop(skey, None)
+
+    @staticmethod
+    def _attach_closes(env, params, close_sids):
+        """Drain explicit and previously evicted session IDs onto an envd `run` call."""
+        reuse_id = params.get('reuse_session_id')
+        sids = []
+        for sid in (*close_sids, *env.pending_closes):
+            if sid and sid != reuse_id and sid not in sids:
+                sids.append(sid)
+        env.pending_closes.clear()
+        if sids:
+            params['close_session_id'] = sids[0]
+            if len(sids) > 1:
+                params['close_session_ids'] = sids[1:]
+
+    def _select_session(self, env, skey, cfg_hash, msg_hashes, messages, settings, cache_key=''):
+        """Pick the best append-only warm session branch for `skey`, or preserve sibling branches
+        for concurrent/branching callers (e.g. parallel `guardian` checks) while closing obsolete
+        divergent sessions and logging why reuse missed."""
+        branches = env.sessions.get(skey)
+        if not branches:
+            return None, [], False
+        now_mono = time.monotonic()
+        ttl = settings['session_ttl']
+        to_close, kept = [], []
+        expired_count = 0
+        for entry in branches:
+            if not entry['in_use'] and (now_mono - entry['last_used']) >= ttl:
+                to_close.append(entry['session_id'])
+                expired_count += 1
+            else:
+                kept.append(entry)
+        if not kept:
+            env.sessions.pop(skey, None)
+            log('gateway', '%s: session reuse miss skey=%s (%d branch%s): expired -> closing %d' % (
+                env.name, skey[:11], expired_count, '' if expired_count == 1 else 'es', len(to_close)))
+            return None, to_close, False
+        env.sessions[skey] = kept
+
+        matches = [
+            entry for entry in kept
+            if not entry['in_use']
+            and entry['config_hash'] == cfg_hash
+            and len(msg_hashes) > len(entry['msg_hashes'])
+            and msg_hashes[:len(entry['msg_hashes'])] == entry['msg_hashes']
+        ]
+        if matches:
+            best = max(matches, key=lambda entry: (len(entry['msg_hashes']), entry['last_used']))
+            return best, to_close, True
+
+        any_in_use = any(entry['in_use'] for entry in kept)
+        best_ref = max(
+            kept,
+            key=lambda entry: (
+                entry['config_hash'] == cfg_hash,
+                self._common_prefix_len(entry['msg_hashes'], msg_hashes),
+                entry['last_used'],
+            ),
+        )
+        reason = self._describe_session_miss(best_ref, cfg_hash, msg_hashes, messages, now_mono, ttl)
+        is_guardian = str(cache_key or '').startswith('guardian:')
+        preserved = []
+        for entry in kept:
+            if entry['in_use']:
+                preserved.append(entry)
+                continue
+            common = self._common_prefix_len(entry['msg_hashes'], msg_hashes)
+            is_sibling = (
+                any_in_use
+                or (
+                    entry['config_hash'] == cfg_hash
+                    and (
+                        (common >= 2 and len(msg_hashes) >= len(entry['msg_hashes']) - 1)
+                        or (is_guardian and (common >= 2 or (now_mono - entry['last_used']) <= 120.0))
+                    )
+                )
+            )
+            if is_sibling:
+                preserved.append(entry)
+            else:
+                to_close.append(entry['session_id'])
+
+        max_branches = max(1, int(settings.get('max_skey_branches', MAX_SKEY_BRANCHES)))
+        while len(preserved) >= max_branches:
+            idle = [entry for entry in preserved if not entry['in_use']]
+            if not idle:
+                break
+            oldest = min(idle, key=lambda entry: entry['last_used'])
+            preserved.remove(oldest)
+            to_close.append(oldest['session_id'])
+
+        if preserved:
+            env.sessions[skey] = preserved
+        else:
+            env.sessions.pop(skey, None)
+
+        action = (
+            'closing %d, keeping %d' % (len(to_close), len(preserved))
+            if to_close and preserved else
+            'closing %d' % len(to_close) if to_close else
+            'keeping %d sibling(s)' % len(preserved)
+        )
+        log('gateway', '%s: session reuse miss skey=%s (%d branch%s): %s (%s)' % (
+            env.name, skey[:11], len(kept), '' if len(kept) == 1 else 'es', reason, action))
+        return None, to_close, bool(preserved)
+
     def _save_session(self, env, skey, session_id, cfg_hash, msg_hashes, request, reply, settings):
         now_mono = time.monotonic()
         asst_hash = message_fingerprint(assistant_message(reply, request.get('tool_kinds')))
-        env.sessions[skey] = {
-            'session_id': session_id,
-            'config_hash': cfg_hash,
-            'msg_hashes': list(msg_hashes) + [asst_hash],
-            'last_used': now_mono,
-            'in_use': False,
-        }
-        ttl = settings['session_ttl']
-        for key in list(env.sessions):
-            entry = env.sessions[key]
-            if not entry['in_use'] and now_mono - entry['last_used'] > ttl:
-                env.sessions.pop(key, None)
-        while len(env.sessions) > MAX_GW_SESSIONS:
-            idle = [key for key, entry in env.sessions.items() if not entry['in_use'] and key != skey]
+        branches = env.sessions.setdefault(skey, [])
+        existing = next((entry for entry in branches if entry['session_id'] == session_id), None)
+        if existing is not None:
+            existing['config_hash'] = cfg_hash
+            existing['msg_hashes'] = list(msg_hashes) + [asst_hash]
+            existing['last_used'] = now_mono
+            existing['in_use'] = False
+        else:
+            branches.append({
+                'session_id': session_id,
+                'config_hash': cfg_hash,
+                'msg_hashes': list(msg_hashes) + [asst_hash],
+                'last_used': now_mono,
+                'in_use': False,
+            })
+        max_branches = max(1, int(settings.get('max_skey_branches', MAX_SKEY_BRANCHES)))
+        while len(branches) > max_branches:
+            idle = [entry for entry in branches if not entry['in_use'] and entry['session_id'] != session_id]
             if not idle:
                 break
-            oldest = min(idle, key=lambda key: env.sessions[key]['last_used'])
-            env.sessions.pop(oldest, None)
+            oldest = min(idle, key=lambda entry: entry['last_used'])
+            branches.remove(oldest)
+            env.pending_closes.append(oldest['session_id'])
+        ttl = settings['session_ttl']
+        for key in list(env.sessions):
+            kept = []
+            for entry in env.sessions[key]:
+                if not entry['in_use'] and (now_mono - entry['last_used']) > ttl:
+                    env.pending_closes.append(entry['session_id'])
+                else:
+                    kept.append(entry)
+            if kept:
+                env.sessions[key] = kept
+            else:
+                env.sessions.pop(key, None)
+        while sum(len(items) for items in env.sessions.values()) > MAX_GW_SESSIONS:
+            candidates = [
+                (key, entry)
+                for key, items in env.sessions.items()
+                for entry in items
+                if not entry['in_use'] and entry['session_id'] != session_id
+            ]
+            if not candidates:
+                break
+            evict_key, oldest = min(candidates, key=lambda pair: pair[1]['last_used'])
+            env.sessions[evict_key].remove(oldest)
+            if not env.sessions[evict_key]:
+                env.sessions.pop(evict_key, None)
+            env.pending_closes.append(oldest['session_id'])
+        if len(env.pending_closes) > MAX_GW_SESSIONS:
+            del env.pending_closes[:-MAX_GW_SESSIONS]
 
     async def _answer(self, env, request, emit, live):
         """One attempt on one environment: the reply, or the problem together with what was under way,
@@ -970,83 +1151,79 @@ class Gateway:
             skey = conversation_session_key(request, cfg_hash, msg_hashes)
             ephemeral = bool(request.get('ephemeral'))
             stateful = bool(knowledge['appendix'] and settings.get('session_reuse', True) and skey and not ephemeral)
-            close_sid = None
+            close_sids = []
+            had_existing = False
             retry_tool = None
             retry_unparsed = None
 
             try:
-                # 1) Try reusing an open ACP session when the conversation is an exact append-only continuation.
-                cached = env.sessions.get(skey) if stateful else None
+                # 1) Try reusing an open ACP session branch when the conversation is an exact append-only continuation.
+                cached = None
+                if stateful:
+                    cached, close_sids, had_existing = self._select_session(
+                        env, skey, cfg_hash, msg_hashes, request['messages'], settings,
+                        cache_key=request.get('cache_key') or '')
                 if cached is not None:
-                    expired = (time.monotonic() - cached['last_used']) >= settings['session_ttl']
                     saved = cached['msg_hashes']
-                    prefix_ok = (not expired and not cached['in_use']
-                                 and cached['config_hash'] == cfg_hash
-                                 and len(msg_hashes) > len(saved)
-                                 and msg_hashes[:len(saved)] == saved)
-                    if prefix_ok:
-                        delta = render_delta(request, len(saved))
-                        if len(delta['text'].encode('utf-8')) <= settings['prompt_limit']:
-                            cached['in_use'] = True
-                            warm_params = {
-                                'blocks': [{'type': 'text', 'text': delta['text']}, *delta['images']],
-                                'run_id': new_id('run'),
-                                'timeout': settings['request_seconds'],
-                                'reuse_session_id': cached['session_id'],
-                                'keep_session': True,
-                            }
-                            if model:
-                                warm_params['model'] = model
-                            if thought:
-                                warm_params['thought'] = thought
-                            try:
-                                reply, outcome, had_unparsed = await execute(
-                                    warm_params['run_id'], warm_params,
-                                    allow_leaked_retry=True, allow_unparsed_retry=True)
-                            except LeakedToolRetry as retry:
-                                if env.sessions.get(skey) is cached:
-                                    env.sessions.pop(skey, None)
-                                cached['in_use'] = False
-                                retry_tool = retry.tool_name
-                                log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
-                                    env.name, retry_tool, bool(streamed_thought[0])))
-                            except UnparsedToolRetry as retry:
-                                if env.sessions.get(skey) is cached:
-                                    env.sessions.pop(skey, None)
-                                cached['in_use'] = False
-                                retry_unparsed = retry.reason
-                                close_sid = retry.session_id or cached['session_id']
-                                log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
-                                    env.name, retry_unparsed, bool(streamed_thought[0])))
-                            except rpc.RpcError as failure:
-                                if env.sessions.get(skey) is cached:
-                                    env.sessions.pop(skey, None)
-                                cached['in_use'] = False
-                                if failure.code != 'session-miss' or shown[0]:
-                                    raise
-                                close_sid = cached['session_id']
-                            except BaseException:
-                                if env.sessions.get(skey) is cached:
-                                    env.sessions.pop(skey, None)
-                                cached['in_use'] = False
+                    delta = render_delta(request, len(saved))
+                    delta_bytes = len(delta['text'].encode('utf-8'))
+                    if delta_bytes <= settings['prompt_limit']:
+                        cached['in_use'] = True
+                        warm_params = {
+                            'blocks': [{'type': 'text', 'text': delta['text']}, *delta['images']],
+                            'run_id': new_id('run'),
+                            'timeout': settings['request_seconds'],
+                            'reuse_session_id': cached['session_id'],
+                            'keep_session': True,
+                        }
+                        self._attach_closes(env, warm_params, close_sids)
+                        close_sids = []
+                        if model:
+                            warm_params['model'] = model
+                        if thought:
+                            warm_params['thought'] = thought
+                        try:
+                            reply, outcome, had_unparsed = await execute(
+                                warm_params['run_id'], warm_params,
+                                allow_leaked_retry=True, allow_unparsed_retry=True)
+                        except LeakedToolRetry as retry:
+                            self._remove_session_entry(env, skey, cached)
+                            cached['in_use'] = False
+                            retry_tool = retry.tool_name
+                            log('gateway', '%s: retrying turn on fresh session after leaked built-in tool %r (thought_streamed=%s)' % (
+                                env.name, retry_tool, bool(streamed_thought[0])))
+                        except UnparsedToolRetry as retry:
+                            self._remove_session_entry(env, skey, cached)
+                            cached['in_use'] = False
+                            retry_unparsed = retry.reason
+                            close_sids.append(retry.session_id or cached['session_id'])
+                            log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
+                                env.name, retry_unparsed, bool(streamed_thought[0])))
+                        except rpc.RpcError as failure:
+                            self._remove_session_entry(env, skey, cached)
+                            cached['in_use'] = False
+                            if failure.code != 'session-miss' or shown[0]:
                                 raise
-                            else:
-                                cached['in_use'] = False
-                                if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
-                                    if env.sessions.get(skey) is cached:
-                                        env.sessions.pop(skey, None)
-                                else:
-                                    sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
-                                    self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
-                                                       request, reply, settings)
-                                return reply, None, None
+                            close_sids.append(cached['session_id'])
+                        except BaseException:
+                            self._remove_session_entry(env, skey, cached)
+                            cached['in_use'] = False
+                            raise
                         else:
-                            # Single delta exceeds session/prompt cap: close warm session and cold-start via systemPrompt.append.
-                            close_sid = cached['session_id']
-                            env.sessions.pop(skey, None)
-                    elif not cached['in_use']:
-                        close_sid = cached['session_id']
-                        env.sessions.pop(skey, None)
+                            cached['in_use'] = False
+                            if had_unparsed or reply.stop not in ('end_turn', 'tool_use', 'max_tokens'):
+                                self._remove_session_entry(env, skey, cached)
+                            else:
+                                sid = (outcome or {}).get('session_id') if isinstance(outcome, dict) else None
+                                self._save_session(env, skey, sid or cached['session_id'], cfg_hash, msg_hashes,
+                                                   request, reply, settings)
+                            return reply, None, None
+                    else:
+                        # Single delta exceeds session/prompt cap: close warm session and cold-start via systemPrompt.append.
+                        log('gateway', '%s: session reuse miss skey=%s: delta_exceeds_prompt_limit(%d>%d) -> closing %s' % (
+                            env.name, skey[:11], delta_bytes, settings['prompt_limit'], cached['session_id'][:8]))
+                        close_sids.append(cached['session_id'])
+                        self._remove_session_entry(env, skey, cached)
 
                 # 2) Cold start (first turn, prefix diverged, giant delta, session-miss, retry, or non-appendix agent).
                 use_appendix = bool(knowledge['appendix'])
@@ -1082,9 +1259,12 @@ class Gateway:
                         cold_params['disable_built_in_tools'] = True
                     if keep:
                         cold_params['keep_session'] = True
-                    if close_sid:
-                        cold_params['close_session_id'] = close_sid
-                        close_sid = None
+                        if had_existing or retry_tool or retry_unparsed:
+                            # Reuse existing idle workers for sibling branches / retries instead of
+                            # spawning a new CLI process per burst wave (e.g. parallel guardian checks).
+                            cold_params['prefer_dedicated'] = False
+                    self._attach_closes(env, cold_params, close_sids)
+                    close_sids = []
                     if model:
                         cold_params['model'] = model
                     if thought:
@@ -1102,7 +1282,7 @@ class Gateway:
                     except UnparsedToolRetry as retry:
                         retry_unparsed = retry.reason
                         if retry.session_id:
-                            close_sid = retry.session_id
+                            close_sids.append(retry.session_id)
                         log('gateway', '%s: retrying turn on fresh session after unparsed <tool_calls> block (%s, thought_streamed=%s)' % (
                             env.name, retry_unparsed, bool(streamed_thought[0])))
                         continue

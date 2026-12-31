@@ -1224,6 +1224,16 @@ def test_native_call():
           and agw_vmcheck._is_nodeless_container_error('vm2api: 这个镜像不含 Node.js，不支持这个 node 调用。')
           and not agw_vmcheck._is_nodeless_container_error('SyntaxError: unexpected token'))
 
+    base_entry = {'session_id': 's1', 'config_hash': 'cfgA', 'msg_hashes': ['h0', 'h1', 'h2'],
+                  'last_used': 100.0, 'in_use': False}
+    msgs_sample = [{'role': 'user'}, {'role': 'assistant'}, {'role': 'user'}]
+    check('Gateway._describe_session_miss: diagnoses expired, in_use, config_hash, mismatch@idx and len',
+          gateway.Gateway._describe_session_miss(base_entry, 'cfgA', ['h0', 'h1', 'h2', 'h3'], msgs_sample, 200.0, 50.0) == 'expired(age=100s)'
+          and gateway.Gateway._describe_session_miss(dict(base_entry, in_use=True), 'cfgA', ['h0', 'h1', 'h2', 'h3'], msgs_sample, 110.0, 50.0) == 'in_use'
+          and gateway.Gateway._describe_session_miss(base_entry, 'cfgB', ['h0', 'h1', 'h2', 'h3'], msgs_sample, 110.0, 50.0) == 'config_hash_changed'
+          and gateway.Gateway._describe_session_miss(base_entry, 'cfgA', ['h0', 'h1', 'hX'], msgs_sample, 110.0, 50.0) == 'mismatch@2(role=user,got=3,saved=3)'
+          and gateway.Gateway._describe_session_miss(base_entry, 'cfgA', ['h0', 'h1'], msgs_sample[:2], 110.0, 50.0) == 'len(got=2<=saved=3)')
+
 
 async def main():
     await test_plain()
