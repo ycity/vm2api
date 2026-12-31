@@ -35,11 +35,16 @@ CONTEXT_LIMIT = 4 * 1024 * 1024
 SESSION_TTL = 24 * 3600
 MAX_GW_SESSIONS = 128
 MAX_SKEY_BRANCHES = 8
+DEFAULT_OPUS_REASONING_RULE = (
+    "Think in English. Reply in the same language as the user's latest message "
+    "unless a specific language or output format is explicitly requested."
+)
 DEFAULTS = {'listen': '127.0.0.1:%d' % GATEWAY_PORT, 'strategy': 'sticky', 'queue_seconds': 300, 'request_seconds': 900,
             'cooldown_seconds': 300, 'offline_seconds': 120, 'failure_limit': 3, 'sticky_wait': 60, 'busy_seconds': 20,
             'probe_seconds': 0, 'max_body': 64 * 1024 * 1024, 'prompt_limit': PROMPT_LIMIT,
             'context_limit': CONTEXT_LIMIT, 'session_reuse': True, 'session_ttl': SESSION_TTL,
-            'max_skey_branches': MAX_SKEY_BRANCHES, 'disable_built_in_tools': True, 'mcp_tool_bridge': True}
+            'max_skey_branches': MAX_SKEY_BRANCHES, 'disable_built_in_tools': True, 'mcp_tool_bridge': True,
+            'opus_append_instruction': DEFAULT_OPUS_REASONING_RULE}
 EFFORTS = {
     'minimal': 'minimal', 'min': 'minimal', 'none': 'minimal', 'off': 'minimal',
     'low': 'low',
@@ -1202,6 +1207,12 @@ class Gateway:
         try:
             knowledge = await self.knowledge(env)
             model, thought = self.resolve(request, knowledge)
+            rule = str(settings.get('opus_append_instruction') or '').strip()
+            if (rule and 'opus' in str(model or request.get('model') or '').lower()
+                    and not request.get('ephemeral') and not request.get('output_schema')):
+                cur_sys = str(request.get('system') or '')
+                if rule not in cur_sys:
+                    request = dict(request, system=(cur_sys + '\n\n' + rule) if cur_sys.strip() else rule)
             cfg_hash = config_fingerprint(request, model)
             msg_hashes = [message_fingerprint(message) for message in request['messages']]
             skey = conversation_session_key(request, cfg_hash, msg_hashes)

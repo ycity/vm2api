@@ -22,6 +22,10 @@ from .api import ApiError, new_id
 from .common import ADMIN_SOCK, ETC, GATEWAY_PORT, check_name, env_sock, load_registry, log
 
 CONFIG = os.environ.get('CLGW_GATEWAY_CONFIG') or str(ETC / 'gateway.json')
+DEFAULT_OPUS_REASONING_RULE = (
+    "Think in English. Reply in the same language as the user's latest message "
+    "unless a specific language or output format is explicitly requested."
+)
 DEFAULTS = {
     'listen': '127.0.0.1:%d' % GATEWAY_PORT,
     'strategy': 'sticky',
@@ -31,6 +35,7 @@ DEFAULTS = {
     'offline_seconds': 120,
     'failure_limit': 3,
     'max_body': 64 * 1024 * 1024,
+    'opus_append_instruction': DEFAULT_OPUS_REASONING_RULE,
 }
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
 
@@ -230,6 +235,13 @@ class Gateway:
     async def run_pooled(self, parsed_req, on_event=None, only=None):
         self.sync_pool()
         env = await self.pool.acquire(parsed_req.get('session_key'), self.config, only=only)
+        append_sp = parsed_req.get('append_system_prompt')
+        rule = str(self.config.get('opus_append_instruction') or '').strip()
+        if rule and 'opus' in str(parsed_req.get('model') or '').lower():
+            sys_text = str(parsed_req.get('system_prompt') or '')
+            app_text = str(append_sp or '')
+            if rule not in sys_text and rule not in app_text:
+                append_sp = (app_text + '\n\n' + rule) if app_text.strip() else rule
         run_params = {
             'run_id': new_id('run'),
             'session_key': parsed_req['session_key'],
@@ -237,7 +249,7 @@ class Gateway:
             'effort': parsed_req['effort'],
             'thinking': parsed_req['thinking'],
             'system_prompt': parsed_req['system_prompt'],
-            'append_system_prompt': parsed_req['append_system_prompt'],
+            'append_system_prompt': append_sp,
             'tools': parsed_req['tools'],
             'tool_aliases': parsed_req['tool_aliases'],
             'messages': parsed_req['messages'],
