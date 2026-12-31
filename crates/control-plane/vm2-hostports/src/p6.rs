@@ -31,6 +31,8 @@ pub struct P6Host {
     pub kvm: Option<Arc<crate::create_env::LocalKvmProbe>>,
     /// `process.platform === 'linux' && cragTargetArch(project) === 'amd64'`.
     pub crag_supported: bool,
+    /// External host Claude gateway (`claude-gateway`, `KIN_CLAUDE_HOST_TOKEN`) is configured.
+    pub claude_host_supported: bool,
     /// `hasCragDebian13ErofsAssets(projectRoot)` (share/os/crag-debian13: erofs + kernel + initrd).
     pub crag_debian13_assets: Arc<dyn Fn() -> bool + Send + Sync>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
@@ -144,7 +146,12 @@ impl P6Host {
             None => json!({ "ok": false, "accel": null, "error": "kvm probe unavailable" }),
         };
         let ready = kvm["ok"] == json!(true) && (self.crag_debian13_assets)();
-        json!({ "kvm": kvm, "crag_supported": self.crag_supported, "crag_debian13_kvm_ready": ready })
+        json!({
+            "kvm": kvm,
+            "crag_supported": self.crag_supported,
+            "crag_debian13_kvm_ready": ready,
+            "claude_host_supported": self.claude_host_supported,
+        })
     }
 
     /// `slotDesktopStatus(vm)` (ops `desktop_status`).

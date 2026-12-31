@@ -42,9 +42,9 @@ pub async fn revive_down_slots(d: &ReviveDeps, vms: &[Arc<JsObject>]) -> Vec<Rev
         if status_of(vm) != "running" {
             continue;
         }
-        // Align with slot-recovery.mjs:823: only host-runtime Codex slots have no container
-        // to revive; Docker/KVM Codex slots (when KIN_CODEX_REQUIRE_VM=1) must be revived.
-        if uses_host_codex_runtime(&JsValue::Object((**vm).clone()), &d.env) {
+        // Host-runtime slots (Codex or Claude via claude-gateway) have no vm2api Docker container to revive.
+        let jv = JsValue::Object((**vm).clone());
+        if uses_host_codex_runtime(&jv, &d.env) || vm2_slot::kind::is_host_runtime(&jv) {
             continue;
         }
         if auto_skip_reason(vm, &d.holds, &pending).is_some() {

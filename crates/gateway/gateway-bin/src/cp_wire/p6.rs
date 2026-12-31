@@ -426,6 +426,8 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             return Err("remote_egress_unsupported".to_owned());
         }
         let uses_host_codex = vm2_slot::kind::uses_host_codex_runtime(&vm_val, &self.host.env);
+        let uses_host_claude = vm2_slot::kind::is_host_claude_slot(&vm_val);
+        let uses_host_any = uses_host_codex || uses_host_claude;
         let is_codex = vm2_slot::kind::is_codex_vm(&vm_val);
         let was_running = vm.get("status").and_then(JsValue::as_str) == Some("running");
         let prev_proxy_id = vm2_slot::exit::bound_proxy_id(&vm_val);
@@ -458,7 +460,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     (id, row, cfg)
                 };
 
-                if !uses_host_codex {
+                if !uses_host_any {
                     let proxy_js = bound_row.clone().map(JsValue::Object).unwrap_or_else(|| {
                         JsValue::Object(JsObject::new().with("id", bound_id.as_str()))
                     });
@@ -540,7 +542,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                         .run(vm_id, vm2_slot::lifecycle::SlotCmd::Reload)
                         .await
                         .is_ok();
-                    if uses_host_codex {
+                    if uses_host_any {
                         if reload_ok {
                             self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
                                 .await;

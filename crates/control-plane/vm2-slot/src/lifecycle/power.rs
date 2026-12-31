@@ -450,7 +450,7 @@ impl SlotLifecycle {
             self.deps.runtime.validate_machine(vm)?;
         }
         // Runtime admission can bind a missing CRAG license during an authorized restart.
-        if !bind_subscription && !is_codex_vm(&value) {
+        if !bind_subscription && !is_codex_vm(&value) && !is_host_runtime(&value) {
             self.deps.runtime.check_crag_license(vm)?;
         }
         self.check_boot_exit(id, vm)

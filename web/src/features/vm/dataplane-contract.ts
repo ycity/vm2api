@@ -1,5 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
 import {
   DEFAULT_RESOLVED_ENGINE,
   inferenceEngineLabel,
@@ -52,6 +52,12 @@ export function slotKernel(vm: Vm): { label: string; title: string } {
   )
   if (isCodexVm(vm)) {
     return { label: `Codex ${engine}`, title: `内核：Codex · 引擎 ${engine}` }
+  }
+  if (isHostRuntimeVm(vm)) {
+    return {
+      label: 'Claude Host',
+      title: '内核：宿主机 claude-gateway（官方原版 Claude Code CLI）',
+    }
   }
   const dataplane = vm.resolved_dataplane ?? vm.dataplane
   const version = vm.resolved_crag_kernel_version ?? vm.crag_kernel_version

@@ -46,6 +46,8 @@ pub struct Facts {
     pub internal: bool,
     /// Host-first Codex slot (`usesHostCodexRuntime`): no Docker/KVM container required.
     pub host_codex: bool,
+    /// External host Claude slot (`is_host_claude_slot`): managed by `claude-gateway`.
+    pub host_claude: bool,
 }
 
 /// The cluster half of a node slot's diagnosis.
@@ -364,6 +366,14 @@ pub fn egress_check(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
             "宿主机 Codex 内核走本机直连出口".into()
         } else {
             format!("宿主机 Codex 内核直接走代理（{pid}）")
+        };
+        return check("egress", LABEL, "ok", None, msg, None);
+    }
+    if f.host_claude {
+        let msg = if local {
+            "宿主机 claude-gateway 走本机出口".into()
+        } else {
+            format!("宿主机 claude-gateway 隔离容器走代理（{pid}）")
         };
         return check("egress", LABEL, "ok", None, msg, None);
     }
@@ -954,6 +964,15 @@ pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
                 None,
             )
         });
+    } else if f.host_claude {
+        checks.push(check(
+            "container",
+            "槽位运行环境",
+            "ok",
+            None,
+            "宿主机 claude-gateway 独立容器托管".into(),
+            None,
+        ));
     } else {
         checks.push(match &f.node {
             Some(n) if n.ssh_unavailable => check(
@@ -1122,6 +1141,7 @@ pub async fn diagnose_slot(
         .unwrap_or("")
         .to_owned();
     let host_codex = vm2_slot::kind::uses_host_codex_runtime(&js_vm, &host.env);
+    let host_claude = vm2_slot::kind::is_host_claude_slot(&js_vm);
     let mut f = Facts {
         engine: engine.to_owned(),
         egress_bin: host
@@ -1134,6 +1154,7 @@ pub async fn diagnose_slot(
         refresh_failed: vm_credential_refresh_failed(vm, now),
         internal,
         host_codex,
+        host_claude,
         ..Default::default()
     };
     if let Some(w) = slots.kernel_watch.get() {
@@ -1145,6 +1166,8 @@ pub async fn diagnose_slot(
     }
     if host_codex {
         f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
+    } else if host_claude {
+        f.kernel_health = host.claude_host.account_health(&id, 3000).await;
     } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),

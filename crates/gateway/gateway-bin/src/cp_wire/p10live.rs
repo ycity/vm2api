@@ -1162,6 +1162,8 @@ pub async fn live_credentials(
                 .is_some_and(|s| s.eq_ignore_ascii_case("stopped"));
             let health = if stopped {
                 json!({ "ok": false, "code": "worker_unavailable", "error": "slot stopped" })
+            } else if vm2_slot::kind::is_host_claude_slot(&vm2_slot::json_bridge::from_serde(&vm)) {
+                host.claude_host.account_health(&id, 1200).await
             } else {
                 host.supervisor.health(&vm, 1200).await
             };

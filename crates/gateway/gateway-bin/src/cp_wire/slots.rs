@@ -645,7 +645,10 @@ impl EgressRunner for HostEgress {
         }
         if let Some(lc) = self.lifecycle.get().and_then(std::sync::Weak::upgrade) {
             if let Ok(Some(vm)) = lc.deps.store.read(vm_id) {
-                if vm2_slot::kind::uses_host_codex_runtime(&JsValue::Object(vm), &lc.deps.env) {
+                let jv = JsValue::Object(vm);
+                if vm2_slot::kind::uses_host_codex_runtime(&jv, &lc.deps.env)
+                    || vm2_slot::kind::is_host_claude_slot(&jv)
+                {
                     return json!({ "ok": true, "checked": false });
                 }
             }

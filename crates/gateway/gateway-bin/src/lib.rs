@@ -1,3 +1,4 @@
+pub mod claude_host;
 pub mod cli_ops;
 pub mod cluster_ready;
 pub mod codex_cooldown_revalidation;

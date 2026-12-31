@@ -16,6 +16,7 @@ import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import {
   isCodexVm,
+  isHostRuntimeVm,
   isRemoteVm,
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
@@ -397,7 +398,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         compact
       />
 
-      {gpt || !perms.admin ? null : officialCc ? (
+      {gpt || isHostRuntimeVm(vm) || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
           enabled={active}

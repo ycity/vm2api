@@ -435,7 +435,7 @@ impl CapacityReconciler {
         let pending = self.d.records.pending_deletes();
         for vm in &all {
             let jv = JsValue::Object((**vm).clone());
-            if is_codex_vm(&jv) {
+            if is_codex_vm(&jv) || vm2_slot::kind::is_host_runtime(&jv) {
                 continue;
             }
             let st = vm.get("status");

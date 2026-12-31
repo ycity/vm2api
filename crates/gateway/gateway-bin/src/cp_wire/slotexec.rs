@@ -609,6 +609,39 @@ impl EngineSlotRuntime {
                     "kernel": kernel,
                 });
             }
+            if vm2_slot::kind::is_host_claude_slot(&js_desired) {
+                match host
+                    .claude_host
+                    .ensure_account(&v, &host.project_root, false)
+                    .await
+                {
+                    Ok(res) => {
+                        let mut rt = v
+                            .get("runtime")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        rt.insert("type".into(), json!("host"));
+                        rt.insert("stopped".into(), json!(false));
+                        rt.insert("engine".into(), json!("claude-host"));
+                        return json!({
+                            "ok": true,
+                            "engine": "claude-host",
+                            "host": true,
+                            "action": "started",
+                            "runtime": Value::Object(rt),
+                            "kernel": res,
+                        });
+                    }
+                    Err(err) => {
+                        return json!({
+                            "ok": false,
+                            "code": "claude_host_start_failed",
+                            "error": err,
+                        });
+                    }
+                }
+            }
             let boot = local
                 .start_with(&mut v, opts.recreate, opts.use_installed_crag)
                 .await;
@@ -685,6 +718,28 @@ impl SlotRuntime for EngineSlotRuntime {
                         public_view: None,
                     };
                 }
+            }
+            if vm2_slot::kind::is_host_claude_slot(&js) {
+                let id = s(&v, "id");
+                if let Some(host) = self.host.get() {
+                    if let Err(e) = host.claude_host.stop_account(&id).await {
+                        return Halt {
+                            ok: false,
+                            error: Some(e),
+                            action: String::new(),
+                            runtime: None,
+                            public_view: None,
+                        };
+                    }
+                }
+                let rt = obj(&json!({ "type": "host", "pid": Value::Null, "stopped": true }));
+                return Halt {
+                    ok: true,
+                    error: None,
+                    action: "stopped".into(),
+                    runtime: Some(rt),
+                    public_view: None,
+                };
             }
             if let Some(host) = self.host.get() {
                 if v.pointer("/desktop/enabled") == Some(&Value::Bool(true)) {
@@ -819,6 +874,42 @@ impl SlotRuntime for EngineSlotRuntime {
                         "kernel": kernel,
                     });
                 }
+                if vm2_slot::kind::is_host_claude_slot(&js_desired) {
+                    let mut rt = v
+                        .get("runtime")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    rt.insert("type".into(), json!("host"));
+                    rt.insert("stopped".into(), json!(false));
+                    rt.insert("engine".into(), json!("claude-host"));
+                    match host
+                        .claude_host
+                        .ensure_account(&v, &host.project_root, true)
+                        .await
+                    {
+                        Ok(res) => {
+                            return json!({
+                                "ok": true,
+                                "host": true,
+                                "engine": "claude-host",
+                                "action": "reloaded",
+                                "runtime": Value::Object(rt),
+                                "kernel": res,
+                            });
+                        }
+                        Err(err) => {
+                            return json!({
+                                "ok": false,
+                                "host": true,
+                                "action": "reloaded",
+                                "runtime": Value::Object(rt),
+                                "code": "claude_host_reload_failed",
+                                "error": err,
+                            });
+                        }
+                    }
+                }
                 if vm2_slot::kind::is_codex_vm(&js_desired) {
                     let id = s(&desired, "id");
                     if let Err(e) = host.codex_supervisor.stop_codex_kernel_and_wait(&id).await {
@@ -890,6 +981,29 @@ impl SlotRuntime for EngineSlotRuntime {
                         reclaim_pending: false,
                     };
                 }
+            }
+            if vm2_slot::kind::is_host_claude_slot(&js) {
+                let id = s(&v, "id");
+                if let Some(host) = self.host.get() {
+                    if let Err(e) = host.claude_host.delete_account(&id).await {
+                        return Destroy {
+                            ok: false,
+                            http_status: Some(500),
+                            code: Some("claude_host_delete_failed".into()),
+                            error: Some(e),
+                            action: String::new(),
+                            reclaim_pending: false,
+                        };
+                    }
+                }
+                return Destroy {
+                    ok: true,
+                    http_status: None,
+                    code: None,
+                    error: None,
+                    action: "absent".into(),
+                    reclaim_pending: false,
+                };
             }
             if let Some(host) = self.host.get() {
                 if v.get("desktop").is_some() {
@@ -1011,6 +1125,24 @@ impl SlotRuntime for EngineSlotRuntime {
                     ok,
                     checks,
                     raw: from_serde(&json!({ "ok": ok })),
+                };
+            }
+            if vm2_slot::kind::is_host_claude_slot(&js) {
+                let id = s(&v, "id");
+                let mut kernel_ok = false;
+                if let Some(host) = self.host.get() {
+                    let h = host.claude_host.account_health(&id, 3000).await;
+                    kernel_ok = vm2_kernelops::health::reachable(&h);
+                }
+                let checks = vec![(
+                    "kernel".to_owned(),
+                    if kernel_ok { "ok" } else { "error" }.to_owned(),
+                    (!kernel_ok).then(|| "claude_host_unhealthy".to_owned()),
+                )];
+                return Diagnosis {
+                    ok: kernel_ok,
+                    checks,
+                    raw: from_serde(&json!({ "ok": kernel_ok, "engine": "claude-host" })),
                 };
             }
             if Self::is_node(&v) {

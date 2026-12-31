@@ -106,7 +106,11 @@ fn is_crag_v2_slot(vm: &JsObject, routing: &JsValue) -> bool {
 
 /// `isCliNodeGuardTarget(vm, routing)`.
 pub fn is_cli_node_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
-    if vm.get("id").is_none_or(|v| !v.truthy()) || is_codex_vm(&JsValue::Object(vm.clone())) {
+    let jv = JsValue::Object(vm.clone());
+    if vm.get("id").is_none_or(|v| !v.truthy())
+        || is_codex_vm(&jv)
+        || vm2_slot::kind::is_host_runtime(&jv)
+    {
         return false;
     }
     if is_crag_v2_slot(vm, routing) {
@@ -341,7 +345,10 @@ pub fn native_kernel_busy(report: Option<&Value>) -> Option<bool> {
 /// `isCragZombieGuardTarget(vm, routing)`.
 pub fn is_zombie_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
     let jv = JsValue::Object(vm.clone());
-    if vm.get("id").is_none_or(|v| !v.truthy()) || is_codex_vm(&jv) {
+    if vm.get("id").is_none_or(|v| !v.truthy())
+        || is_codex_vm(&jv)
+        || vm2_slot::kind::is_host_runtime(&jv)
+    {
         return false;
     }
     if status_of(vm) != "running" {

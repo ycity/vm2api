@@ -55,7 +55,7 @@ pub fn normalize_kernel_dataplane(value: Option<&JsValue>, inherit: bool) -> &'s
 
 /// `resolveKernelDataplane(vm, routing)`; `None` for a Codex record.
 pub fn resolve_kernel_dataplane(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
-    if is_codex_vm(vm) {
+    if is_codex_vm(vm) || crate::slot::kind::is_host_runtime(vm) {
         return None;
     }
     let from_vm = normalize_kernel_dataplane(vm.get("dataplane"), true);
@@ -88,7 +88,7 @@ pub fn normalize_crag_kernel_version(
 
 /// `resolveCragKernelVersion(vm, routing)`.
 pub fn resolve_crag_kernel_version(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
-    if is_codex_vm(vm) {
+    if is_codex_vm(vm) || crate::slot::kind::is_host_runtime(vm) {
         return None;
     }
     // `fromVm` / `fromRouting` are used only when truthy (an invalid value is `null`).

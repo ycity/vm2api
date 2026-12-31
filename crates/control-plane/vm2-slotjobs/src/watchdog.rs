@@ -172,7 +172,8 @@ pub fn is_target(vm: &JsObject, routing: &JsValue) -> bool {
     }
     // resolveInferenceEngine: every value maps to 'rust'; only Codex slots have no engine.
     let _ = routing;
-    !is_codex_vm(&JsValue::Object(vm.clone()))
+    let jv = JsValue::Object(vm.clone());
+    !is_codex_vm(&jv) && !vm2_slot::kind::is_host_runtime(&jv)
 }
 
 #[derive(Default)]

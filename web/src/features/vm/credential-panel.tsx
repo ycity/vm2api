@@ -22,6 +22,7 @@ import {
 } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
 import type { LoginCommit } from '@/lib/login-terminal'
+import { isHostRuntimeVm } from '@/lib/vm-kind'
 import { proxyNamedLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -154,10 +155,13 @@ function ClaudeCredentialPanel({
 }) {
   const qc = useQueryClient()
   const vmId = vm.id
+  const hostRuntime = isHostRuntimeVm(vm)
+  const defaultMethodFor = (k: ImportKind): ImportMethod =>
+    hostRuntime && k === 'oauth' ? 'link' : defaultImportMethod(k)
 
   const [kind, setKind] = useState<ImportKind>(defaultImportKind)
   const [method, setMethod] = useState<ImportMethod>(() =>
-    defaultImportMethod(defaultImportKind())
+    defaultMethodFor(defaultImportKind())
   )
   // 跟随**面板选中的凭证类型**，不是槽位当前的类型。
   const [authScheme, setAuthScheme] = useState<AuthScheme>(() =>
@@ -167,16 +171,20 @@ function ClaudeCredentialPanel({
   const [code, setCode] = useState('')
   const [sessionKey, setSessionKey] = useState('')
   const [apiKey, setApiKey] = useState('')
-  const activeMethod = resolveImportMethod(kind, method)
+  const rawActiveMethod = resolveImportMethod(kind, method)
+  const activeMethod: ImportMethod =
+    hostRuntime && rawActiveMethod === 'cc' ? 'link' : rawActiveMethod
   const sig = `${kind}:${activeMethod}`
   const linkReady = !!(link.sessionId && link.authUrl && link.sig === sig)
   const remaining = useCountdown(linkReady ? link.expiresAt : 0)
-  const methods = importMethodsFor(kind)
+  const methods = importMethodsFor(kind).filter(
+    (item) => !hostRuntime || item.id !== 'cc'
+  )
 
   function switchKind(next: ImportKind) {
     if (next === kind) return
     setKind(next)
-    setMethod(defaultImportMethod(next))
+    setMethod(defaultMethodFor(next))
     setLink(EMPTY_LINK)
     setCode('')
     setAuthScheme(defaultAuthScheme(next))

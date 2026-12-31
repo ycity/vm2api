@@ -806,6 +806,10 @@ pub struct VmRuntimeRecord {
     /// in `kvm | qemu | libvirt`), matching `isKvmRuntime` in `src/lib/vm/runtime-kind.mjs`.
     #[serde(default)]
     pub is_kvm: bool,
+    /// Whether this slot runs via an external host gateway (`runtime.type` / `runtime_type`
+    /// in `native | host | host-kernel`, e.g. `claude-gateway` or `codex-gateway`).
+    #[serde(default)]
+    pub is_host: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
     /// Effective slot OS family (`"linux" | "darwin" | "win32"`) derived from

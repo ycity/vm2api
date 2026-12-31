@@ -280,7 +280,7 @@ export function resolveCreateVmDefaults(input: {
   }
 }
 
-/** 推导有效运行形态：GPT 默认宿主机服务（可选切回容器/KVM），Claude 仅容器/KVM。 */
+/** 推导有效运行形态：GPT 默认宿主机服务，Claude 支持宿主机服务（claude-gateway）/ 容器 / KVM。 */
 export function resolveCreateVmRuntime(input: {
   platform: Platform
   defaultRuntime: RuntimeType
@@ -294,11 +294,7 @@ export function resolveCreateVmRuntime(input: {
         ? 'docker'
         : input.defaultRuntime
   const candidate: RuntimeType =
-    input.runtimeOverride == null
-      ? fallback
-      : input.platform !== 'openai' && input.runtimeOverride === 'host'
-        ? fallback
-        : input.runtimeOverride
+    input.runtimeOverride == null ? fallback : input.runtimeOverride
   if (candidate === 'kvm' && input.kvmBlocked) {
     return input.platform === 'openai' ? 'host' : 'docker'
   }
@@ -430,19 +426,21 @@ export function useCreateVmDraft({
     runtimeOverride,
     kvmBlocked,
   })
-  const isHostCodex = platform === 'openai' && runtimeType === 'host'
+  const isHostRuntime = runtimeType === 'host'
   const kvmPending =
-    !isHostCodex &&
+    !isHostRuntime &&
     runtimeType === 'kvm' &&
     !placement.nodeId &&
     kvmAvail.status === 'loading'
-  const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
+  const exit = useCreateExit(
+    platform === 'openai' || isHostRuntime ? '' : placement.nodeId
+  )
   const customSpecs = (createOptions.data?.custom_specs ?? []).filter(
     (s) => s.os === 'linux'
   )
   const computerDatabase = createOptions.data?.computer_database ?? null
   const computerSourceBlocked =
-    platform !== 'anthropic' || computerSource === 'builtin'
+    platform !== 'anthropic' || isHostRuntime || computerSource === 'builtin'
       ? null
       : placement.nodeId
         ? '自定义规格 / 共享真机数据库只能在本机建槽'
@@ -459,15 +457,15 @@ export function useCreateVmDraft({
   const desktopAllowed =
     me.data?.role === 'admin' &&
     platform === 'anthropic' &&
-    runtimeType !== 'kvm'
+    runtimeType === 'docker'
 
   const create = useMutation({
     meta: { vmWrite: true },
     mutationFn: async () => {
       // 纯非 ASCII 名称（如「测试槽」）清洗后为空：不发 id，让后端自动编号。
       const id = typedName ? vmIdOf(typedName) || undefined : undefined
-      const nodeId = platform === 'openai' ? '' : placement.nodeId
-      const payload = isHostCodex
+      const nodeId = platform === 'openai' || isHostRuntime ? '' : placement.nodeId
+      const payload = isHostRuntime
         ? {
             id,
             ...(typedName ? { name: typedName } : {}),
@@ -476,7 +474,7 @@ export function useCreateVmDraft({
             region: region === VM_REGION_AUTO ? undefined : region,
             ...deriveAfter(after),
             platform,
-            family: 'codex',
+            family: platform === 'openai' ? 'codex' : 'claude',
             runtime_type: 'host' as const,
             ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
           }
@@ -574,7 +572,7 @@ export function useCreateVmDraft({
       setPlatformOverride(next)
       setRuntimeOverride((prev) => {
         if (next === 'openai') return null
-        return prev === 'host' ? null : prev
+        return prev
       })
     },
     dataplane,
@@ -623,7 +621,7 @@ export function useCreateVmDraft({
     setDesktop,
     desktopAllowed,
     create,
-    blocked: isHostCodex
+    blocked: isHostRuntime
       ? false
       : (platform !== 'openai' && placement.blocked) ||
         kvmPending ||
@@ -677,20 +675,25 @@ export function SpecSheet({
 }
 
 export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
-  const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
+  const isHostRuntime = d.runtimeType === 'host'
   const node =
     d.platform !== 'openai' && d.placement.nodeId
       ? d.placement.nodes.find((n) => n.id === d.placement.nodeId)
       : null
-  if (isHostCodex) {
+  if (isHostRuntime) {
     return [
       {
         label: '平台',
-        value: <PlatformChip kind='codex' />,
+        value: (
+          <PlatformChip kind={d.platform === 'openai' ? 'codex' : 'claude'} />
+        ),
       },
       {
         label: '形态',
-        value: '宿主机服务（无容器 / KVM）',
+        value:
+          d.platform === 'openai'
+            ? '宿主机服务（无容器 / KVM）'
+            : '宿主机服务（claude-gateway 隔离容器）',
       },
       {
         label: '放置',
@@ -860,9 +863,9 @@ export function CreateVmForm({
   variant: 'flow' | 'dialog'
   onCancel?: () => void
 }) {
-  const isHostCodex = d.platform === 'openai' && d.runtimeType === 'host'
-  const remote = d.platform !== 'openai' && !!d.placement.nodeId
-  const kvm = !isHostCodex && d.runtimeType === 'kvm'
+  const isHostRuntime = d.runtimeType === 'host'
+  const remote = d.platform !== 'openai' && !isHostRuntime && !!d.placement.nodeId
+  const kvm = !isHostRuntime && d.runtimeType === 'kvm'
   const cragOs = d.cragOsSelected ?? isCragDebian13Kernel(d.kernel)
   const cragOsDisabled =
     d.cragOsDisabledReason ??
@@ -937,7 +940,7 @@ export function CreateVmForm({
               },
             ]}
           />
-          {isHostCodex ? (
+          {isHostRuntime ? (
             <div className='rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-foreground'>
               宿主机服务模式 · 无需配置容器 / KVM、系统镜像或 CPU / 内存 / 磁盘
             </div>
@@ -945,7 +948,7 @@ export function CreateVmForm({
         </Section>
       ) : null}
 
-      {d.platform === 'anthropic' ? (
+      {d.platform === 'anthropic' && !isHostRuntime ? (
         <Section
           title='推理内核'
           hint={
@@ -1005,6 +1008,12 @@ export function CreateVmForm({
             onChange={d.setRuntime}
             choices={[
               {
+                value: 'host',
+                title: '宿主机服务 (claude-gateway)',
+                detail:
+                  '由宿主机 claude-gateway 托管独立 Ubuntu 容器与官方原版 Claude Code CLI，免 CRAG 许可。',
+              },
+              {
                 value: 'docker',
                 title: '容器 (Docker)',
                 detail: '共享宿主内核，秒级开机。规格只读内存。',
@@ -1017,10 +1026,15 @@ export function CreateVmForm({
               },
             ]}
           />
+          {isHostRuntime ? (
+            <div className='rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-foreground'>
+              宿主机服务模式 · 由本机 claude-gateway 自动创建独立隔离环境并驱动官方原版 Claude Code CLI
+            </div>
+          ) : null}
         </Section>
       ) : null}
 
-      {!isHostCodex ? (
+      {!isHostRuntime ? (
         <>
           <Section
             id='jump-slot-os'
@@ -1182,7 +1196,7 @@ export function CreateVmForm({
         </div>
       </Section>
 
-      {d.platform !== 'openai' && d.placement.visible ? (
+      {d.platform !== 'openai' && !isHostRuntime && d.placement.visible ? (
         <Section title='放置' hint='放到集群节点前会先预检。'>
           <PlacementField
             placement={d.placement}

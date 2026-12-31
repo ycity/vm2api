@@ -4837,6 +4837,18 @@ impl SlotCredRuntime for P6Runtime {
             }
             return;
         }
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            let id = s(vm, "id");
+            if !id.is_empty() {
+                if let Err(e) = self.host.claude_host.wipe_credentials(&id).await {
+                    tracing::warn!(
+                        vm = %id,
+                        error = %e,
+                        "[p6r] claude_host.wipe_credentials failed during credential wipe"
+                    );
+                }
+            }
+        }
         if let Err(e) = self.credentials.wipe_credentials(vm).await {
             tracing::warn!(
                 vm = %s(vm, "id"),
@@ -4870,6 +4882,9 @@ impl SlotCredRuntime for P6Runtime {
             return Err("invalid vm id".into());
         }
         let slot_dir = self.slot_dir(&id);
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            return self.host.claude_host.sync_credentials(&id, &slot_dir).await;
+        }
         self.credentials.sync_slot_credentials(&id, &slot_dir).await
     }
 
@@ -4911,6 +4926,15 @@ impl SlotCredRuntime for P6Runtime {
     }
 
     async fn kernel_health(&self, vm: &Value, timeout_ms: Option<u64>) -> Option<Value> {
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            let id = s(vm, "id");
+            let h = self
+                .host
+                .claude_host
+                .account_health(&id, timeout_ms.unwrap_or(3000))
+                .await;
+            return (!h.is_null()).then_some(h);
+        }
         let h = self
             .host
             .supervisor
@@ -5008,6 +5032,9 @@ impl SlotCredRuntime for P6Runtime {
     }
 
     fn write_kernel_config(&self, vm: &Value, _publish: bool, _capabilities: Option<&Value>) {
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            return;
+        }
         let ops = vm2_hostports::execution::HostInstallOps {
             deps: self.host.exec_deps.clone(),
             bind: false,
@@ -5021,6 +5048,17 @@ impl SlotCredRuntime for P6Runtime {
     fn trigger_kernel_slot_reset(&self, _vm: &Value) {}
 
     async fn restart_kernel(&self, vm: &Value) -> Value {
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            return match self
+                .host
+                .claude_host
+                .ensure_account(vm, &self.host.project_root, true)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+        }
         self.host.supervisor.restart(vm, 15_000, false).await
     }
 
@@ -5029,6 +5067,21 @@ impl SlotCredRuntime for P6Runtime {
     }
 
     fn reload_kernel_when_idle(&self, vm: &Value) {
+        if vm2_slot::kind::is_host_claude_slot(&from_serde(vm)) {
+            let ch = self.host.claude_host.clone();
+            let root = self.host.project_root.clone();
+            let vm_owned = vm.clone();
+            tokio::spawn(async move {
+                if let Err(e) = ch.ensure_account(&vm_owned, &root, true).await {
+                    tracing::warn!(
+                        vm = %s(&vm_owned, "id"),
+                        error = %e,
+                        "[p6r] claude-host reload_kernel_when_idle failed"
+                    );
+                }
+            });
+            return;
+        }
         let sup = self.host.supervisor.clone();
         let vm_owned = vm.clone();
         tokio::spawn(async move {

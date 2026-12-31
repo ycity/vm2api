@@ -1204,25 +1204,29 @@ impl SlotLifecycle {
         if host_runtime {
             let run_dir = slot_dir.join("run");
             let _ = fs::create_dir_all(&run_dir);
-            let inst_path = run_dir.join("codex-installation-id");
-            let write_iid = refreshed_install_id.clone().or_else(|| {
-                if keep && !inst_path.exists() {
-                    vm.get("codex")
-                        .and_then(|c| c.get("installation_id"))
-                        .or_else(|| vm.get("device_id"))
-                        .and_then(JsValue::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                } else {
-                    None
+            if is_codex_vm(&JsValue::Object(vm.clone())) {
+                let inst_path = run_dir.join("codex-installation-id");
+                let write_iid = refreshed_install_id.clone().or_else(|| {
+                    if keep && !inst_path.exists() {
+                        vm.get("codex")
+                            .and_then(|c| c.get("installation_id"))
+                            .or_else(|| vm.get("device_id"))
+                            .and_then(JsValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(ref iid) = write_iid {
+                    let _ = crate::vm_file::write_atomic_text(
+                        &inst_path.to_string_lossy(),
+                        &format!("{iid}\n"),
+                        Some(0o600),
+                    );
                 }
-            });
-            if let Some(ref iid) = write_iid {
-                let _ = crate::vm_file::write_atomic_text(
-                    &inst_path.to_string_lossy(),
-                    &format!("{iid}\n"),
-                    Some(0o600),
-                );
+            } else {
+                let _ = fs::create_dir_all(slot_dir.join("cli-home").join(".claude"));
             }
         } else {
             let mid_path = slot_dir.join("machine-id");

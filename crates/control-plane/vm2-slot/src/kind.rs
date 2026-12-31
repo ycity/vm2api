@@ -171,6 +171,10 @@ pub fn is_host_codex_slot(vm: &JsValue) -> bool {
     is_codex_vm(vm) && is_host_runtime(vm)
 }
 
+pub fn is_host_claude_slot(vm: &JsValue) -> bool {
+    !is_codex_vm(vm) && is_host_runtime(vm)
+}
+
 /// `usesHostCodexRuntime(vm, { env })` (`vm/runtime-kind.mjs:44-49`).
 /// Host-first Codex execution: all Codex slots run on the host Rust Codex kernel
 /// without requiring a Docker/KVM container unless `KIN_CODEX_REQUIRE_VM=1` opts

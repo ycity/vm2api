@@ -132,6 +132,14 @@ pub fn is_kvm_runtime(vm: &JsValue) -> bool {
     runtime_kind(vm) == RuntimeKind::Kvm
 }
 
+pub fn is_host_runtime(vm: &JsValue) -> bool {
+    runtime_kind(vm) == RuntimeKind::Host
+}
+
+pub fn is_host_claude_slot(vm: &JsValue) -> bool {
+    !is_codex_vm(vm) && is_host_runtime(vm)
+}
+
 pub const CUSTOM_OS_DEFAULT_KERNEL: &str = "crag-debian13";
 pub const CUSTOM_OS_DEBIAN13_KERNEL: &str = "debian-13";
 pub const KVM_MODE_LEGACY: &str = "legacy";

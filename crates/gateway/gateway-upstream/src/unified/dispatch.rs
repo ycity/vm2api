@@ -406,6 +406,145 @@ impl FailoverRunner {
 
         match slot_ctx.channel {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
+                // External host-runtime Claude slot (`runtime.type == "host"`, e.g. `claude-gateway`):
+                // dispatches clean sanitized Anthropic Messages directly to the slot's pinned
+                // host gateway account (`/internal/v1/accounts/{slot_id}/messages`), inheriting
+                // vm2api's full native scheduler, sticky sessions, 3-tier risk review, billing,
+                // usage logs, and passive 5h/7d rate-limit ingestion without touching CRAG.
+                if vm_rec.is_some_and(|v| v.is_host) {
+                    let host_token = std::env::var("KIN_CLAUDE_HOST_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            std::env::var("KIN_CLAUDE_HOST_TOKEN_FILE")
+                                .ok()
+                                .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .ok_or_else(|| {
+                            GatewayError::Upstream(
+                                "KIN_CLAUDE_HOST_TOKEN not configured for Claude host slot"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let host_url = std::env::var("KIN_CLAUDE_HOST_URL")
+                        .ok()
+                        .map(|s| s.trim().trim_end_matches('/').to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "http://127.0.0.1:8793".to_owned());
+                    let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
+                        ctx,
+                        draft,
+                        inbound_val,
+                        routing_raw,
+                        fallback_session_seed,
+                        resolved_cache_ttl,
+                    );
+                    let mut outbound = AnthropicApiDirectBuilder::default()
+                        .with_cache_ttl(proto_to_ir_cache_ttl(effective_requested_ttl), false)
+                        .fill(draft, slot_ctx)
+                        .map_err(|e| {
+                            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                e.to_string(),
+                            ))
+                        })?;
+                    let upstream_model = outbound.payload.model.clone();
+                    let outbound_session_id =
+                        extract_session_id_from_anthropic_body(inbound_val)
+                            .or_else(|| session_id_for_log(fallback_session_seed));
+                    if let Some(ref sid) = outbound_session_id {
+                        if let Ok(hv) = http::header::HeaderValue::from_str(sid) {
+                            outbound.headers.insert(
+                                http::header::HeaderName::from_static("x-session-id"),
+                                hv,
+                            );
+                        }
+                    }
+                    let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+                        outbound.payload.output_config.as_ref(),
+                        None,
+                        outbound.payload.thinking.as_ref(),
+                        None,
+                        "",
+                        None,
+                    );
+                    let has_tools = !draft.tools().is_empty()
+                        || outbound
+                            .payload
+                            .tools
+                            .as_ref()
+                            .is_some_and(|t| !t.is_empty());
+                    let body_bytes = Bytes::from(serde_json::to_vec(&outbound.payload).map_err(
+                        |e| GatewayError::Upstream(format!("serialize claude-host payload: {e}")),
+                    )?);
+                    let outbound_json =
+                        serde_json::from_slice::<Value>(&body_bytes).map_err(|e| {
+                            GatewayError::Upstream(format!(
+                                "parse claude-host payload for billing: {e}"
+                            ))
+                        })?;
+                    let sent_cache_ttl = effective_api_direct_cache_ttl(&outbound_json);
+                    let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                        cli_final_headers: None,
+                    });
+                    let attempt_meta = DispatchedAttemptMeta {
+                        upstream_model: upstream_model.clone(),
+                        outbound_session_id,
+                        actual_reasoning_effort: reasoning_effort,
+                        has_tools,
+                        outbound_capture,
+                        effective_cache_ttl: Some(sent_cache_ttl),
+                        outbound_max_tokens: None,
+                        persona_hide: None,
+                        persona_mask: None,
+                        codex_kernel_account: None,
+                        codex_interrupt_transport: None,
+                    };
+                    publish_session(attempt_meta.outbound_session_id.as_deref());
+                    let ep = ApiEndpointRecord {
+                        id: slot_ctx.slot_id.clone(),
+                        node_key: CompactString::from(format!("claude_vm:{}", slot_ctx.slot_id)),
+                        base_url: host_url,
+                        api_key: host_token,
+                        protocol: "anthropic".into(),
+                        proxy_url: None,
+                        headers: BTreeMap::new(),
+                        body_policy: None,
+                        model_map: BTreeMap::new(),
+                        enabled: true,
+                        ..ApiEndpointRecord::default()
+                    };
+                    let endpoint_path =
+                        format!("/internal/v1/accounts/{}/messages", slot_ctx.slot_id);
+                    let resp = self
+                        .api_direct_client()
+                        .dispatch_typed_http(
+                            &ep,
+                            &endpoint_path,
+                            upstream_model,
+                            body_bytes,
+                            outbound.headers,
+                            self.config().tls_mode,
+                            fb_timeout,
+                            idle_timeout,
+                        )
+                        .await?;
+                    let dec =
+                        ClaudeUpstreamEventDecoder::with_account_id(slot_ctx.account_id.clone());
+                    return Ok((
+                        resp.status,
+                        resp.headers,
+                        UnifiedRawStream::ApiDirect(resp.body),
+                        AnyUpstreamDecoder::Anthropic(dec),
+                        attempt_meta,
+                    ));
+                }
+
                 // Optional HTTP mock bridge (`KIN_CRAG_MOCK_HTTP_URL` or `vm.dataplane == "http_mock"`)
                 // so `cli-replay serve -strict-anthropic -capture-bodies` captures exact CC `2.1.337` JSON
                 // (including `system[0..3]` via `emit_fixed_system_on_crag: true`) + 22 headers!

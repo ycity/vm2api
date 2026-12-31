@@ -155,7 +155,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
-      {!gpt ? (
+      {!gpt && !hostRuntime ? (
         <Suspense fallback={<p role='status'>正在加载推理引擎设置…</p>}>
           <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
         </Suspense>
@@ -287,7 +287,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
         >
           {gpt ? '重载 Codex kernel' : '重载内核进程'}
         </Button>
-        {gpt ? null : (
+        {gpt || hostRuntime ? null : (
           <Button
             size='sm'
             variant='outline'
@@ -298,7 +298,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
           </Button>
         )}
       </div>
-      {gpt ? null : (
+      {gpt || hostRuntime ? null : (
         <>
           <Separator />
           <div className='flex flex-wrap items-center gap-2'>
@@ -331,7 +331,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
           </div>
         </>
       )}
-      {gpt ? null : <VmShellCard vm={vm} onChanged={onRefresh} />}
+      {gpt || hostRuntime ? null : <VmShellCard vm={vm} onChanged={onRefresh} />}
       <Separator />
       <div className='flex flex-wrap gap-2'>
         <Button size='sm' variant='destructive-outline' onClick={onReset}>

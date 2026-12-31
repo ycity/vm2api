@@ -56,6 +56,8 @@ pub struct BuiltRecord {
     pub display_name: Option<String>,
     /// Host-runtime Codex slot (`platform: "openai"`, `runtime.type: "host"`).
     pub host_codex: bool,
+    /// Host-runtime Claude slot (`platform: "anthropic"`, `runtime.type: "host"` via `claude-gateway`).
+    pub host_claude: bool,
     /// Explicit geo hint (`body.geo` or `{ timezone, locale }`) for Codex unified identity.
     pub explicit_geo: Option<JsValue>,
     /// `vms/<id>/` did not exist before this create built the computer in it.
@@ -397,20 +399,12 @@ impl BodyFactory<'_> {
             }
             Some(v) => {
                 let k = js_trim(&v.to_js_string()).to_lowercase();
-                let allowed = if codex_create {
-                    matches!(k.as_str(), "host" | "host-kernel" | "docker" | "kvm")
-                } else {
-                    matches!(k.as_str(), "docker" | "kvm")
-                };
+                let allowed = matches!(k.as_str(), "host" | "host-kernel" | "docker" | "kvm");
                 if !allowed {
                     return Err(bad(
                         400,
                         "invalid_runtime_type",
-                        if codex_create {
-                            "runtime_type 必须是 host、docker 或 kvm"
-                        } else {
-                            "runtime_type 必须是 docker 或 kvm"
-                        },
+                        "runtime_type 必须是 host、docker 或 kvm",
                     ));
                 }
                 if k == "host-kernel" {
@@ -421,6 +415,8 @@ impl BodyFactory<'_> {
             }
         };
         let host_codex_create = codex_create && runtime == "host";
+        let host_claude_create = !codex_create && runtime == "host";
+        let host_create = host_codex_create || host_claude_create;
         let explicit_kernel = normalize_os_kernel(
             &body
                 .get("kernel")
@@ -428,7 +424,7 @@ impl BodyFactory<'_> {
                 .map(JsValue::to_js_string)
                 .unwrap_or_default(),
         );
-        let mut want_kernel: Option<String> = if host_codex_create {
+        let mut want_kernel: Option<String> = if host_create {
             None
         } else if !explicit_kernel.is_empty() {
             Some(explicit_kernel.clone())
@@ -442,7 +438,9 @@ impl BodyFactory<'_> {
             Some(kernel_for_index(idx).to_string())
         };
         let crag_debian13 = want_kernel.as_deref().is_some_and(is_crag_debian13_kernel);
-        if codex_create && (crag_debian13 || is_crag_debian13_kernel(&explicit_kernel)) {
+        if (codex_create || host_claude_create)
+            && (crag_debian13 || is_crag_debian13_kernel(&explicit_kernel))
+        {
             return Err(bad(
                 400,
                 "invalid_create_dataplane",
@@ -453,17 +451,19 @@ impl BodyFactory<'_> {
             && (codex_create
                 || !matches!(
                     body.get("dataplane").and_then(JsValue::as_str),
-                    Some("wrap" | "crag")
+                    Some("wrap" | "crag" | "host")
                 ))
         {
             return Err(bad(
                 400,
                 "invalid_create_dataplane",
-                "仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核",
+                "仅 Anthropic 支持选择 cli-node、CRAG 或 host 推理内核",
             ));
         }
         let dataplane: Option<String> = if codex_create {
             None
+        } else if host_claude_create {
+            Some("host".to_string())
         } else if crag_debian13 {
             Some("crag".to_string())
         } else {
@@ -475,7 +475,7 @@ impl BodyFactory<'_> {
             )
         };
         let crag_selected = dataplane.as_deref() == Some("crag");
-        let machine = if host_codex_create {
+        let machine = if host_create {
             None
         } else {
             Some(
@@ -555,11 +555,11 @@ impl BodyFactory<'_> {
                     "只有管理员可以把虚拟机放到集群节点",
                 ));
             }
-            if host_codex_create {
+            if host_create {
                 return Err(bad(
                     400,
                     "remote_unsupported",
-                    "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
+                    "宿主机模式槽位不支持放到集群节点，请改用 docker 运行时",
                 ));
             }
             if custom {
@@ -615,7 +615,8 @@ impl BodyFactory<'_> {
             want_kernel = Some("debian-12".into());
         }
         // Pre-dual-arch images may only have wrap. Keep those slots usable.
-        let preinstall_both = !codex_create && crag_supported && (!local_arm || crag_selected);
+        let preinstall_both =
+            !codex_create && !host_claude_create && crag_supported && (!local_arm || crag_selected);
         let mut picked = body
             .get("proxy_id")
             .and_then(JsValue::as_str)
@@ -817,7 +818,7 @@ impl BodyFactory<'_> {
             id: id.to_string(),
             slot_dir_existed,
         };
-        let generated: Option<JsObject> = if host_codex_create {
+        let generated: Option<JsObject> = if host_create {
             None
         } else {
             computer_guard.env = Some(self.env);
@@ -901,6 +902,8 @@ impl BodyFactory<'_> {
         );
         let default_note = if host_codex_create {
             "OpenAI Codex · Host Rust Kernel".to_string()
+        } else if host_claude_create {
+            "Anthropic Claude · Host Gateway".to_string()
         } else {
             let k = want_kernel.as_deref().unwrap_or("");
             let pretty = os_spec(k).map(|s| s.pretty).unwrap_or(k);
@@ -1158,13 +1161,14 @@ impl BodyFactory<'_> {
             activate: body.get("activate") == Some(&JsValue::Bool(true)),
             display_name: display,
             host_codex: host_codex_create,
+            host_claude: host_claude_create,
             explicit_geo,
             fresh_slot_dir: !slot_dir_existed,
         })
     }
 
     fn discard_built(&self, id: &str, built: &BuiltRecord) {
-        if !built.host_codex {
+        if !built.host_codex && !built.host_claude {
             self.env.discard_computer(id, !built.fresh_slot_dir);
         }
         // Every create activated the id's registry row (`ensure_slot_for_provider`).
@@ -1642,6 +1646,25 @@ impl SlotLifecycle {
                     extra.set("computer_profile", sanitized);
                 }
             }
+        } else if spec.host_claude {
+            let run_dir =
+                crate::jscompat_local::path::join(&[&self.deps.project_root, "vms", id, "run"]);
+            let claude_dir = crate::jscompat_local::path::join(&[
+                &self.deps.project_root,
+                "vms",
+                id,
+                "cli-home",
+                ".claude",
+            ]);
+            if let Err(e) = std::fs::create_dir_all(&run_dir)
+                .and_then(|_| std::fs::create_dir_all(&claude_dir))
+            {
+                return Err(StepError::new(
+                    500,
+                    "claude_host_dir_init_failed",
+                    &format!("初始化 Claude 宿主机槽位目录失败: {e}"),
+                ));
+            }
         } else if let Err(e) = self
             .deps
             .runtime
@@ -1743,7 +1766,7 @@ impl SlotLifecycle {
                     );
                 }
             } else {
-                let rt = if spec.host_codex {
+                let rt = if spec.host_codex || spec.host_claude {
                     boot.runtime.clone()
                 } else {
                     None

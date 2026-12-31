@@ -41,6 +41,8 @@ pub struct HostPlane {
     /// PR #4294 Codex kernel supervisor (ABI 2 shared / ABI 1 per-slot) for clean delegation on
     /// Codex slots without touching Claude's `KernelSupervisor`.
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
+    /// External host Claude gateway supervisor (`claude-gateway`, `runtime.type == "host"`).
+    pub claude_host: Arc<crate::claude_host::ClaudeHostSupervisor>,
     pub kvm_probe: Arc<vm2_hostports::create_env::LocalKvmProbe>,
     pub exec: Arc<vm2_hostports::execution::HostKernelExecution>,
     pub exec_deps: Arc<vm2_hostports::execution::ExecDeps>,
@@ -76,6 +78,7 @@ impl HostPlane {
             desktop: Some(self.desktop.clone()),
             kvm: Some(self.kvm_probe.clone()),
             crag_supported: crag_supported(&self.package),
+            claude_host_supported: self.claude_host.is_configured(),
             crag_debian13_assets: Arc::new(move || crag_debian13_assets(&root)),
             routing: self.routing.clone(),
         }
@@ -251,6 +254,8 @@ pub struct HostInputs<'a> {
     pub health: Arc<WorkerHealthCache>,
     /// Shared Codex kernel supervisor (`CodexKernelSupervisor`) for Codex slot delegation.
     pub codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
+    /// External host Claude gateway supervisor (`claude-gateway`, `runtime.type == "host"`).
+    pub claude_host: Arc<crate::claude_host::ClaudeHostSupervisor>,
     /// Live `getModelPolicy().models` for every kernel.json write.
     pub model_policy_models: vm2_hostports::execution::ModelPolicyModels,
     /// Optional `persistRoutingPatch(patch)` hook routed through `RoutingRuntime`.
@@ -764,6 +769,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         subscription,
         supervisor,
         codex_supervisor: i.codex_supervisor,
+        claude_host: Arc::new(crate::claude_host::ClaudeHostSupervisor::from_env()),
         kvm_probe,
         exec,
         exec_deps,

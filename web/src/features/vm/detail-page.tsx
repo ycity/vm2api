@@ -22,7 +22,12 @@ import {
 import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
 import { untilNextPoll } from '@/lib/query-poll'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
-import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isHostRuntimeVm,
+  slotCodeOf,
+  slotDisplayTitle,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -196,7 +201,9 @@ export function VmDetailBody({
 
   const desktopSupported =
     detail.data?.desktop_supported ??
-    (!!detail.data?.vm && !isCodexVm(detail.data.vm))
+    (!!detail.data?.vm &&
+      !isCodexVm(detail.data.vm) &&
+      !isHostRuntimeVm(detail.data.vm))
   const tabs = vmDetailTabs(perms).filter(
     (t) => t !== 'desktop' || desktopSupported
   )

@@ -115,7 +115,9 @@ impl BridgeHealer {
             let rec = self.records.get(&id);
             let proxy = rec.as_ref().and_then(|r| r.get("proxy")).cloned();
             let base = JsValue::Object(rec.clone().unwrap_or_else(|| (**vm).clone()));
-            if is_codex_vm(&JsValue::Object((**vm).clone()))
+            let jv = JsValue::Object((**vm).clone());
+            if is_codex_vm(&jv)
+                || vm2_slot::kind::is_host_runtime(&jv)
                 || !has_bound_exit(proxy.as_ref())
                 || is_local_egress_proxy(proxy.as_ref())
                 || proxy_blocked_reason(proxy.as_ref(), ipv6).is_some()

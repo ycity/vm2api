@@ -304,6 +304,12 @@ impl vm2_oauth::worker::RefreshPublisher for MirroringRefreshPublisher {
             refreshed,
             vm2_oauth::js::now_ms(),
         )?;
+        if let Ok(Some(vm_rec)) = self.vm_store.read(vm_id) {
+            if vm2_slot::kind::is_host_claude_slot(&JsValue::Object(vm_rec)) {
+                let ch = crate::claude_host::ClaudeHostSupervisor::from_env();
+                return ch.sync_credentials(vm_id, slot_dir).await;
+            }
+        }
         let Some(delegate) = self.delegate.get() else {
             tracing::warn!(
                 vm = %vm_id,

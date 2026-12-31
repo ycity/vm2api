@@ -1,0 +1,25 @@
+# Fast slim overlay image: compiles only `kin-gateway` against Debian Bookworm (glibc 2.36)
+# and layers it + prebuilt `web/dist` directly onto the official upstream vm2api image.
+ARG BASE_IMAGE=ghcr.io/dofastted/vm2api:v2.0.287-amd64
+ARG RUST_IMAGE=rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+ARG TARGETARCH
+
+FROM ${RUST_IMAGE} AS builder
+ARG TARGETARCH
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/capacity-defaults.json ./config/capacity-defaults.json
+COPY config/claude-code-spec.json ./config/claude-code-spec.json
+COPY config/codex-kernel-updates.json ./config/codex-kernel-updates.json
+COPY migrations/ ./migrations/
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-reg-${TARGETARCH} \
+    --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git-${TARGETARCH} \
+    --mount=type=cache,target=/src/target,id=kin-gateway-target-${TARGETARCH} \
+    cargo build --release --locked --bin kin-gateway \
+    && cp target/release/kin-gateway /tmp/kin-gateway
+
+FROM ${BASE_IMAGE}
+COPY --from=builder --chmod=755 /tmp/kin-gateway /opt/vm2api/image-bin/kin-gateway
+RUN rm -rf /opt/vm2api/web/dist && printf '\n' > /opt/vm2api/OFFICIAL_RELEASE
+COPY _web_dist /opt/vm2api/web/dist

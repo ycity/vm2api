@@ -269,6 +269,11 @@ pub fn build_pool_health(
             let project_root = project_root.clone();
             let run_root = run_root.clone();
             Box::pin(async move {
+                if vm2_slot::kind::is_host_claude_slot(&vm2_slot::json_bridge::from_serde(&vm)) {
+                    let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+                    let ch = crate::claude_host::ClaudeHostSupervisor::from_env();
+                    return ch.account_health(id, timeout_ms).await;
+                }
                 let target = node_probe_target(&cluster, &vm);
                 let mut exec = vm2_kernelops::health::KernelExec::new(&project_root, &target);
                 if target

@@ -1552,6 +1552,23 @@ pub fn parse_vm_runtime_record(
         .map(str::to_owned)
     };
 
+    let dataplane = if is_native_host
+        && obj
+            .get("dataplane")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_none_or(|s| {
+                s.is_empty()
+                    || matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "host" | "inherit" | "global" | "default" | "auto"
+                    )
+            }) {
+        CompactString::const_new("host")
+    } else {
+        dataplane
+    };
+
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key,
@@ -1571,6 +1588,7 @@ pub fn parse_vm_runtime_record(
         fingerprint_machine_id,
         guest_machine_id,
         is_kvm,
+        is_host: is_native_host,
         virtual_cwd,
         slot_os_family,
         slot_work_root,
