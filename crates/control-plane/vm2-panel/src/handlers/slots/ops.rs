@@ -1779,7 +1779,12 @@ pub async fn create_options(State(state): State<PanelState>) -> Response {
     let live = rt.create_options().await;
     let mut data = Map::new();
     data.insert("vm".into(), vm);
-    for k in ["kvm", "crag_supported", "crag_debian13_kvm_ready"] {
+    for k in [
+        "kvm",
+        "crag_supported",
+        "crag_debian13_kvm_ready",
+        "claude_host_supported",
+    ] {
         data.insert(k.into(), live.get(k).cloned().unwrap_or(Value::Null));
     }
     if let Value::Object(m) = rt.afo_view() {
